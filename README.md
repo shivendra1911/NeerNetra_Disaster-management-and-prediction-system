@@ -1,4 +1,4 @@
-﻿# 🌊 NeerNetra (नीर्नेत्र)
+﻿# 🌊 NeerNetra 
 ### Autonomous Civil Defense & Hyperlocal Disaster Response Ecosystem
 **Live Production Web Portal:** [https://data-sih.vercel.app](https://data-sih.vercel.app) • **Mobile App:** [Direct Android APK Download](https://github.com/shivendra1911/Data_SIH/raw/main/mobile/apk/NeerNetra.apk)
 
