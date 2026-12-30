@@ -6,6 +6,7 @@ import { CitizenLocation } from "@/lib/types";
 import { isGenuineDevice } from "@/lib/deviceFilter";
 import { supabase } from "@/lib/supabase";
 import { isValidGps } from "@/lib/sentinelState";
+import { isFirestoreConfigured, loadFirestoreStateDoc, saveFirestoreStateDoc } from "@/lib/firestoreStore";
 
 export const dynamic = "force-dynamic";
 
@@ -117,7 +118,33 @@ function parseDtnNotes(notes?: string): Record<string, string> {
 }
 
 async function mergeSupabaseDtnRows(): Promise<string | null> {
-  // Read back persisted DTN rows so Vercel serverless instances share uploaded cache cleanly.
+  // Fast 1-read Firestore state doc path (immune to sos_alerts query fan-out / 429 bursts!)
+  if (isFirestoreConfigured()) {
+    const stateRes = await loadFirestoreStateDoc<{ entries?: DTNCacheRecord[]; uploads?: GatewayUploadEvent[] }>("dtn_cache");
+    if (stateRes.data && Array.isArray(stateRes.data.entries)) {
+      const store = global.__NEERNETRA_DTN_CACHE__! as Map<string, DTNCacheRecord>;
+      for (const rec of stateRes.data.entries) {
+        if (!rec?.device_uuid || !isValidGps(rec.lat, rec.lng) || !isGenuineDevice(rec.device_uuid, rec.name)) continue;
+        const existing = store.get(rec.device_uuid);
+        if (!existing || rec.seq > existing.seq || (rec.seq === existing.seq && rec.status === "SOS" && existing.status !== "SOS")) {
+          if (existing?.status === "SOS" && rec.status !== "SOS" && !String(rec.sos_type || "").toUpperCase().includes("SAFE_CONFIRM")) {
+            store.set(rec.device_uuid, { ...rec, status: "SOS", sos_type: existing.sos_type });
+          } else {
+            store.set(rec.device_uuid, rec);
+          }
+        }
+      }
+      if (Array.isArray(stateRes.data.uploads) && stateRes.data.uploads.length > 0) {
+        global.__NEERNETRA_DTN_UPLOADS__ = stateRes.data.uploads.slice(0, 20);
+      }
+      return null;
+    }
+    if (stateRes.error) {
+      return stateRes.error;
+    }
+  }
+
+  // Fallback: read compact sos_alerts history (single bounded query)
   try {
     const cutoffIso = new Date(Date.now() - MAX_AGE_MS).toISOString();
     const clearQuery = supabase
@@ -133,7 +160,7 @@ async function mergeSupabaseDtnRows(): Promise<string | null> {
       .in("sos_type", ["DTN_CACHED_SOS", "DTN_CACHED_LOCATION"])
       .gte("created_at", cutoffIso)
       .order("created_at", { ascending: false })
-      .limit(500);
+      .limit(40);
 
     const timeoutPromise = new Promise<null>((resolve) =>
       setTimeout(() => resolve(null), 6500)
@@ -317,6 +344,10 @@ export async function DELETE() {
   saveDiskCacheSafe();
 
   let cloudCleared = false;
+  if (isFirestoreConfigured()) {
+    const saved = await saveFirestoreStateDoc("dtn_cache", { entries: [], uploads: [] });
+    cloudCleared = saved.ok;
+  }
   try {
     const { error: delErr } = await supabase
       .from("sos_alerts")
@@ -324,7 +355,7 @@ export async function DELETE() {
       .in("sos_type", ["DTN_CACHED_SOS", "DTN_CACHED_LOCATION"]);
     if (!delErr) {
       cloudCleared = true;
-    } else {
+    } else if (!cloudCleared) {
       // RLS fallback: append a timestamp watermark so cold-started lambdas ignore older DTN rows
       const { error: markerErr } = await supabase.from("sos_alerts").insert([
         {
@@ -347,6 +378,7 @@ export async function DELETE() {
 export async function POST(req: NextRequest) {
   try {
     loadDiskCacheOnce();
+    await mergeSupabaseDtnRows();
     const body = await req.json();
     const gatewayId = String(body.gateway_device_id || "").trim() || "unknown_gateway";
     const gatewayName = String(body.gateway_name || `Gateway [${gatewayId.slice(-4)}]`).trim();
@@ -532,10 +564,21 @@ export async function POST(req: NextRequest) {
       saveDiskCacheSafe();
     }
 
-    // Schema-safe AWAITED Supabase sos_alerts persistence in 100-row chunks so Vercel never drops writes!
+    // Persist 1-doc Firestore snapshot (1 read/write, zero quota fan-out!) + sos_alerts audit rows
     let supabasePersisted = 0;
     let supabaseError: string | null = null;
-    if (updatedRecords.length > 0) {
+    if (isFirestoreConfigured()) {
+      const snap = await saveFirestoreStateDoc("dtn_cache", {
+        entries: Array.from(store.values()),
+        uploads: (global.__NEERNETRA_DTN_UPLOADS__ || []).slice(0, 20),
+      });
+      if (snap.ok) {
+        supabasePersisted = updatedRecords.length;
+      } else {
+        supabaseError = snap.error;
+      }
+    }
+    if (updatedRecords.length > 0 && !supabasePersisted) {
       try {
         const rows = updatedRecords
           .filter((r) => isValidGps(r.lat, r.lng))

@@ -32,9 +32,11 @@ declare global {
 }
 
 const COLLECTION = "sos_alerts";
-const READ_CACHE_TTL_MS = 12_000; // Share 1 Firestore query across all routes for 12s (98% fewer reads!)
-const RATE_LIMIT_BACKOFF_MS = 20_000; // On 429, serve stale cache for 20s so quota recovers immediately
-const QUERY_LIMIT = 120;
+const STATE_COLLECTION = "neernetra_state";
+const READ_CACHE_TTL_MS = 12_000; // Share 1 Firestore query across all routes for 12s
+const STATE_CACHE_TTL_MS = 6_000; // Single-doc read (1 read!) cached for 6s
+const RATE_LIMIT_BACKOFF_MS = 15_000;
+const QUERY_LIMIT = 40;
 
 function getCache(): CacheState {
   if (!global.__NEERNETRA_FS_CACHE__) {
@@ -450,4 +452,83 @@ export class FirestoreAlertQuery {
 
 export function createFirestoreAlertQuery() {
   return new FirestoreAlertQuery();
+}
+
+declare global {
+  var __NEERNETRA_FS_STATE_DOCS__: Map<string, { payload: any; fetchedAtMs: number }> | undefined;
+}
+
+/** 1-read Firestore single-document loader for compact snapshots (e.g. DTN cache). */
+export async function loadFirestoreStateDoc<T = any>(docId: string): Promise<{ data: T | null; error: string | null }> {
+  const creds = getCreds();
+  if (!creds) return { data: null, error: "Firestore not configured" };
+  if (!global.__NEERNETRA_FS_STATE_DOCS__) {
+    global.__NEERNETRA_FS_STATE_DOCS__ = new Map();
+  }
+  const cached = global.__NEERNETRA_FS_STATE_DOCS__.get(docId);
+  const now = Date.now();
+  if (cached && now - cached.fetchedAtMs < STATE_CACHE_TTL_MS) {
+    return { data: cached.payload as T, error: null };
+  }
+  try {
+    const token = await getAccessToken(creds);
+    const url = `https://firestore.googleapis.com/v1/projects/${creds.projectId}/databases/(default)/documents/${STATE_COLLECTION}/${encodeURIComponent(docId)}`;
+    const res = await fetch(url, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${token}` },
+      cache: "no-store",
+    });
+    if (res.status === 404) {
+      global.__NEERNETRA_FS_STATE_DOCS__.set(docId, { payload: null, fetchedAtMs: now });
+      return { data: null, error: null };
+    }
+    if (!res.ok) {
+      const txt = await res.text().catch(() => "");
+      if (cached) return { data: cached.payload as T, error: null };
+      return { data: null, error: `State doc read failed (${res.status}): ${txt.slice(0, 120)}` };
+    }
+    const doc = await res.json();
+    const rawJson = doc?.fields?.json?.stringValue;
+    const parsed = rawJson ? (JSON.parse(rawJson) as T) : null;
+    global.__NEERNETRA_FS_STATE_DOCS__.set(docId, { payload: parsed, fetchedAtMs: now });
+    return { data: parsed, error: null };
+  } catch (err: any) {
+    if (cached) return { data: cached.payload as T, error: null };
+    return { data: null, error: err?.message || "state_read_error" };
+  }
+}
+
+/** 1-write Firestore single-document saver for compact snapshots (e.g. DTN cache). */
+export async function saveFirestoreStateDoc(docId: string, payload: any): Promise<{ ok: boolean; error: string | null }> {
+  const creds = getCreds();
+  if (!creds) return { ok: false, error: "Firestore not configured" };
+  if (!global.__NEERNETRA_FS_STATE_DOCS__) {
+    global.__NEERNETRA_FS_STATE_DOCS__ = new Map();
+  }
+  try {
+    const token = await getAccessToken(creds);
+    const url = `https://firestore.googleapis.com/v1/projects/${creds.projectId}/databases/(default)/documents/${STATE_COLLECTION}/${encodeURIComponent(docId)}`;
+    const res = await fetch(url, {
+      method: "PATCH",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        fields: {
+          json: { stringValue: JSON.stringify(payload) },
+          updated_at: { stringValue: new Date().toISOString() },
+        },
+      }),
+      cache: "no-store",
+    });
+    if (!res.ok) {
+      const txt = await res.text().catch(() => "");
+      return { ok: false, error: `State doc save failed (${res.status}): ${txt.slice(0, 120)}` };
+    }
+    global.__NEERNETRA_FS_STATE_DOCS__.set(docId, { payload, fetchedAtMs: Date.now() });
+    return { ok: true, error: null };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || "state_save_error" };
+  }
 }
