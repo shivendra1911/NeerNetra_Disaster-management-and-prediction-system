@@ -84,23 +84,52 @@ public class NeerNetraWifiMeshManager {
         @Override
         public void run() {
             startP2pPeerDiscovery();
-            p2pDiscoveryHandler.postDelayed(this, 15000); // 15-second continuous P2P discovery loop in the air
+            p2pDiscoveryHandler.postDelayed(this, 45000); // 45-second P2P discovery (avoids Wi-Fi throughput stalls)
         }
     };
 
     // UDP Broadcast Socket state
     private DatagramSocket udpSocket;
     private volatile boolean isUdpListening = false;
+    private volatile boolean shouldRunUdp = false;
+    private final java.util.concurrent.atomic.AtomicInteger rollingUdpPktId = new java.util.concurrent.atomic.AtomicInteger(0);
     private Thread udpListenerThread;
 
-    // Peer IP tracking for zero-loss direct unicast UDP mesh
+    // Peer IP tracking for zero-loss direct unicast UDP mesh (with expiry)
     private final Map<String, InetAddress> knownPeerIps = new ConcurrentHashMap<>();
+    private final Map<InetAddress, Long> peerIpLastSeen = new ConcurrentHashMap<>();
     private final Set<InetAddress> allKnownPeerAddresses = java.util.Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private volatile boolean wifiMeshEnabled = true;
+
+    public void setWifiMeshEnabled(boolean enabled) {
+        this.wifiMeshEnabled = enabled;
+        Log.i(TAG, "Wi-Fi Mesh transport enabled=" + enabled);
+    }
+
+    public boolean isWifiMeshEnabled() {
+        return wifiMeshEnabled;
+    }
 
     public void registerPeerIp(String peerId, InetAddress ip) {
         if (peerId != null && !peerId.isEmpty() && ip != null) {
             knownPeerIps.put(peerId, ip);
+            peerIpLastSeen.put(ip, System.currentTimeMillis());
             allKnownPeerAddresses.add(ip);
+        }
+    }
+
+    private void pruneStalePeerIps() {
+        long cutoff = System.currentTimeMillis() - 10 * 60_000L;
+        for (Map.Entry<InetAddress, Long> e : new ArrayList<>(peerIpLastSeen.entrySet())) {
+            if (e.getValue() < cutoff) {
+                peerIpLastSeen.remove(e.getKey());
+                allKnownPeerAddresses.remove(e.getKey());
+            }
+        }
+        for (Map.Entry<String, InetAddress> e : new ArrayList<>(knownPeerIps.entrySet())) {
+            if (!allKnownPeerAddresses.contains(e.getValue())) {
+                knownPeerIps.remove(e.getKey());
+            }
         }
     }
 
@@ -152,9 +181,8 @@ public class NeerNetraWifiMeshManager {
     public void broadcastWifiHelloBeacon() {
         executor.execute(() -> {
             try {
-                android.content.SharedPreferences sp = appContext.getSharedPreferences("NeerNetraPrefs", Context.MODE_PRIVATE);
-                String myNodeId = sp.getString("local_node_id", "dev_node_" + Build.MODEL.replaceAll("[^a-zA-Z0-9]", ""));
-                String myNodeName = sp.getString("local_node_name", Build.MODEL);
+                String myNodeId = NeerNetraNativeMeshManager.getOrCreateLocalNodeId(appContext);
+                String myNodeName = NeerNetraNativeMeshManager.getLocalNodeName(appContext, myNodeId);
 
                 org.json.JSONObject payload = new org.json.JSONObject();
                 payload.put("id", myNodeId);
@@ -273,9 +301,11 @@ public class NeerNetraWifiMeshManager {
                                 if (info != null && info.groupFormed) {
                                     if (info.groupOwnerAddress != null) {
                                         allKnownPeerAddresses.add(info.groupOwnerAddress);
+                                        peerIpLastSeen.put(info.groupOwnerAddress, System.currentTimeMillis());
                                     }
                                     String goIp = info.groupOwnerAddress != null ? info.groupOwnerAddress.getHostAddress() : "unknown";
-                                    Log.i(TAG, "⚡ Wi-Fi Direct group formed! IsGO=" + info.isGroupOwner + ", GroupOwnerIP=" + goIp);
+                                    Log.i(TAG, "⚡ Wi-Fi Direct group formed! IsGO=" + info.isGroupOwner + ", GroupOwnerIP=" + goIp + " — sending immediate HELLO");
+                                    mainHandler.postDelayed(() -> broadcastWifiHelloBeacon(), 600);
                                 }
                             });
                         }
@@ -452,8 +482,26 @@ public class NeerNetraWifiMeshManager {
                     super.onServiceDiscovered(peerHandle, serviceSpecificInfo, matchFilter);
                     if (peerHandle != null) {
                         discoveredSubscribePeers.put(peerHandle.hashCode(), peerHandle);
+                        // Immediately send compact Wi-Fi Aware HELLO so discovery completes in <1s!
+                        if (subscribeSession != null && wifiMeshEnabled) {
+                            try {
+                                String myId = NeerNetraNativeMeshManager.getOrCreateLocalNodeId(appContext);
+                                String myName = NeerNetraNativeMeshManager.getLocalNodeName(appContext, myId);
+                                org.json.JSONObject env = new org.json.JSONObject();
+                                env.put("t", 1);
+                                env.put("m", "nan_" + System.currentTimeMillis() + "_" + myId.substring(Math.max(0, myId.length() - 4)));
+                                env.put("s", myId);
+                                env.put("sn", myName);
+                                env.put("d", "BROADCAST");
+                                env.put("ttl", 1);
+                                byte[] bytes = env.toString().getBytes(StandardCharsets.UTF_8);
+                                if (bytes.length <= 240) {
+                                    subscribeSession.sendMessage(peerHandle, 1, bytes);
+                                }
+                            } catch (Exception ignored) {}
+                        }
                     }
-                    Log.i(TAG, "🎯 Wi-Fi Aware subscriber discovered long-range peer (PeerHandle #" + (peerHandle != null ? peerHandle.hashCode() : 0) + ")!");
+                    Log.i(TAG, "🎯 Wi-Fi Aware subscriber discovered peer #" + (peerHandle != null ? peerHandle.hashCode() : 0) + " and sent HELLO");
                 }
 
                 @Override
@@ -480,216 +528,267 @@ public class NeerNetraWifiMeshManager {
      * Binds UDP Broadcast Server on 0.0.0.0:8765 to receive multi-hop voice & telemetry packets.
      */
     private void startUdpSocketListener() {
+        shouldRunUdp = true;
         if (isUdpListening) return;
 
         isUdpListening = true;
         udpListenerThread = new Thread(() -> {
-            try {
-                udpSocket = new DatagramSocket(null);
-                udpSocket.setReuseAddress(true);
-                udpSocket.bind(new InetSocketAddress(MESH_PORT));
-                udpSocket.setBroadcast(true);
-                Log.i(TAG, "📻 Native Wi-Fi Mesh UDP Socket listening on 0.0.0.0:" + MESH_PORT);
+            while (shouldRunUdp && !Thread.currentThread().isInterrupted()) {
+                try {
+                    udpSocket = new DatagramSocket(null);
+                    udpSocket.setReuseAddress(true);
+                    udpSocket.bind(new InetSocketAddress(MESH_PORT));
+                    udpSocket.setBroadcast(true);
+                    Log.i(TAG, "📻 Native Wi-Fi Mesh UDP Socket listening on 0.0.0.0:" + MESH_PORT);
 
-                byte[] buffer = new byte[65535];
-                while (isUdpListening && !Thread.currentThread().isInterrupted()) {
-                    DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
-                    udpSocket.receive(packet);
+                    byte[] buffer = new byte[65535];
+                    while (shouldRunUdp && !Thread.currentThread().isInterrupted()) {
+                        DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
+                        udpSocket.receive(packet);
 
-                    int length = packet.getLength();
-                    if (length > 0) {
-                        java.net.InetAddress srcAddr = packet.getAddress();
-                        if (srcAddr != null && !srcAddr.isLoopbackAddress()) {
-                            // Ignore self-echoes: skip packets whose source address belongs to one of our own network interfaces
-                            boolean isSelfEcho = false;
-                            try {
-                                // Direct match: srcAddr belongs to one of our own NIFs
-                                java.net.NetworkInterface nif = java.net.NetworkInterface.getByInetAddress(srcAddr);
-                                if (nif != null) {
-                                    isSelfEcho = true;
-                                }
-                            } catch (Exception ignored) {}
-                            if (!isSelfEcho) {
-                                // Also check all local addresses explicitly (catches broadcast-addressed self packets)
+                        int length = packet.getLength();
+                        if (length > 0) {
+                            java.net.InetAddress srcAddr = packet.getAddress();
+                            if (srcAddr != null && !srcAddr.isLoopbackAddress()) {
+                                boolean isSelfEcho = false;
                                 try {
-                                    java.util.Enumeration<java.net.NetworkInterface> ifaces = java.net.NetworkInterface.getNetworkInterfaces();
-                                    outer:
-                                    while (ifaces != null && ifaces.hasMoreElements()) {
-                                        java.net.NetworkInterface iface = ifaces.nextElement();
-                                        if (iface.isLoopback() || !iface.isUp()) continue;
-                                        java.util.Enumeration<java.net.InetAddress> addrs = iface.getInetAddresses();
-                                        while (addrs.hasMoreElements()) {
-                                            if (srcAddr.equals(addrs.nextElement())) {
-                                                isSelfEcho = true;
-                                                break outer;
+                                    java.net.NetworkInterface nif = java.net.NetworkInterface.getByInetAddress(srcAddr);
+                                    if (nif != null) isSelfEcho = true;
+                                } catch (Exception ignored) {}
+                                if (!isSelfEcho) {
+                                    try {
+                                        java.util.Enumeration<java.net.NetworkInterface> ifaces = java.net.NetworkInterface.getNetworkInterfaces();
+                                        outer:
+                                        while (ifaces != null && ifaces.hasMoreElements()) {
+                                            java.net.NetworkInterface iface = ifaces.nextElement();
+                                            if (iface.isLoopback() || !iface.isUp()) continue;
+                                            java.util.Enumeration<java.net.InetAddress> addrs = iface.getInetAddresses();
+                                            while (addrs.hasMoreElements()) {
+                                                if (srcAddr.equals(addrs.nextElement())) {
+                                                    isSelfEcho = true;
+                                                    break outer;
+                                                }
                                             }
                                         }
+                                    } catch (Exception ignored) {}
+                                }
+                                if (isSelfEcho) continue;
+                            }
+                            byte[] receivedBytes = new byte[length];
+                            System.arraycopy(packet.getData(), packet.getOffset(), receivedBytes, 0, length);
+                            String senderIp = srcAddr != null ? srcAddr.getHostAddress() : "unknown";
+
+                            if (srcAddr != null) {
+                                allKnownPeerAddresses.add(srcAddr);
+                                try {
+                                    String peekStr = new String(receivedBytes, StandardCharsets.UTF_8).trim();
+                                    if (peekStr.startsWith("{")) {
+                                        org.json.JSONObject peekObj = new org.json.JSONObject(peekStr);
+                                        String sId = peekObj.optString("s", peekObj.optString("origin_id", ""));
+                                        if (!sId.isEmpty()) registerPeerIp(sId, srcAddr);
                                     }
                                 } catch (Exception ignored) {}
                             }
-                            if (isSelfEcho) {
-                                continue;
-                            }
-                        }
-                        byte[] receivedBytes = new byte[length];
-                        System.arraycopy(packet.getData(), packet.getOffset(), receivedBytes, 0, length);
-                        String senderIp = srcAddr != null ? srcAddr.getHostAddress() : "unknown";
 
-                        // Track peer IP address for zero-loss direct unicast UDP mesh
-                        if (srcAddr != null) {
-                            allKnownPeerAddresses.add(srcAddr);
-                            try {
-                                String peekStr = new String(receivedBytes, StandardCharsets.UTF_8).trim();
-                                if (peekStr.startsWith("{")) {
-                                    org.json.JSONObject peekObj = new org.json.JSONObject(peekStr);
-                                    String sId = peekObj.optString("s", peekObj.optString("origin_id", ""));
-                                    if (!sId.isEmpty()) {
-                                        registerPeerIp(sId, srcAddr);
-                                    }
-                                }
-                            } catch (Exception ignored) {}
+                            NeerNetraNativeMeshManager.getInstance(appContext)
+                                .handleIncomingPacketFromAnyTransport("wifi:" + senderIp, receivedBytes);
                         }
-
-                        // Dispatch to unified native mesh router
-                        NeerNetraNativeMeshManager.getInstance(appContext)
-                            .handleIncomingPacketFromAnyTransport("wifi:" + senderIp, receivedBytes);
+                    }
+                } catch (Exception e) {
+                    if (shouldRunUdp) {
+                        Log.w(TAG, "UDP listener transient error (auto-restarting in 2s): " + e.getMessage());
+                    }
+                } finally {
+                    if (udpSocket != null && !udpSocket.isClosed()) {
+                        try { udpSocket.close(); } catch (Exception ignored) {}
                     }
                 }
-            } catch (Exception e) {
-                if (isUdpListening) {
-                    Log.w(TAG, "UDP listener encountered error: " + e.getMessage());
+                if (shouldRunUdp && !Thread.currentThread().isInterrupted()) {
+                    try { Thread.sleep(2000); } catch (InterruptedException ie) { break; }
                 }
-            } finally {
-                if (udpSocket != null && !udpSocket.isClosed()) {
-                    try { udpSocket.close(); } catch (Exception ignored) {}
-                }
-                isUdpListening = false;
             }
+            shouldRunUdp = false;
+        isUdpListening = false;
         }, "NeerNetra-WifiMeshListener");
         udpListenerThread.start();
     }
 
     /**
-     * Broadcasts a mesh packet over local Wi-Fi, Wi-Fi Aware, Wi-Fi Direct, and Local-Only Hotspot networks.
+     * Broadcasts a mesh packet over local Wi-Fi, Wi-Fi Aware (<=220B safe slices), Wi-Fi Direct, and Local-Only Hotspot networks.
+     * Supports optional targetId preservation across slices + excludeIp split-horizon.
      */
     public void broadcastPacketOverWifi(byte[] data) {
-        if (data == null || data.length == 0) return;
+        broadcastPacketOverWifi(data, null, null);
+    }
+
+    public void broadcastPacketOverWifi(byte[] data, String targetIdHint, String excludeIp) {
+        if (!wifiMeshEnabled || data == null || data.length == 0) return;
 
         executor.execute(() -> {
-            // Slicing for packets exceeding safe UDP MTU (1200 bytes) to prevent OS IP fragmentation drop
-            if (data.length > 1200) {
-                broadcastSlicedPacketOverWifi(data);
-                return;
+            pruneStalePeerIps();
+            // Extract targetId BEFORE slicing so every slice still unicasts to target peer IP!
+            String resolvedTarget = targetIdHint;
+            if (resolvedTarget == null || resolvedTarget.isEmpty()) {
+                try {
+                    String str = new String(data, StandardCharsets.UTF_8).trim();
+                    if (str.startsWith("{")) {
+                        org.json.JSONObject jo = new org.json.JSONObject(str);
+                        resolvedTarget = jo.optString("d", jo.optString("dest_id", null));
+                    }
+                } catch (Exception ignored) {}
             }
 
-            sendSingleUdpPacketOverWifi(data);
+            // 1. Send via Wi-Fi Aware NAN with <= 220-byte slice limit (Android NAN max message size is ~255B)
+            sendOverWifiAware(data);
+
+            // 2. Send via UDP (port 8765) with 1100-byte slices to avoid IP fragmentation
+            if (data.length > 1200) {
+                broadcastSlicedPacketOverWifi(data, resolvedTarget, excludeIp);
+            } else {
+                sendSingleUdpPacketOverWifi(data, resolvedTarget, excludeIp);
+            }
         });
     }
 
-    private void broadcastSlicedPacketOverWifi(byte[] data) {
-        int headerSize = 4;
-        int slicePayloadSize = 1100;
-        int totalSlices = (int) Math.ceil((double) data.length / slicePayloadSize);
-        if (totalSlices > 255) totalSlices = 255;
-
-        int pktId = (int) (System.currentTimeMillis() & 0xFF);
-
-        for (int i = 0; i < totalSlices; i++) {
-            int start = i * slicePayloadSize;
-            int end = Math.min(start + slicePayloadSize, data.length);
-            int len = end - start;
-
-            byte[] chunk = new byte[headerSize + len];
-            chunk[0] = (byte) 0x53; // 'S'
-            chunk[1] = (byte) pktId;
-            chunk[2] = (byte) i;
-            chunk[3] = (byte) totalSlices;
-            System.arraycopy(data, start, chunk, headerSize, len);
-
-            sendSingleUdpPacketOverWifi(chunk);
-            try {
-                Thread.sleep(8); // 8ms pacing between UDP datagram slices
-            } catch (InterruptedException ignored) {}
+    private void sendOverWifiAware(byte[] data) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || !isAwareAttached) return;
+        if (discoveredSubscribePeers.isEmpty() && discoveredPublishPeers.isEmpty()) return;
+        int maxNanPayload = 210;
+        List<byte[]> frames = new ArrayList<>();
+        if (data.length <= 240) {
+            frames.add(data);
+        } else {
+            int pktId = rollingUdpPktId.incrementAndGet() & 0xFF;
+            int total = (int) Math.ceil((double) data.length / maxNanPayload);
+            if (total > 255) {
+                int extTotal = Math.min(65535, (int) Math.ceil((double) data.length / 208.0));
+                for (int i = 0; i < extTotal; i++) {
+                    int start = i * 208;
+                    int len = Math.min(start + 208, data.length) - start;
+                    byte[] c = new byte[6 + len];
+                    c[0] = (byte) 0x54; c[1] = (byte) pktId;
+                    c[2] = (byte) ((i >> 8) & 0xFF); c[3] = (byte) (i & 0xFF);
+                    c[4] = (byte) ((extTotal >> 8) & 0xFF); c[5] = (byte) (extTotal & 0xFF);
+                    System.arraycopy(data, start, c, 6, len);
+                    frames.add(c);
+                }
+            } else {
+                for (int i = 0; i < total; i++) {
+                    int start = i * maxNanPayload;
+                    int len = Math.min(start + maxNanPayload, data.length) - start;
+                    byte[] c = new byte[4 + len];
+                    c[0] = (byte) 0x53; c[1] = (byte) pktId; c[2] = (byte) i; c[3] = (byte) total;
+                    System.arraycopy(data, start, c, 4, len);
+                    frames.add(c);
+                }
+            }
+        }
+        for (byte[] f : frames) {
+            if (subscribeSession != null) {
+                for (PeerHandle handle : discoveredSubscribePeers.values()) {
+                    try { subscribeSession.sendMessage(handle, 1, f); } catch (Exception ignored) {}
+                }
+            }
+            if (publishSession != null) {
+                for (PeerHandle handle : discoveredPublishPeers.values()) {
+                    try { publishSession.sendMessage(handle, 1, f); } catch (Exception ignored) {}
+                }
+            }
+            if (frames.size() > 1) {
+                try { Thread.sleep(10); } catch (InterruptedException ignored) {}
+            }
         }
     }
 
-    private void sendSingleUdpPacketOverWifi(byte[] packetBytes) {
-        // 1. Send via Wi-Fi Aware NAN to all discovered peers
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isAwareAttached) {
-            // Send to peers discovered by subscribeSession
-            if (subscribeSession != null) {
-                for (PeerHandle handle : discoveredSubscribePeers.values()) {
-                    try {
-                        subscribeSession.sendMessage(handle, 1, packetBytes);
-                    } catch (Exception ignored) {}
-                }
+    private void broadcastSlicedPacketOverWifi(byte[] data, String targetId, String excludeIp) {
+        int slicePayloadSize = 1100;
+        int stdSlices = (int) Math.ceil((double) data.length / slicePayloadSize);
+        int pktId = rollingUdpPktId.incrementAndGet() & 0xFF;
+
+        if (stdSlices <= 255) {
+            for (int i = 0; i < stdSlices; i++) {
+                int start = i * slicePayloadSize;
+                int len = Math.min(start + slicePayloadSize, data.length) - start;
+                byte[] chunk = new byte[4 + len];
+                chunk[0] = (byte) 0x53;
+                chunk[1] = (byte) pktId;
+                chunk[2] = (byte) i;
+                chunk[3] = (byte) stdSlices;
+                System.arraycopy(data, start, chunk, 4, len);
+                sendSingleUdpPacketOverWifi(chunk, targetId, excludeIp);
+                try { Thread.sleep(6); } catch (InterruptedException ignored) {}
             }
-            // Send to peers who messaged publishSession
-            if (publishSession != null) {
-                for (PeerHandle handle : discoveredPublishPeers.values()) {
-                    try {
-                        publishSession.sendMessage(handle, 1, packetBytes);
-                    } catch (Exception ignored) {}
-                }
+        } else {
+            int extSlices = Math.min(65535, stdSlices);
+            for (int i = 0; i < extSlices; i++) {
+                int start = i * slicePayloadSize;
+                int len = Math.min(start + slicePayloadSize, data.length) - start;
+                byte[] chunk = new byte[6 + len];
+                chunk[0] = (byte) 0x54;
+                chunk[1] = (byte) pktId;
+                chunk[2] = (byte) ((i >> 8) & 0xFF);
+                chunk[3] = (byte) (i & 0xFF);
+                chunk[4] = (byte) ((extSlices >> 8) & 0xFF);
+                chunk[5] = (byte) (extSlices & 0xFF);
+                System.arraycopy(data, start, chunk, 6, len);
+                sendSingleUdpPacketOverWifi(chunk, targetId, excludeIp);
+                try { Thread.sleep(6); } catch (InterruptedException ignored) {}
             }
         }
+    }
 
-        // Extract targetId if present for direct unicast
-        String targetId = null;
+    private void sendSingleUdpPacketOverWifi(byte[] packetBytes, String targetId, String excludeIp) {
+        DatagramSocket tempSocket = null;
         try {
-            String str = new String(packetBytes, StandardCharsets.UTF_8).trim();
-            if (str.startsWith("{")) {
-                org.json.JSONObject jo = new org.json.JSONObject(str);
-                targetId = jo.optString("d", jo.optString("dest_id", null));
+            // Reuse bound port-8765 socket whenever open for symmetric NAT/router mappings
+            DatagramSocket sendSocket = (udpSocket != null && !udpSocket.isClosed()) ? udpSocket : null;
+            if (sendSocket == null) {
+                tempSocket = new DatagramSocket();
+                tempSocket.setBroadcast(true);
+                sendSocket = tempSocket;
             }
-        } catch (Exception ignored) {}
-
-        // 2. Send via UDP to global broadcast, subnet broadcasts, and known peer IPs (deduplicated)
-        try (DatagramSocket sendSocket = new DatagramSocket()) {
-            sendSocket.setBroadcast(true);
             Set<InetAddress> sentTargets = new HashSet<>();
 
-            // Direct unicast if targetId is known
-            if (targetId != null && !targetId.isEmpty() && !"BROADCAST".equals(targetId) && !"GROUP_CALL".equals(targetId)) {
+            // Direct unicast if targetId IP is known (and not the source IP)
+            if (targetId != null && !targetId.isEmpty() && !"BROADCAST".equalsIgnoreCase(targetId) && !"GROUP_CALL".equalsIgnoreCase(targetId)) {
                 InetAddress targetAddr = knownPeerIps.get(targetId);
-                if (targetAddr != null) {
+                if (targetAddr != null && (excludeIp == null || !excludeIp.equals(targetAddr.getHostAddress()))) {
                     try {
-                        DatagramPacket unicastPacket = new DatagramPacket(packetBytes, packetBytes.length, targetAddr, MESH_PORT);
-                        sendSocket.send(unicastPacket);
+                        sendSocket.send(new DatagramPacket(packetBytes, packetBytes.length, targetAddr, MESH_PORT));
                         sentTargets.add(targetAddr);
                     } catch (Exception ignored) {}
                 }
             }
 
-            // Unicast to all known peer addresses (skipping any already sent above)
+            // Unicast to all known peer addresses (skipping excludeIp for split-horizon)
             for (InetAddress peerIp : allKnownPeerAddresses) {
                 if (peerIp == null || sentTargets.contains(peerIp)) continue;
+                if (excludeIp != null && excludeIp.equals(peerIp.getHostAddress())) continue;
                 try {
-                    DatagramPacket peerPacket = new DatagramPacket(packetBytes, packetBytes.length, peerIp, MESH_PORT);
-                    sendSocket.send(peerPacket);
+                    sendSocket.send(new DatagramPacket(packetBytes, packetBytes.length, peerIp, MESH_PORT));
                     sentTargets.add(peerIp);
                 } catch (Exception ignored) {}
             }
 
-            // Global broadcast (wrapped in own try-catch so failures don't abort subnet broadcasts)
+            // Global broadcast
             try {
-                InetAddress globalBroadcast = InetAddress.getByName("255.255.255.255");
-                DatagramPacket globalPacket = new DatagramPacket(packetBytes, packetBytes.length, globalBroadcast, MESH_PORT);
-                sendSocket.send(globalPacket);
+                sendSocket.send(new DatagramPacket(packetBytes, packetBytes.length, InetAddress.getByName("255.255.255.255"), MESH_PORT));
             } catch (Exception ignored) {}
 
-            // Interface-specific broadcasts (hotspot, P2P, local Wi-Fi)
-            List<InetAddress> broadcastAddresses = getBroadcastAddresses();
-            for (InetAddress broadcastAddr : broadcastAddresses) {
+            // Interface-specific subnet broadcasts (hotspot, P2P, local Wi-Fi)
+            for (InetAddress broadcastAddr : getBroadcastAddresses()) {
                 if (broadcastAddr == null || sentTargets.contains(broadcastAddr)) continue;
                 try {
-                    DatagramPacket ifPacket = new DatagramPacket(packetBytes, packetBytes.length, broadcastAddr, MESH_PORT);
-                    sendSocket.send(ifPacket);
+                    sendSocket.send(new DatagramPacket(packetBytes, packetBytes.length, broadcastAddr, MESH_PORT));
                     sentTargets.add(broadcastAddr);
                 } catch (Exception ignored) {}
             }
         } catch (Exception e) {
             Log.w(TAG, "Failed to broadcast UDP packet over Wi-Fi: " + e.getMessage());
+        } finally {
+            if (tempSocket != null) {
+                try { tempSocket.close(); } catch (Exception ignored) {}
+            }
         }
     }
 
@@ -697,6 +796,7 @@ public class NeerNetraWifiMeshManager {
         Set<InetAddress> broadcastSet = new HashSet<>();
         try {
             // Explicit standard local subnet, Wi-Fi Direct and Hotspot broadcast targets
+            try { broadcastSet.add(InetAddress.getByName("192.168.31.255")); } catch (Exception ignored) {}
             try { broadcastSet.add(InetAddress.getByName("192.168.0.255")); } catch (Exception ignored) {}
             try { broadcastSet.add(InetAddress.getByName("192.168.1.255")); } catch (Exception ignored) {}
             try { broadcastSet.add(InetAddress.getByName("192.168.49.255")); } catch (Exception ignored) {}
@@ -763,6 +863,7 @@ public class NeerNetraWifiMeshManager {
             } catch (Exception ignored) {}
             isP2pReceiverRegistered = false;
         }
+        shouldRunUdp = false;
         isUdpListening = false;
         if (udpSocket != null && !udpSocket.isClosed()) {
             try { udpSocket.close(); } catch (Exception ignored) {}

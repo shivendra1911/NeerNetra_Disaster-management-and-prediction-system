@@ -8,9 +8,11 @@ import DisasterLocationStream from "@/components/Dashboard/DisasterLocationStrea
 import EmergencyResponderGrid from "@/components/Dashboard/EmergencyResponderGrid";
 import BuildingCollapsePanel from "@/components/Dashboard/BuildingCollapsePanel";
 import LandslideConsensusPanel from "@/components/Dashboard/LandslideConsensusPanel";
+import DTNMeshCachePanel from "@/components/Dashboard/DTNMeshCachePanel";
 import MobilePairingModal from "@/components/Dashboard/MobilePairingModal";
 import RegionalAlertBroadcastModal from "@/components/Dashboard/RegionalAlertBroadcastModal";
 import SafeRouteGuidelineModal from "@/components/Dashboard/SafeRouteGuidelineModal";
+import DisasterConfirmationBanner from "@/components/Dashboard/DisasterConfirmationBanner";
 import {
   INDIA_FLOOD_ZONES,
   DEFAULT_USER_ZONE,
@@ -435,6 +437,17 @@ export default function RescueCitizenGridPage() {
           connectedMobileCount={citizens.length}
         />
 
+        {/* Global Multi-Phone Quorum Disaster Confirmation Alert Bar */}
+        <DisasterConfirmationBanner
+          activeZoneCenter={selectedZone.center}
+          activeZoneName={selectedZone.name}
+          onFocusCoordinates={(lat, lng) => {
+            if (typeof window !== "undefined") {
+              window.location.href = `/radar?lat=${lat}&lng=${lng}`;
+            }
+          }}
+        />
+
         {/* Secondary Alert / Live Mobile Telemetry Bar in Deep Muted Neutral Palette */}
         <div className="bg-[#1e293b] text-[#f8fafc] border-b border-slate-700 px-4 lg:px-6 py-3 shadow-sm font-sans">
           <div className="flex flex-wrap items-center gap-3 max-w-[1800px] mx-auto w-full text-xs">
@@ -481,6 +494,20 @@ export default function RescueCitizenGridPage() {
             <div className="lg:col-span-7 flex flex-col space-y-4">
               <DisasterLocationStream />
 
+              <DTNMeshCachePanel
+                onFocusCoordinates={(lat, lng) => {
+                  if (typeof window !== "undefined") {
+                    window.location.href = `/radar?lat=${lat}&lng=${lng}`;
+                  }
+                }}
+                onDispatchRescue={(entry) => {
+                  setDispatchNotice(
+                    `✓ Assigned rescue unit to DTN-cached ${entry.status === "SOS" ? "SOS victim" : "citizen"} ${entry.name} (${entry.lat.toFixed(4)}, ${entry.lng.toFixed(4)}) via Gateway ${entry.relayed_via_gateway.slice(-4)}.`
+                  );
+                  setTimeout(() => setDispatchNotice(null), 5000);
+                }}
+              />
+
               <CitizenTrackingMatrix
                 citizens={citizens}
                 onFocusCoordinates={(coords) => {
@@ -498,6 +525,8 @@ export default function RescueCitizenGridPage() {
             {/* Right 5 Cols: USAR Collapse Sentinel & Emergency Responder Grid */}
             <div className="lg:col-span-5 flex flex-col space-y-4">
               <BuildingCollapsePanel
+                activeZoneCenter={selectedZone.center}
+                activeZoneName={selectedZone.name}
                 onDispatchUSAR={(cid) => {
                   setDispatchNotice(`🚨 Heavy USAR Rescue Squad deployed to Structural Collapse #${cid.slice(-6).toUpperCase()}`);
                   setTimeout(() => setDispatchNotice(null), 5000);

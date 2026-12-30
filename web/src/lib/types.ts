@@ -158,6 +158,14 @@ export interface CitizenLocation {
   mesh_hops: number;
   mesh_relay_chain?: string[];
   breadcrumbs?: [number, number][];
+  is_cached_dtn?: boolean;
+  relayed_via_gateway?: string;
+  relayed_by_gateways?: string[];
+  relay_path?: string[];
+  captured_at_iso?: string;
+  synced_at_iso?: string;
+  seq?: number;
+  is_stale_gps?: boolean;
 }
 
 export interface SafeEvacuationRoute {
@@ -289,5 +297,11 @@ export interface CollapseCluster {
   max_peak_g: number;
   average_confidence: number;
   elapsed_seconds?: number;
+  area_name?: string;
+  disaster_type?: string;
+  disaster_title?: string;
+  disaster_description?: string;
+  confirmation_evidence?: string;
+  is_confirmed?: boolean;
 }
 

@@ -27,7 +27,16 @@ export async function POST(req: NextRequest) {
   });
 
   const state = getGlobalState();
-  if (state.sectors[sectorId]) {
+  if (body.reset) {
+    for (const sec of Object.values(state.sectors)) {
+      sec.status = "MONITORING";
+      sec.reports = [];
+      sec.reporting_devices = [];
+      sec.confirmed_at = null;
+      sec.has_active_directive = false;
+    }
+    state.directives = [];
+  } else if (state.sectors[sectorId]) {
     state.sectors[sectorId].status = "MONITORING";
     state.sectors[sectorId].reports = [];
     state.sectors[sectorId].reporting_devices = [];

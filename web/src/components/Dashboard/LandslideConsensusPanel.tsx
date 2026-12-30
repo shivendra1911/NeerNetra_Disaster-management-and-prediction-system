@@ -46,7 +46,7 @@ export default function LandslideConsensusPanel({
 
   useEffect(() => {
     fetchSectors();
-    const timer = setInterval(fetchSectors, 4000);
+    const timer = setInterval(fetchSectors, 2000);
     return () => clearInterval(timer);
   }, []);
 
@@ -228,6 +228,19 @@ export default function LandslideConsensusPanel({
                     : "bg-slate-50 border-slate-200"
                 }`}
               >
+                {/* Critical Disaster Confirmation Callout */}
+                {isConfirmed && (
+                  <div className="mb-3 p-3 rounded-xl bg-red-600 text-white shadow-sm flex flex-col gap-1 border border-red-700">
+                    <div className="flex items-center gap-2 font-black text-xs uppercase tracking-wider">
+                      <span className="w-2 h-2 rounded-full bg-white animate-ping" />
+                      <span>⛰️ DISASTER CONFIRMED: 3+ PHONES DETECTED SECTOR GROUND TREMOR</span>
+                    </div>
+                    <p className="text-xs text-red-50 leading-relaxed font-medium">
+                      In <strong className="text-white underline">{sec.sector_name}</strong>, 3+ phones registered synchronized harmonic ground tremor (&gt;0.18g @ 18.5Hz). <strong>Landslide / Slope Instability Confirmed</strong>. Evacuation sirens broadcasted.
+                    </p>
+                  </div>
+                )}
+
                 <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 mb-2.5">
                   <div className="space-y-1">
                     <div className="flex items-center gap-2 flex-wrap">
@@ -292,7 +305,7 @@ export default function LandslideConsensusPanel({
                           ? "bg-amber-500"
                           : "bg-emerald-500"
                       }`}
-                      style={{ width: `${Math.max(hasReports ? 33 : 4, (sec.reporting_count / sec.quorum_threshold) * 100)}%` }}
+                      style={{ width: `${Math.min(100, Math.max(hasReports ? 33 : 4, (sec.reporting_count / Math.max(1, sec.quorum_threshold)) * 100))}%` }}
                     />
                   </div>
 

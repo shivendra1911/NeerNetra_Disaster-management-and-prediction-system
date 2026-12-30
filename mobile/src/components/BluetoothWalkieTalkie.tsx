@@ -33,7 +33,7 @@ export const BluetoothWalkieTalkie: React.FC<BluetoothWalkieTalkieProps> = ({
   const [isCalling, setIsCalling] = useState<boolean>(false);
   const [activePeerName, setActivePeerName] = useState<string | null>(null);
   const [activePeerId, setActivePeerId] = useState<string | null>(null);
-  const [selectedRadio, setSelectedRadio] = useState<'wifi' | 'ble'>('wifi');
+  const [selectedRadio, setSelectedRadio] = useState<'wifi' | 'ble'>('ble');
   const [peers, setPeers] = useState<MeshPeer[]>(propPeers || meshEngine.getConnectedPeers());
   const [isTransmitting, setIsTransmitting] = useState<boolean>(false);
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
@@ -106,14 +106,13 @@ export const BluetoothWalkieTalkie: React.FC<BluetoothWalkieTalkieProps> = ({
   }, [propPeers]);
 
   useEffect(() => {
-    const prevMsgHandler = meshEngine.onMessageReceived;
-    meshEngine.onMessageReceived = (msg) => {
-      setMessages([...meshEngine.getMeshChatMessages()]);
-      if (prevMsgHandler) prevMsgHandler(msg);
-    };
-
+    const unsub = (meshEngine as any).subscribeMessages
+      ? (meshEngine as any).subscribeMessages(() => {
+          setMessages([...meshEngine.getMeshChatMessages()]);
+        })
+      : undefined;
     return () => {
-      meshEngine.onMessageReceived = prevMsgHandler;
+      if (unsub) unsub();
     };
   }, []);
 
@@ -175,10 +174,10 @@ export const BluetoothWalkieTalkie: React.FC<BluetoothWalkieTalkieProps> = ({
       setActivePeerName(peer.name);
       setActivePeerId(peer.id);
       setVoiceNotice(`📞 Calling ${peer.name}... Hold PTT to speak`);
+      // Single call dispatch path (no double initiateCall!)
       if (onCallPeer) {
         onCallPeer(peer);
-      }
-      if (selectedRadio === 'wifi') {
+      } else if (selectedRadio === 'wifi') {
         meshEngine.initiateWifiDirectCall(peer.id, peer.name).catch(() => {});
       } else {
         meshEngine.initiateCall(peer.id, peer.name).catch(() => {});
@@ -248,10 +247,11 @@ export const BluetoothWalkieTalkie: React.FC<BluetoothWalkieTalkieProps> = ({
           <TouchableOpacity
             style={styles.endCallBtn}
             onPress={() => {
+              const targetToEnd = activePeerId || 'GROUP_CALL';
               setIsCalling(false);
               setActivePeerName(null);
               setActivePeerId(null);
-              meshEngine.endCall('ALL').catch(() => {});
+              meshEngine.endCall(targetToEnd).catch(() => {});
             }}
             activeOpacity={0.7}
           >
@@ -276,17 +276,13 @@ export const BluetoothWalkieTalkie: React.FC<BluetoothWalkieTalkieProps> = ({
           setActivePeerName(groupName);
           setActivePeerId('GROUP_CALL');
           setVoiceNotice('🚨 Group Voice Channel Open • Hold PTT to broadcast to all nodes');
-          if (selectedRadio === 'wifi') {
-            if (onGroupEmergencyCall) {
-              onGroupEmergencyCall();
-            }
-            meshEngine.initiateWifiDirectCall('GROUP_CALL', 'ALL NEARBY CITIZENS');
+          // Single group call dispatch path (no double call!)
+          if (onGroupEmergencyCall) {
+            onGroupEmergencyCall();
+          } else if (selectedRadio === 'wifi') {
+            meshEngine.initiateWifiDirectCall('GROUP_CALL', 'ALL NEARBY CITIZENS').catch(() => {});
           } else {
-            if (onGroupEmergencyCall) {
-              onGroupEmergencyCall();
-            } else {
-              meshEngine.initiateGroupCall();
-            }
+            meshEngine.initiateGroupCall().catch(() => {});
           }
         }}
         activeOpacity={0.85}

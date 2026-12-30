@@ -8,6 +8,7 @@ import HydrographPanel from "@/components/Dashboard/HydrographPanel";
 import MobilePairingModal from "@/components/Dashboard/MobilePairingModal";
 import RegionalAlertBroadcastModal from "@/components/Dashboard/RegionalAlertBroadcastModal";
 import SafeRouteGuidelineModal from "@/components/Dashboard/SafeRouteGuidelineModal";
+import DisasterConfirmationBanner from "@/components/Dashboard/DisasterConfirmationBanner";
 import {
   INDIA_FLOOD_ZONES,
   DEFAULT_USER_ZONE,
@@ -187,7 +188,7 @@ export default function TacticalRadarPage() {
       } catch {}
     };
     fetchCit();
-    const interval = setInterval(fetchCit, 12000);
+    const interval = setInterval(fetchCit, 3000);
     return () => clearInterval(interval);
   }, [selectedZone.id]);
 
@@ -499,6 +500,16 @@ export default function TacticalRadarPage() {
           isMobileSirenActive={sirenState.isDispatchedToMobile}
           onToggleMobileSiren={handleToggleMobileSiren}
           connectedMobileCount={citizens.length}
+        />
+
+        {/* Global Multi-Phone Quorum Disaster Confirmation Alert Bar */}
+        <DisasterConfirmationBanner
+          activeZoneCenter={selectedZone.center}
+          activeZoneName={selectedZone.name}
+          onFocusCoordinates={(lat, lng) => {
+            setMapCenter([lat, lng]);
+            setMapZoom(16);
+          }}
         />
 
         {/* Secondary Alert / Live status strip in Deep Muted Neutral Palette */}

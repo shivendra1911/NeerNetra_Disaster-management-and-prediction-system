@@ -46,12 +46,32 @@ export interface CollapseClusterState {
   elapsed_seconds: number;
   dispatched?: boolean;
   dispatched_at?: string | null;
+  area_name?: string;
+  disaster_type?: string;
+  disaster_title?: string;
+  disaster_description?: string;
+  confirmation_evidence?: string;
+  is_confirmed?: boolean;
+}
+
+export interface StormAlertState {
+  id: string;
+  device_uuid: string;
+  severity: "NORMAL" | "SQUALL_WARNING" | "CLOUDBURST_CRITICAL";
+  pressure_delta_hpa: number;
+  current_pressure_hpa: number;
+  baseline_pressure_hpa: number;
+  lat: number;
+  lng: number;
+  timestamp: string;
+  notes: string;
 }
 
 interface SentinelGlobalState {
   sectors: Record<string, LandslideSectorState>;
   directives: Array<any>;
   collapseClusters: Record<string, CollapseClusterState>;
+  stormAlerts: StormAlertState[];
 }
 
 declare global {
@@ -99,6 +119,7 @@ function initDefaultState(): SentinelGlobalState {
     },
     directives: [],
     collapseClusters: {},
+    stormAlerts: [],
   };
 }
 
@@ -106,15 +127,22 @@ export function getGlobalState(): SentinelGlobalState {
   if (!global.__neernetra_sentinel_state) {
     global.__neernetra_sentinel_state = initDefaultState();
   }
+  if (!global.__neernetra_sentinel_state.stormAlerts) {
+    global.__neernetra_sentinel_state.stormAlerts = [];
+  }
   return global.__neernetra_sentinel_state;
 }
 
 export const BACKEND_URL = process.env.BACKEND_URL || "http://127.0.0.1:8000";
 
 export async function proxyToBackend<T>(path: string, options?: RequestInit): Promise<T | null> {
+  // On Vercel serverless without explicit custom BACKEND_URL, bypass external proxy immediately
+  if (process.env.VERCEL || (!process.env.BACKEND_URL && process.env.NODE_ENV === "production")) {
+    return null;
+  }
   try {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 1200);
+    const timeout = setTimeout(() => controller.abort(), 250);
     const res = await fetch(`${BACKEND_URL}${path}`, {
       ...options,
       signal: controller.signal,

@@ -80,22 +80,21 @@ export const NearbyVictimsHelpCard: React.FC<NearbyVictimsHelpCardProps> = ({
     // Initial load from BLE engine
     setPeers(meshEngine.getConnectedPeers());
 
-    // Hook into real BLE engine — fires immediately when a new phone is discovered
-    const prev = meshEngine.onPeersChanged;
-    meshEngine.onPeersChanged = (peers) => {
-      setPeers([...peers]);
-      if (prev) prev(peers);
-    };
+    // Multi-listener subscription (prevents clobbering HomeScreen / MeshScreen listeners)
+    const unsub = (meshEngine as any).subscribePeers
+      ? (meshEngine as any).subscribePeers((updatedPeers: MeshPeer[]) => {
+          setPeers([...updatedPeers]);
+        })
+      : undefined;
 
-    // Fallback poll every 5 seconds in case callback wasn't fired
+    // Fallback poll every 5 seconds
     const interval = setInterval(() => {
       setPeers(meshEngine.getConnectedPeers());
     }, 5000);
 
     return () => {
       clearInterval(interval);
-      // Restore previous callback
-      meshEngine.onPeersChanged = prev;
+      if (unsub) unsub();
     };
   }, []);
 

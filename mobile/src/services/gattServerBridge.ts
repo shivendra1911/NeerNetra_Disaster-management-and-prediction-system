@@ -6,7 +6,7 @@
  * and handles native hardware audio recording and speaker playback.
  */
 
-import { NativeModules, NativeEventEmitter, Platform, DeviceEventEmitter } from 'react-native';
+import { NativeModules, NativeEventEmitter, Platform, DeviceEventEmitter, Vibration } from 'react-native';
 
 const { NeerNetraGatt } = NativeModules;
 
@@ -50,10 +50,10 @@ export const startGattServer = async (
       emitter.removeAllListeners('onCentralDisconnected');
       emitter.removeAllListeners('onNativePeerFound');
       emitter.removeAllListeners('onNativeVoiceBurstReceived');
+      emitter.removeAllListeners('onNativeQuorumAlert');
     } catch {}
 
     packetListener = emitter.addListener('onPacketReceived', (event: { fromDevice: string; data: string }) => {
-      console.log(`[GattBridge] Packet from central ${event.fromDevice}`);
       onPacketReceived(event.fromDevice, event.data);
     });
 
@@ -79,10 +79,27 @@ export const startGattServer = async (
       } catch {}
     });
 
+    // Native 1/3rd sector quorum confirmed alert (landslide or 3+ phone collapse)
+    emitter.addListener('onNativeQuorumAlert', (event: any) => {
+      try {
+        DeviceEventEmitter.emit('NEERNETRA_QUORUM_ALERT', event);
+      } catch {}
+    });
+
     return true;
   } catch (err: any) {
     console.warn('[GattBridge] Failed to start GATT server:', err?.message);
     return false;
+  }
+};
+
+export const getLocalNodeId = async (): Promise<string> => {
+  if (Platform.OS !== 'android' || !NeerNetraGatt?.getLocalNodeId) return '';
+  try {
+    const id = await NeerNetraGatt.getLocalNodeId();
+    return typeof id === 'string' ? id : '';
+  } catch {
+    return '';
   }
 };
 
@@ -93,6 +110,116 @@ export const setLocalNodeId = async (nodeId: string): Promise<boolean> => {
   } catch {
     return false;
   }
+};
+
+export const markCallAnsweredNative = async (): Promise<boolean> => {
+  if (Platform.OS !== 'android' || !NeerNetraGatt?.markCallAnswered) return false;
+  try {
+    return await NeerNetraGatt.markCallAnswered();
+  } catch {
+    return false;
+  }
+};
+
+export const isNativeMeshActive = async (): Promise<boolean> => {
+  if (Platform.OS !== 'android' || !NeerNetraGatt?.isNativeMeshActive) return false;
+  try {
+    return Boolean(await NeerNetraGatt.isNativeMeshActive());
+  } catch {
+    return false;
+  }
+};
+
+export const setNativeLocalLocation = async (lat: number, lng: number): Promise<boolean> => {
+  if (Platform.OS !== 'android' || !NeerNetraGatt?.setLocalLocation) return false;
+  try {
+    return Boolean(await NeerNetraGatt.setLocalLocation(lat, lng));
+  } catch {
+    return false;
+  }
+};
+
+export const setNativeBackendGatewayUrl = async (url: string): Promise<boolean> => {
+  if (Platform.OS !== 'android' || !NeerNetraGatt?.setBackendGatewayUrl) return false;
+  try {
+    return Boolean(await NeerNetraGatt.setBackendGatewayUrl(url));
+  } catch {
+    return false;
+  }
+};
+
+export const reportNativeTremor = async (
+  deltaG: number,
+  durationMs: number,
+  sectorId: string = '',
+  activeNodes: number = 0,
+  simulate: boolean = false,
+  forceQuorum: boolean = false
+): Promise<string> => {
+  if (Platform.OS !== 'android' || !NeerNetraGatt?.reportLocalTremor) return 'UNAVAILABLE';
+  try {
+    return String(await NeerNetraGatt.reportLocalTremor(deltaG, durationMs, sectorId, activeNodes, simulate, forceQuorum));
+  } catch {
+    return 'ERROR';
+  }
+};
+
+export const reportNativeCollapse = async (
+  peakG: number,
+  freeFallMs: number,
+  sectorId: string = '',
+  activeNodes: number = 0,
+  simulate: boolean = false,
+  forceQuorum: boolean = false
+): Promise<string> => {
+  if (Platform.OS !== 'android' || !NeerNetraGatt?.reportLocalCollapse) return 'UNAVAILABLE';
+  try {
+    return String(await NeerNetraGatt.reportLocalCollapse(peakG, freeFallMs, sectorId, activeNodes, simulate, forceQuorum));
+  } catch {
+    return 'ERROR';
+  }
+};
+
+export const broadcastNativeQuorumAlert = async (
+  alertType: 'LANDSLIDE' | 'COLLAPSE',
+  lat: number,
+  lng: number,
+  radiusM: number,
+  sectorId: string,
+  affectedCount: number,
+  totalNodes: number,
+  threshold: number,
+  title: string,
+  message: string
+): Promise<boolean> => {
+  if (Platform.OS !== 'android' || !NeerNetraGatt?.broadcastQuorumAlert) return false;
+  try {
+    return Boolean(
+      await NeerNetraGatt.broadcastQuorumAlert(
+        alertType,
+        lat,
+        lng,
+        radiusM,
+        sectorId,
+        affectedCount,
+        totalNodes,
+        threshold,
+        title,
+        message
+      )
+    );
+  } catch {
+    return false;
+  }
+};
+
+export const subscribeToNativeQuorumAlert = (callback: (event: any) => void) => {
+  if (Platform.OS !== 'android' || !NeerNetraGatt) return () => {};
+  if (!emitter) {
+    emitter = new NativeEventEmitter(NeerNetraGatt);
+  }
+  const sub = emitter.addListener('onNativeQuorumAlert', callback);
+  return () => sub.remove();
 };
 
 /**
@@ -304,9 +431,25 @@ export const stopMeshForegroundService = async (): Promise<boolean> => {
  * Call when ending or declining a call to avoid the 20-second hang-up delay.
  */
 export const dismissIncomingCall = async (): Promise<boolean> => {
-  if (!NeerNetraGatt?.dismissIncomingCall) return false;
   try {
+    Vibration.cancel();
+    if (!NeerNetraGatt?.dismissIncomingCall) return false;
     return await NeerNetraGatt.dismissIncomingCall();
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Cancel all native and JS vibrations and alarms immediately.
+ */
+export const cancelAllVibrations = async (): Promise<boolean> => {
+  try {
+    Vibration.cancel();
+    if (NeerNetraGatt?.cancelAllVibrations) {
+      await NeerNetraGatt.cancelAllVibrations();
+    }
+    return true;
   } catch {
     return false;
   }
@@ -330,14 +473,13 @@ export const wakeUpScreenAndShowCall = async (
 };
 
 export const triggerNativeSosAlert = async (
-  senderName: string,
-  message: string,
-  lat: number,
-  lng: number
+  alertTitle: string,
+  alertBody: string,
+  senderId: string
 ): Promise<boolean> => {
   if (!NeerNetraGatt?.triggerNativeSosAlert) return false;
   try {
-    return await NeerNetraGatt.triggerNativeSosAlert(senderName, message, lat, lng);
+    return await NeerNetraGatt.triggerNativeSosAlert(alertTitle, alertBody, String(senderId || 'unknown'));
   } catch (err: any) {
     console.warn('[GattBridge] triggerNativeSosAlert error:', err?.message);
     return false;
@@ -574,6 +716,162 @@ export const clearNativeMessageCache = async (): Promise<boolean> => {
   } catch {
     return false;
   }
+};
+
+export interface DtnCacheEntry {
+  id: string;
+  nm: string;
+  la: number;
+  ln: number;
+  acc: number;
+  ts: number;
+  seq: number;
+  st: 'SOS' | 'SAFE' | 'HELPING';
+  sos?: string;
+  bat: number;
+  hop: number;
+  ack: boolean;
+  isStaleGps?: boolean;
+  path?: string[];
+}
+
+export interface DtnCacheStatus {
+  state: 'NORMAL_OFF' | 'ACTIVE_EMERGENCY_CACHE' | 'UPLOADING_FLUSH' | 'DRAINED_COOLDOWN';
+  manualDisasterMode: boolean;
+  zoneDisasterActive: boolean;
+  disasterReason: string;
+  hasValidatedInternet: boolean;
+  consecutiveUploadFailures: number;
+  cachedCount: number;
+  pendingCount: number;
+  syncedCount: number;
+  sosPendingCount: number;
+  lastUploadAtMs: number;
+  lastUploadedCount: number;
+  lastUploadError: string;
+  lastGatewayId?: string;
+  lastWorkingGatewayUrl?: string;
+  reachableNetwork?: boolean;
+  bleOnlyMode: boolean;
+  leCodedPhySupported: boolean;
+  outboxCount: number;
+  batteryPct: number;
+  maxNodes?: number;
+  bucketCount?: number;
+  trickleIntervalMs?: number;
+  trickleSuppressedCount?: number;
+  managedSuppressedCount?: number;
+  entries: DtnCacheEntry[];
+}
+
+export const setBleOnlyMode = async (enabled: boolean): Promise<boolean> => {
+  if (Platform.OS !== 'android' || !NeerNetraGatt?.setBleOnlyMode) return false;
+  try {
+    return Boolean(await NeerNetraGatt.setBleOnlyMode(enabled));
+  } catch {
+    return false;
+  }
+};
+
+export const getBleOnlyMode = async (): Promise<boolean> => {
+  if (Platform.OS !== 'android' || !NeerNetraGatt?.getBleOnlyMode) return false;
+  try {
+    return Boolean(await NeerNetraGatt.getBleOnlyMode());
+  } catch {
+    return false;
+  }
+};
+
+export const setDisasterCacheMode = async (
+  enabled: boolean,
+  reason: string = 'MANUAL_DEMO'
+): Promise<DtnCacheStatus | null> => {
+  if (Platform.OS !== 'android' || !NeerNetraGatt?.setDisasterCacheMode) return null;
+  try {
+    return (await NeerNetraGatt.setDisasterCacheMode(enabled, reason)) as DtnCacheStatus;
+  } catch {
+    return null;
+  }
+};
+
+export const setZoneDisasterActive = async (active: boolean, reason: string = ''): Promise<boolean> => {
+  if (Platform.OS !== 'android' || !NeerNetraGatt?.setZoneDisasterActive) return false;
+  try {
+    return Boolean(await NeerNetraGatt.setZoneDisasterActive(active, reason));
+  } catch {
+    return false;
+  }
+};
+
+export const getDtnCacheStatus = async (): Promise<DtnCacheStatus | null> => {
+  if (Platform.OS !== 'android' || !NeerNetraGatt?.getDtnCacheStatus) return null;
+  try {
+    return (await NeerNetraGatt.getDtnCacheStatus()) as DtnCacheStatus;
+  } catch {
+    return null;
+  }
+};
+
+export const flushDtnCacheNow = async (): Promise<boolean> => {
+  if (Platform.OS !== 'android' || !NeerNetraGatt?.flushDtnCacheNow) return false;
+  try {
+    return Boolean(await NeerNetraGatt.flushDtnCacheNow());
+  } catch {
+    return false;
+  }
+};
+
+export const simulateFloodCache = async (includeSos: boolean = true): Promise<DtnCacheStatus | null> => {
+  if (Platform.OS !== 'android' || !NeerNetraGatt?.simulateFloodCache) return null;
+  try {
+    return (await NeerNetraGatt.simulateFloodCache(includeSos)) as DtnCacheStatus;
+  } catch {
+    return null;
+  }
+};
+
+export const clearDtnCache = async (): Promise<DtnCacheStatus | null> => {
+  if (Platform.OS !== 'android' || !NeerNetraGatt?.clearDtnCache) return null;
+  try {
+    return (await NeerNetraGatt.clearDtnCache()) as DtnCacheStatus;
+  } catch {
+    return null;
+  }
+};
+
+export const recordLocalDtnSnapshot = async (
+  isSos: boolean,
+  reason: string,
+  lat: number,
+  lng: number,
+  acc: number = 20
+): Promise<boolean> => {
+  if (Platform.OS !== 'android' || !NeerNetraGatt?.recordLocalDtnSnapshot) return false;
+  try {
+    return Boolean(await NeerNetraGatt.recordLocalDtnSnapshot(isSos, reason, lat, lng, acc));
+  } catch {
+    return false;
+  }
+};
+
+export const subscribeToDtnCacheUpdates = (callback: (status: DtnCacheStatus) => void) => {
+  if (Platform.OS !== 'android' || !NeerNetraGatt) return () => {};
+  if (!emitter) {
+    emitter = new NativeEventEmitter(NeerNetraGatt);
+  }
+  const sub = emitter.addListener('onDtnCacheUpdated', callback);
+  return () => sub.remove();
+};
+
+export const subscribeToNativeMessageAck = (
+  callback: (event: { ackedMsgId: string; fromId: string; status: string }) => void
+) => {
+  if (Platform.OS !== 'android' || !NeerNetraGatt) return () => {};
+  if (!emitter) {
+    emitter = new NativeEventEmitter(NeerNetraGatt);
+  }
+  const sub = emitter.addListener('onNativeMessageAck', callback);
+  return () => sub.remove();
 };
 
 export const getAppPermissionsStatus = async (): Promise<AppPermissionsStatus | null> => {

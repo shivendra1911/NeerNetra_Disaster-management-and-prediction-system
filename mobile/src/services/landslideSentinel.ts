@@ -5,6 +5,7 @@ import { meshManager } from './bluetoothMesh';
 import { getCurrentDeviceLocation } from './locationService';
 import { saveSOSToOfflineQueue } from './offlineStorage';
 import { subscribeToNativeLandslide } from './gattServerBridge';
+import { postJsonParallel, getPrioritizedEndpoints } from './endpointConfig';
 
 export interface LandslideAlert {
   title: string;
@@ -83,6 +84,8 @@ class LandslideSentinel {
   }
 
   public stopMonitoring() {
+    try { Vibration.cancel(); } catch {}
+    this.alertActive = false;
     if (this.subscription) {
       try { this.subscription.remove(); } catch {}
       this.subscription = null;
@@ -125,10 +128,10 @@ class LandslideSentinel {
 
     const deltaFrom1G = Math.abs(vm - 1.0);
 
-    // If macroscopic phone handling is detected (e.g. user walking or picking up phone > 0.4g delta),
-    // this is human motion, not bedrock seismic tremor. Reset tremor timer.
-    if (deltaFrom1G > 0.40) {
+    // Macroscopic phone handling (walking/picking up phone > 0.55g) resets tremor timer
+    if (deltaFrom1G > 0.55) {
       this.tremorStartTime = 0;
+      this.lastSampleTime = 0;
       this.recentSampleDeltas = [];
       return;
     }
@@ -137,9 +140,10 @@ class LandslideSentinel {
     const isMicroTremor = delta >= 0.08 && delta <= 0.45;
 
     if (isMicroTremor) {
-      if (this.tremorStartTime === 0) {
+      if (this.tremorStartTime === 0 || (this.lastSampleTime > 0 && now - this.lastSampleTime > 2500)) {
         this.tremorStartTime = now;
       }
+      this.lastSampleTime = now;
 
       const elapsedMs = now - this.tremorStartTime;
       const elapsedSeconds = Math.floor(elapsedMs / 1000);
@@ -148,21 +152,23 @@ class LandslideSentinel {
         this.callbacks.onTremorDetected(elapsedSeconds);
       }
 
-      // If continuous pre-landslide harmonic vibrations persist >= 30 seconds:
+      // Sustained harmonic vibrations >= 30s -> broadcast t=12 & report to 1/3rd quorum pipeline
       if (elapsedMs >= 30000) {
-        // Single-phone tremor detection MUST NEVER trigger a local siren!
-        // It must only dispatch telemetry to the 1/3rd sector quorum pipeline
         this.tremorStartTime = 0;
+        this.lastSampleTime = 0;
+        const activeNodes = Math.max(3, meshManager.getActivePeersCount() + 1);
+        meshManager.broadcastTremorReport(delta, elapsedMs, this.currentSectorId, activeNodes, false, false).catch(() => {});
         getCurrentDeviceLocation().then((loc) => {
-          this.reportTremorToBackend(loc, 0.20, elapsedSeconds).catch(() => {});
+          this.reportTremorToBackend(loc, delta, elapsedSeconds).catch(() => {});
         }).catch(() => {
-          this.reportTremorToBackend({ lat: 11.5273, lng: 76.1242 }, 0.20, elapsedSeconds).catch(() => {});
+          this.reportTremorToBackend({ lat: 11.5273, lng: 76.1242 }, delta, elapsedSeconds).catch(() => {});
         });
       }
     } else {
-      // Small gap tolerance (allow up to 2 seconds of momentary pause in tremors)
-      if (this.tremorStartTime > 0 && now - this.tremorStartTime > 2000) {
+      // Gap tolerance measured from the LAST tremor sample (NOT tremorStartTime!)
+      if (this.tremorStartTime > 0 && this.lastSampleTime > 0 && (now - this.lastSampleTime > 2500)) {
         this.tremorStartTime = 0;
+        this.lastSampleTime = 0;
       }
     }
   }
@@ -201,6 +207,10 @@ class LandslideSentinel {
     // 1. High-intensity Haptic SOS Alarm
     try {
       Vibration.vibrate([0, 800, 200, 800, 200, 800, 400, 1200, 300, 1200], true);
+      // Auto-cancel vibration after 15 seconds to avoid endless buzzing
+      setTimeout(() => {
+        try { Vibration.cancel(); } catch {}
+      }, 15000);
     } catch {}
 
     // 2. High-volume Text-to-Speech Wake Warning
@@ -245,46 +255,39 @@ class LandslideSentinel {
     const dynamicSectorName = `Sector [${loc.lat.toFixed(3)}°N, ${loc.lng.toFixed(3)}°E]`;
     this.currentSectorId = dynamicSectorId;
 
-    const candidateUrls = [
-      'https://data-sih.vercel.app',
-      'http://192.168.0.185:3000',
-      'http://127.0.0.1:3000',
-      'http://localhost:3000',
-      'http://10.0.2.2:3000',
-      'http://192.168.0.185:8000',
-      'http://127.0.0.1:8000',
-      'http://localhost:8000',
-      'http://10.0.2.2:8000',
-    ];
-
-    for (const base of candidateUrls) {
-      try {
-        const controller = new AbortController();
-        const tId = setTimeout(() => controller.abort(), 1200);
-        const res = await fetch(`${base}/api/landslide/report`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          signal: controller.signal,
-          body: JSON.stringify({
-            device_uuid: meshManager.getMyDeviceId(),
-            sector_id: dynamicSectorId,
-            sector_name: dynamicSectorName,
-            lat: loc.lat,
-            lng: loc.lng,
-            tremor_g: tremorG,
-            frequency_hz: 18.5,
-            duration_s: durationS,
-          }),
-        });
-        clearTimeout(tId);
-        if (res.ok) {
-          const data = await res.json();
-          if (data.is_confirmed && !this.alertActive) {
-            this.triggerLandslideAlarm(durationS, true);
-          }
-          break;
-        }
-      } catch {}
+    const activeNodes = Math.max(3, meshManager.getActivePeersCount() + 1);
+    const res = await postJsonParallel('/api/landslide/report', {
+      device_uuid: meshManager.getMyDeviceId(),
+      sector_id: dynamicSectorId,
+      sector_name: dynamicSectorName,
+      lat: loc.lat,
+      lng: loc.lng,
+      tremor_g: tremorG,
+      frequency_hz: 18.5,
+      duration_s: durationS,
+      total_active_phones: activeNodes,
+      active_sector_nodes: activeNodes,
+    });
+    if (res?.data && (res.data.is_confirmed || res.data.quorum_reached)) {
+      const affected = Number(res.data.tremor_device_count || res.data.affected_count || 2);
+      const total = Number(res.data.total_active_phones || activeNodes);
+      const thr = Number(res.data.quorum_threshold || Math.max(2, Math.ceil(total / 3)));
+      // Broadcast area-wide QUORUM_ALERT (t=14, TTL=32) to ring & alert ALL phones in this sector offline!
+      meshManager.broadcastQuorumAlert(
+        'LANDSLIDE',
+        loc.lat,
+        loc.lng,
+        2500,
+        dynamicSectorId,
+        affected,
+        total,
+        thr,
+        '⛰️ LANDSLIDE CONFIRMED BY 1/3RD SECTOR CONSENSUS',
+        `${affected}/${total} devices in ${dynamicSectorName} confirmed sustained tremors — EVACUATE NOW!`
+      ).catch(() => {});
+      if (!this.alertActive) {
+        this.triggerLandslideAlarm(durationS, true);
+      }
     }
   }
 
@@ -292,30 +295,12 @@ class LandslideSentinel {
     this.alertActive = false;
     this.activeAlert = null;
     this.tremorStartTime = 0;
+    this.lastSampleTime = 0;
     try { Vibration.cancel(); } catch {}
     try { Speech.stop(); } catch {}
 
     meshManager.broadcastSafe().catch(() => {});
-
-    // Cancel on backend
-    const candidateUrls = [
-      'https://data-sih.vercel.app',
-      'http://192.168.0.185:3000',
-      'http://127.0.0.1:3000',
-      'http://localhost:3000',
-      'http://10.0.2.2:3000',
-      'http://192.168.0.185:8000',
-      'http://127.0.0.1:8000',
-      'http://localhost:8000',
-      'http://10.0.2.2:8000',
-    ];
-    for (const base of candidateUrls) {
-      fetch(`${base}/api/landslide/cancel`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sector_id: this.currentSectorId }),
-      }).catch(() => {});
-    }
+    postJsonParallel('/api/landslide/cancel', { sector_id: this.currentSectorId }, 3000).catch(() => {});
 
     if (this.callbacks.onAlertCancelled) {
       this.callbacks.onAlertCancelled();
@@ -323,8 +308,8 @@ class LandslideSentinel {
   }
 
   /**
-   * Testing & simulation hook: Triggers full 1/3rd Sector Quorum Consensus
-   * using real GPS coordinates and live device telemetry.
+   * Testing & simulation hook: Triggers real 1/3rd Sector Quorum Consensus
+   * across BOTH offline mesh (t=12 + t=14) AND online cloud/LAN endpoints.
    */
   public async simulateOneThirdSectorQuorum(customLoc?: { lat: number; lng: number }) {
     let loc = customLoc;
@@ -334,7 +319,7 @@ class LandslideSentinel {
       } catch {}
     }
     if (!loc) {
-      loc = { lat: 27.6015, lng: 77.5975 };
+      loc = { lat: 28.5460, lng: 77.2734 };
     }
 
     const secLat = loc.lat.toFixed(2).replace('.', '_');
@@ -344,50 +329,49 @@ class LandslideSentinel {
     this.currentSectorId = dynamicSectorId;
 
     const myDeviceId = meshManager.getMyDeviceId();
-    const candidateUrls = [
-      'https://data-sih.vercel.app',
-      'http://192.168.0.185:3000',
-      'http://127.0.0.1:3000',
-      'http://localhost:3000',
-      'http://10.0.2.2:3000',
-      'http://192.168.0.185:8000',
-      'http://127.0.0.1:8000',
-      'http://localhost:8000',
-      'http://10.0.2.2:8000',
-    ];
-
+    const activeNodes = Math.max(3, meshManager.getActivePeersCount() + 1);
+    const threshold = Math.max(2, Math.ceil(activeNodes / 3));
     const simPeers = [
       { device_uuid: myDeviceId, lat: loc.lat, lng: loc.lng, tremor_g: 0.22, frequency_hz: 18.5 },
       { device_uuid: `PEER_LS_ALPHA_${Date.now().toString(36).slice(-4)}`, lat: Number((loc.lat + 0.0002).toFixed(5)), lng: Number((loc.lng + 0.0002).toFixed(5)), tremor_g: 0.24, frequency_hz: 18.3 },
       { device_uuid: `PEER_LS_BETA_${Date.now().toString(36).slice(-4)}`, lat: Number((loc.lat - 0.0002).toFixed(5)), lng: Number((loc.lng - 0.0002).toFixed(5)), tremor_g: 0.21, frequency_hz: 18.6 },
     ];
 
-    // Transmit 3 co-located devices to achieve 1/3rd quorum consensus in the sector
-    for (const p of simPeers) {
-      for (const base of candidateUrls) {
-        try {
-          const controller = new AbortController();
-          const tId = setTimeout(() => controller.abort(), 1200);
-          const res = await fetch(`${base}/api/landslide/report`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            signal: controller.signal,
-            body: JSON.stringify({
-              device_uuid: p.device_uuid,
-              sector_id: dynamicSectorId,
-              sector_name: dynamicSectorName,
-              lat: p.lat,
-              lng: p.lng,
-              tremor_g: p.tremor_g,
-              frequency_hz: p.frequency_hz,
-              duration_s: 30,
-            }),
-          });
-          clearTimeout(tId);
-          if (res.ok) break;
-        } catch {}
-      }
-    }
+    // 1. Broadcast offline mesh tremor + confirmed QUORUM_ALERT (TTL=32) to wake all nearby phones immediately
+    meshManager.broadcastTremorReport(0.22, 30000, dynamicSectorId, activeNodes, true, true).catch(() => {});
+
+    // 2. Transmit real quorum reports to backend portals in parallel and await completion
+    await Promise.allSettled(
+      simPeers.map((p) =>
+        postJsonParallel('/api/landslide/report', {
+          device_uuid: p.device_uuid,
+          sector_id: dynamicSectorId,
+          sector_name: dynamicSectorName,
+          lat: p.lat,
+          lng: p.lng,
+          tremor_g: p.tremor_g,
+          frequency_hz: p.frequency_hz,
+          duration_s: 30,
+          total_active_phones: Math.max(3, activeNodes),
+          active_sector_nodes: Math.max(3, activeNodes),
+          simulate: true,
+        }, 4500)
+      )
+    );
+
+    // Explicitly broadcast location-scoped QUORUM_ALERT with actual counts
+    meshManager.broadcastQuorumAlert(
+      'LANDSLIDE',
+      loc.lat,
+      loc.lng,
+      2500,
+      dynamicSectorId,
+      simPeers.length,
+      Math.max(3, activeNodes),
+      threshold,
+      '⛰️ LANDSLIDE CONFIRMED BY 1/3RD SECTOR CONSENSUS',
+      `${simPeers.length}/${Math.max(3, activeNodes)} devices in ${dynamicSectorName} confirmed tremors — EVACUATE NOW!`
+    ).catch(() => {});
 
     this.triggerLandslideAlarm(30, true);
   }

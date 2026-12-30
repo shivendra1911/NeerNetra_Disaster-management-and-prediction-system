@@ -15,6 +15,7 @@ import ScrollVideoHero from "@/components/CinematicHero/ScrollVideoHero";
 import MobilePairingModal from "@/components/Dashboard/MobilePairingModal";
 import RegionalAlertBroadcastModal from "@/components/Dashboard/RegionalAlertBroadcastModal";
 import SafeRouteGuidelineModal from "@/components/Dashboard/SafeRouteGuidelineModal";
+import DisasterConfirmationBanner from "@/components/Dashboard/DisasterConfirmationBanner";
 import CommandFAB, {
   FabAction,
   getCustomIcon,
@@ -553,6 +554,17 @@ export default function NationalSentinelPage() {
           onToggleMobileSiren={handleToggleMobileSiren}
         />
 
+        {/* Global Multi-Phone Quorum Disaster Confirmation Alert Bar */}
+        <DisasterConfirmationBanner
+          activeZoneCenter={selectedZone.center}
+          activeZoneName={selectedZone.name}
+          onFocusCoordinates={(lat, lng) => {
+            if (typeof window !== "undefined") {
+              window.location.href = `/radar?lat=${lat}&lng=${lng}`;
+            }
+          }}
+        />
+
         {/* GOVERNMENT EMERGENCY MOBILE SIREN DISPATCH CONSOLE
             Only takes up screen space when there's something the operator
             actually needs to act on (active or halted) — no permanent
@@ -684,6 +696,8 @@ export default function NationalSentinelPage() {
 
             {/* USAR Structural Collapse Kinetic Sentinel Panel */}
             <BuildingCollapsePanel
+              activeZoneCenter={selectedZone.center}
+              activeZoneName={selectedZone.name}
               onDispatchUSAR={(cid) => {
                 showToast(`USAR Brigade dispatched to structural collapse #${cid.slice(-6).toUpperCase()}`);
               }}

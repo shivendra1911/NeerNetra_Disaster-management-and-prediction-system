@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { View, StyleSheet, Text, TouchableOpacity, Platform, Alert, DeviceEventEmitter } from 'react-native';
+import React, { useState, useEffect, useRef } from 'react';
+import { View, StyleSheet, Text, TouchableOpacity, Platform, Alert, DeviceEventEmitter, Vibration } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { NavigationContainer } from '@react-navigation/native';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
@@ -49,6 +49,12 @@ import { mobileSirenListener, MobileSirenEvent } from '../services/mobileSirenLi
 import {
   getPendingEmergencyIntent,
   clearPendingEmergencyIntent,
+  dismissIncomingCall,
+  cancelAllVibrations,
+  markCallAnsweredNative,
+  setNativeLocalLocation,
+  setZoneDisasterActive,
+  recordLocalDtnSnapshot,
   subscribeToEmergencyWakeUp,
   getHardwareSensorStatus,
   subscribeToNativeLandslide,
@@ -117,6 +123,12 @@ export const HomeScreen: React.FC = () => {
 
   // Active top navigation tab state
   const [currentTab, setCurrentTab] = useState<CitizenTab>('status');
+  const currentTabRef = useRef<CitizenTab>('status');
+  useEffect(() => {
+    currentTabRef.current = currentTab;
+  }, [currentTab]);
+  const meshInitPromiseRef = useRef<Promise<any> | null>(null);
+  const meshSubsRef = useRef<Array<() => void>>([]);
   const [targetHavenCoords, setTargetHavenCoords] = useState<{ lat: number; lng: number } | null>(null);
 
   // BLE Intercom / Calling States
@@ -147,6 +159,17 @@ export const HomeScreen: React.FC = () => {
     Boolean(forcedSiren?.active) ||
     isUserInDangerZone ||
     sosStatus === 'SOS';
+
+  // Feed Lock 1 (Zone Disaster) into native DTN cache gate without caching on normal days
+  useEffect(() => {
+    if (forcedSiren?.active) {
+      setZoneDisasterActive(true, 'ACTIVE_SIREN').catch(() => {});
+    } else if (isUserInDangerZone) {
+      setZoneDisasterActive(true, 'RED_FLOOD_PREDICTION').catch(() => {});
+    } else {
+      setZoneDisasterActive(false, '').catch(() => {});
+    }
+  }, [forcedSiren?.active, isUserInDangerZone]);
 
   useEffect(() => {
     initDeviceUuid();
@@ -180,12 +203,16 @@ export const HomeScreen: React.FC = () => {
     });
 
     // Emergency Wake-Up listener (Handles incoming calls & SOS alerts when phone is woken up or locked)
-    const handleWakeIntent = (data: any) => {
+    const handleWakeIntent = async (data: any) => {
       if (!data) return;
       console.log('[HomeScreen] 🚨 Processed emergency wake-up intent from lock screen:', data);
       if (data.emergency_type === 'CALL_REQ' || data.emergency_type === 'GROUP_CALL' || data.caller_name) {
         if (data.auto_answer) {
           console.log('[HomeScreen] 📞 Auto-answering call accepted via WhatsApp-style incoming call screen!');
+          // Ensure bleEngine.init() has loaded native persistent nodeId BEFORE sending CALL_ACCEPT!
+          if (meshInitPromiseRef.current) {
+            try { await meshInitPromiseRef.current; } catch {}
+          }
           const caller = {
             id: data.caller_id || 'remote_node',
             name: data.caller_name || 'Emergency Node',
@@ -195,6 +222,7 @@ export const HomeScreen: React.FC = () => {
           };
           setActiveCallPeer(caller);
           setIncomingCaller(null);
+          markCallAnsweredNative().catch(() => {});
           (meshEngine as any).acceptCall(data.caller_id || 'remote_node');
         } else {
           setIncomingCaller({
@@ -284,7 +312,37 @@ export const HomeScreen: React.FC = () => {
       });
     });
 
+    // 7. Listen for native/mesh area-wide QUORUM_ALERT (1/3rd landslide or 3+ collapse!)
+    const subQuorumAlert = DeviceEventEmitter.addListener('NEERNETRA_QUORUM_ALERT', (ev: any) => {
+      if (!ev) return;
+      const alertType = String(ev.alertType || 'LANDSLIDE').toUpperCase();
+      setForcedSiren({
+        active: true,
+        zoneName: ev.sectorId || 'Affected Sector',
+        message: ev.message || `${alertType} CONFIRMED BY SECTOR CONSENSUS — EVACUATE NOW!`,
+        authorizedBy: 'NeerNetra 1/3rd Quorum Consensus',
+        timestamp: new Date().toISOString(),
+      } as any);
+      setShowRedAlertOverlay(true);
+      setSosStatus('SOS');
+      if (alertType === 'LANDSLIDE') {
+        setLandslideAlert({
+          title: ev.title || '⛰️ LANDSLIDE CONFIRMED BY 1/3RD SECTOR CONSENSUS',
+          message: ev.message || 'Evacuate to high ground immediately!',
+          tremorFrequencyHz: 18.5,
+          durationSeconds: 30,
+          timestamp: Date.now(),
+          location: { lat: Number(ev.lat || 0), lng: Number(ev.lng || 0) },
+        });
+      } else if (ev.affectedCount) {
+        setQuorumCount(Number(ev.affectedCount));
+      }
+    });
+
     return () => {
+      subQuorumAlert.remove();
+      meshSubsRef.current.forEach((fn) => { try { fn(); } catch {} });
+      meshSubsRef.current = [];
       unsubHardwareSensorStream();
       unsubNativeLandslide();
       unsubNativeStorm();
@@ -312,17 +370,23 @@ export const HomeScreen: React.FC = () => {
       const cachedLoc = await getLastKnownLocation();
       setLastLocation(cachedLoc);
 
-      // Initialize mesh engine listeners
-      meshEngine.onPeersChanged = (newPeers: MeshPeer[]) => {
+      // Clean up any previous mesh/emitter subscriptions before registering fresh ones
+      meshSubsRef.current.forEach((fn) => { try { fn(); } catch {} });
+      meshSubsRef.current = [];
+
+      // Sync persistent native GPS location
+      if (cachedLoc?.lat && cachedLoc?.lng) {
+        setNativeLocalLocation(cachedLoc.lat, cachedLoc.lng).catch(() => {});
+      }
+
+      // Multi-listener peer updates (no single-slot callback clobbering!)
+      const unsubPeers = meshEngine.subscribePeers((newPeers: MeshPeer[]) => {
         const genuine = newPeers.filter((p) => !isMockOrFalsePeer(p.id, p.name));
         setPeers(genuine);
         setPeerCount(genuine.length);
-      };
-      (meshEngine as any).onPeerDiscovered = (peer: MeshPeer) => {
-        const current = meshEngine.getConnectedPeers();
-        setPeers([...current]);
-        setPeerCount(current.length);
-      };
+      });
+      meshSubsRef.current.push(unsubPeers);
+
       (meshEngine as any).onSOSRelayed = async () => {
         checkOfflineQueue();
       };
@@ -331,39 +395,27 @@ export const HomeScreen: React.FC = () => {
       if (Platform.OS !== 'web') {
         const modelName = getDeviceModelName();
         const nodeName = `Citizen [${modelName || storedUuid.substring(0, 8)}]`;
-        await bleEngine.init(storedUuid, nodeName);
+        const initP = bleEngine.init(storedUuid, nodeName);
+        meshInitPromiseRef.current = initP;
+        await initP;
+        const resolvedId = bleEngine.getMyDeviceId();
+        if (resolvedId && resolvedId !== storedUuid) {
+          setDeviceUuid(resolvedId);
+        }
         const initialPeers = meshEngine.getConnectedPeers();
         setPeers([...initialPeers]);
         setPeerCount(initialPeers.length);
 
-        (meshEngine as any).onIncomingCall = (caller: any) => {
-          console.log('[HomeScreen] 📞 Received incoming call:', caller);
-          setIncomingCaller(caller);
-        };
-        (meshEngine as any).onOutgoingCall = (call: any) => {
-          console.log('[HomeScreen] 📞 Outgoing call initiated:', call);
-          setActiveCallPeer({
-            id: call.id,
-            name: call.name,
-            distance: call.distance || 50,
-            hopCount: call.hopCount || 1,
-            isGroupCall: Boolean(call.isGroupCall),
-            status: 'CALLING',
-          });
-        };
-        // Backup: also listen via DeviceEventEmitter so call modal ALWAYS shows even if notification permission is denied
-        DeviceEventEmitter.addListener('NEERNETRA_INCOMING_CALL', (data: any) => {
-          console.log('[HomeScreen] 📞 Incoming call via DeviceEventEmitter:', data);
+        const s1 = DeviceEventEmitter.addListener('NEERNETRA_INCOMING_CALL', (data: any) => {
           setIncomingCaller({
             id: data.callerId,
             name: data.callerName,
             distance: data.distance || 50,
             hopCount: data.hopCount || 1,
-            isGroupCall: data.isGroupCall || false,
+            isGroupCall: Boolean(data.isGroupCall),
           });
         });
-        DeviceEventEmitter.addListener('NEERNETRA_OUTGOING_CALL', (call: any) => {
-          console.log('[HomeScreen] 📞 Outgoing call via DeviceEventEmitter:', call);
+        const s2 = DeviceEventEmitter.addListener('NEERNETRA_OUTGOING_CALL', (call: any) => {
           setActiveCallPeer({
             id: call.id,
             name: call.name,
@@ -373,8 +425,7 @@ export const HomeScreen: React.FC = () => {
             status: 'CALLING',
           });
         });
-        DeviceEventEmitter.addListener('NEERNETRA_CALL_ANSWERED', (data: any) => {
-          console.log('[HomeScreen] 📞 Call answered via DeviceEventEmitter:', data);
+        const s3 = DeviceEventEmitter.addListener('NEERNETRA_CALL_ANSWERED', (data: any) => {
           setActiveCallPeer((prev) => ({
             id: data?.peerId || prev?.id || 'peer',
             name: data?.responderName || prev?.name || 'Citizen Node',
@@ -384,41 +435,26 @@ export const HomeScreen: React.FC = () => {
             status: 'CONNECTED',
           }));
         });
-        DeviceEventEmitter.addListener('NEERNETRA_CALL_ENDED', () => {
-          console.log('[HomeScreen] 📞 Call ended via DeviceEventEmitter');
+        const s4 = DeviceEventEmitter.addListener('NEERNETRA_CALL_ENDED', (data: any) => {
+          try { Vibration.cancel(); } catch {}
+          cancelAllVibrations().catch(() => {});
+          dismissIncomingCall().catch(() => {});
           setActiveCallPeer(null);
           setIncomingCaller(null);
+          if (data?.reason === 'declined') {
+            Alert.alert('Call Declined', 'The peer declined or is unavailable.');
+          }
         });
-        (meshEngine as any).onCallAnswered = (peerId: string, peerName?: string) => {
-          console.log('[HomeScreen] 📞 Call answered by:', peerId);
-          setActiveCallPeer((prev) => ({
-            id: peerId,
-            name: peerName || prev?.name || `Citizen [${peerId.replace(/[^a-zA-Z0-9]/g, '').slice(-4)}]`,
-            distance: prev?.distance || 50,
-            hopCount: prev?.hopCount || 1,
-            isGroupCall: prev?.isGroupCall || false,
-            status: 'CONNECTED',
-          }));
-        };
-        (meshEngine as any).onCallDeclined = (peerId: string) => {
-          console.log('[HomeScreen] 📞 Call declined by:', peerId);
-          setActiveCallPeer(null);
-          Alert.alert('Call Declined', 'The peer declined or is unavailable.');
-        };
-        (meshEngine as any).onCallEnded = (peerId: string) => {
-          console.log('[HomeScreen] 📞 Call ended with:', peerId);
-          setActiveCallPeer(null);
-          setIncomingCaller(null);
-        };
-        (meshEngine as any).onMessageReceived = (msg: any) => {
-          console.log('[HomeScreen] 💬 Message received:', msg);
-          if (currentTab !== 'mesh') {
+        const unsubMsg = (meshEngine as any).subscribeMessages((msg: any) => {
+          if (currentTabRef.current !== 'mesh') {
             Alert.alert(`💬 ${msg.senderName}`, msg.text, [
               { text: 'Open Chat', onPress: () => setCurrentTab('mesh') },
               { text: 'Dismiss', style: 'cancel' },
             ]);
           }
-        };
+        });
+        meshSubsRef.current.push(() => s1.remove(), () => s2.remove(), () => s3.remove(), () => s4.remove(), unsubMsg);
+
         (meshEngine as any).onStateChange = (state: string) => {
           if (state === 'PoweredOff') setNetworkMode('OFFLINE_QUEUED');
         };
@@ -527,6 +563,8 @@ export const HomeScreen: React.FC = () => {
     if (networkMode === 'BLE_MESH') {
       (meshEngine as any).broadcastSOS(payload);
     }
+    // Single-SOS privacy rule: cache ONLY this victim's SOS entry so it hops out via DTN
+    recordLocalDtnSnapshot(true, type, payload.lat, payload.lng, 20).catch(() => {});
     await sendSOSPayload(payload);
     start5SecDisasterLocationStream(deviceUuid);
     await checkOfflineQueue();
@@ -534,6 +572,9 @@ export const HomeScreen: React.FC = () => {
 
   const handleAcceptIncomingCall = async () => {
     if (!incomingCaller) return;
+    try { Vibration.cancel(); } catch {}
+    cancelAllVibrations().catch(() => {});
+    markCallAnsweredNative().catch(() => {});
     await (meshEngine as any).acceptCall(incomingCaller.id);
     setActiveCallPeer({ ...incomingCaller, status: 'CONNECTED' });
     setIncomingCaller(null);
@@ -541,12 +582,18 @@ export const HomeScreen: React.FC = () => {
 
   const handleDeclineIncomingCall = () => {
     if (!incomingCaller) return;
+    try { Vibration.cancel(); } catch {}
+    cancelAllVibrations().catch(() => {});
+    dismissIncomingCall().catch(() => {});
     const callerId = incomingCaller.id;
     setIncomingCaller(null);
     (meshEngine as any).declineCall(callerId).catch(() => {});
   };
 
   const handleEndActiveCall = () => {
+    try { Vibration.cancel(); } catch {}
+    cancelAllVibrations().catch(() => {});
+    dismissIncomingCall().catch(() => {});
     if (activeCallPeer) {
       const peerId = activeCallPeer.id;
       setActiveCallPeer(null);
@@ -561,7 +608,7 @@ export const HomeScreen: React.FC = () => {
         loc = await getCurrentDeviceLocation();
       } catch {}
     }
-    const finalLoc = loc || { lat: 27.6015, lng: 77.5975 };
+    const finalLoc = loc || { lat: 28.5460, lng: 77.2734 };
 
     setQuorumCount(0);
     setCollapseCountdown(60);
@@ -584,7 +631,7 @@ export const HomeScreen: React.FC = () => {
         loc = await getCurrentDeviceLocation();
       } catch {}
     }
-    const finalLoc = loc || { lat: 27.6015, lng: 77.5975 };
+    const finalLoc = loc || { lat: 28.5460, lng: 77.2734 };
 
     setQuorumCount(3);
     setCollapseCountdown(60);
@@ -607,7 +654,7 @@ export const HomeScreen: React.FC = () => {
         loc = await getCurrentDeviceLocation();
       } catch {}
     }
-    const finalLoc = loc || { lat: 27.6015, lng: 77.5975 };
+    const finalLoc = loc || { lat: 28.5460, lng: 77.2734 };
     landslideSentinel.simulateLandslideTremor(finalLoc);
   };
 

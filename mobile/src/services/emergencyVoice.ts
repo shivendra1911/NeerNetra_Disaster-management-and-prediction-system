@@ -12,7 +12,10 @@ export const triggerEmergencyVoiceAudio = async () => {
       500, 600, 100, 600, 100, 600, // O
       500, 200, 100, 200, 100, 200, // S
     ];
-    Vibration.vibrate(PATTERN, true);
+    Vibration.vibrate(PATTERN, false);
+    setTimeout(() => {
+      try { Vibration.cancel(); } catch {}
+    }, 10000);
 
     // 2. Play a very loud Text-To-Speech siren/voice
     Speech.speak('EMERGENCY! RED ALERT! EVACUATE TO THE NEAREST SAFE ZONE IMMEDIATELY!', {

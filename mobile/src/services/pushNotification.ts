@@ -1,6 +1,16 @@
 import * as Notifications from 'expo-notifications';
-import { Platform } from 'react-native';
-import { playEmergencyAlert } from './emergencyAudio';
+import { Platform, Vibration } from 'react-native';
+import { playEmergencyAlert, stopEmergencyAlert } from './emergencyAudio';
+import { cancelAllVibrations } from './gattServerBridge';
+
+// Listen for user tapping, dismissing, or interacting with notifications
+Notifications.addNotificationResponseReceivedListener(() => {
+  try {
+    Vibration.cancel();
+    stopEmergencyAlert();
+    cancelAllVibrations().catch(() => {});
+  } catch {}
+});
 
 // Configure notification behavior
 Notifications.setNotificationHandler({

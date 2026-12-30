@@ -489,6 +489,8 @@ class CollapseEventPayload(BaseModel):
     rubble_duration_s: float = Field(default=8.0, ge=0.0)
     timestamp: Optional[str] = None
     notes: Optional[str] = None
+    active_sector_nodes: Optional[int] = None
+    total_active_phones: Optional[int] = None
 
 class CollapseCancelPayload(BaseModel):
     device_uuid: str = Field(..., min_length=1, max_length=128)
@@ -507,6 +509,8 @@ class LandslideReportPayload(BaseModel):
     duration_s: float = Field(default=30.0, ge=0.0)
     timestamp: Optional[str] = None
     notes: Optional[str] = None
+    active_sector_nodes: Optional[int] = None
+    total_active_phones: Optional[int] = None
 
 class LandslideCancelPayload(BaseModel):
     sector_id: str = Field(default="sector_wayanad_04")
@@ -1083,7 +1087,7 @@ def cancel_collapse_alarm(payload: CollapseCancelPayload):
                 cl["reporting_devices"].remove(payload.device_uuid)
                 cl["reports"] = [r for r in cl["reports"] if r["device_uuid"] != payload.device_uuid]
                 cl["trapped_headcount"] = len(cl["reporting_devices"])
-                if len(cl["reporting_devices"]) < 3 and cl["status"] == "CONFIRMED_COLLAPSE":
+                if len(cl["reporting_devices"]) < cl.get("quorum_threshold", 3) and cl["status"] == "CONFIRMED_COLLAPSE":
                     cl["status"] = "PENDING_QUORUM"
                 if len(cl["reporting_devices"]) == 0:
                     cl["status"] = "RESOLVED_SAFE"
@@ -1163,15 +1167,21 @@ def report_landslide_event(payload: LandslideReportPayload, background_tasks: Ba
     with db_lock:
         landslide_reports_db.append(report_entry)
 
-        # Get or initialize sector
+        # Get or initialize sector with dynamic active node count (no hardcoded 9!)
+        nearby_live = sum(
+            1 for v in location_history_db.values()
+            if abs(float(v.get("lat", 0.0)) - payload.lat) <= 0.025 and abs(float(v.get("lng", 0.0)) - payload.lng) <= 0.025
+        )
+        supplied_total = int(payload.total_active_phones or payload.active_sector_nodes or 0)
+        dyn_total = max(3, nearby_live, supplied_total)
         if sector_id not in landslide_sectors_db:
             landslide_sectors_db[sector_id] = {
                 "sector_id": sector_id,
                 "sector_name": payload.sector_name or f"Sector: {sector_id}",
                 "lat": payload.lat,
                 "lng": payload.lng,
-                "total_active_phones": 9,
-                "quorum_threshold": 3,
+                "total_active_phones": dyn_total,
+                "quorum_threshold": max(2, math.ceil(dyn_total / 3.0)),
                 "status": "MONITORING",
                 "reporting_devices": [],
                 "reports": [],
@@ -1191,15 +1201,16 @@ def report_landslide_event(payload: LandslideReportPayload, background_tasks: Ba
         sec["lat"] = payload.lat
         sec["lng"] = payload.lng
 
-        # Append report to sector and prune older than 60s
+        # Append report to sector and prune older than 15 minutes (aligned with Next.js API)
         sec["reports"].append(report_entry)
-        sec["reports"] = [r for r in sec["reports"] if now_ts - r.get("timestamp_sec", now_ts) <= 60.0]
+        sec["reports"] = [r for r in sec["reports"] if now_ts - r.get("timestamp_sec", now_ts) <= 900.0]
 
         # Calculate unique reporting devices
         unique_devices = list(set(r["device_uuid"] for r in sec["reports"]))
         sec["reporting_devices"] = unique_devices
 
-        total_phones = sec.get("total_active_phones", 9)
+        total_phones = max(3, len(unique_devices), dyn_total, int(sec.get("total_active_phones") or 3))
+        sec["total_active_phones"] = total_phones
         # Strict 1/3rd Consensus Threshold: N >= max(2, ceil(total_phones / 3))
         quorum_threshold = max(2, math.ceil(total_phones / 3.0))
         sec["quorum_threshold"] = quorum_threshold

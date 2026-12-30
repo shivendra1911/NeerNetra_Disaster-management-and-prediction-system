@@ -8,6 +8,7 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ServiceInfo;
 import android.os.Binder;
 import android.os.Build;
 import android.os.Handler;
@@ -76,9 +77,13 @@ public class NeerNetraWatchdogService extends Service {
                 .setPriority(NotificationCompat.PRIORITY_MIN)
                 .build();
 
-            startForeground(NOTIFICATION_ID, notification);
-        } catch (Exception e) {
-            Log.w(TAG, "Watchdog startForeground exception: " + e.getMessage());
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+            } else {
+                startForeground(NOTIFICATION_ID, notification);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Watchdog startForeground exception: " + t.getMessage());
         }
     }
 
@@ -107,7 +112,13 @@ public class NeerNetraWatchdogService extends Service {
                 PendingIntent pi = PendingIntent.getBroadcast(this, 8888, restartIntent, flags);
                 long triggerAt = SystemClock.elapsedRealtime() + 15 * 60 * 1000;
 
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    if (am.canScheduleExactAlarms()) {
+                        am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+                    } else {
+                        am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+                    }
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
                 } else {
                     am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);

@@ -28,7 +28,7 @@ export async function GET() {
       (r) => nowTs - (r.timestamp_sec || nowTs) <= 900.0
     );
     const uniqueDevices = Array.from(new Set(activeReports.map((r) => r.device_uuid)));
-    const totalPhones = sec.total_active_phones || 9;
+    const totalPhones = Math.max(3, Number(sec.total_active_phones || uniqueDevices.length || 3));
     const threshold = Math.max(2, Math.ceil(totalPhones / 3.0));
 
     let status = sec.status;

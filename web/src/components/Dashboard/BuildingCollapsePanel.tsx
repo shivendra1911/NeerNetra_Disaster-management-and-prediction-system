@@ -1,7 +1,8 @@
 "use client";
 
 import React, { useState, useEffect } from "react";
-import { AlertTriangle, ShieldAlert, CheckCircle2, Navigation, Clock, Activity, RotateCcw, Zap } from "lucide-react";
+import { AlertTriangle, ShieldAlert, CheckCircle2, Navigation, Clock, Activity, RotateCcw, Zap, Smartphone } from "lucide-react";
+import { resolveAreaName } from "@/lib/areaResolver";
 
 export interface CollapseCluster {
   cluster_id: string;
@@ -17,18 +18,27 @@ export interface CollapseCluster {
   max_peak_g: number;
   average_confidence: number;
   elapsed_seconds?: number;
+  area_name?: string;
+  disaster_type?: string;
+  disaster_title?: string;
+  disaster_description?: string;
+  confirmation_evidence?: string;
 }
 
 interface BuildingCollapsePanelProps {
   collapseClusters?: CollapseCluster[];
   onDispatchUSAR?: (clusterId: string) => void;
   onFocusCoordinates?: (lat: number, lng: number) => void;
+  activeZoneCenter?: [number, number];
+  activeZoneName?: string;
 }
 
 export default function BuildingCollapsePanel({
   collapseClusters: propClusters,
   onDispatchUSAR,
   onFocusCoordinates,
+  activeZoneCenter,
+  activeZoneName,
 }: BuildingCollapsePanelProps) {
   const [clusters, setClusters] = useState<CollapseCluster[]>(propClusters || []);
   const [dispatchedIds, setDispatchedIds] = useState<Set<string>>(new Set());
@@ -50,12 +60,12 @@ export default function BuildingCollapsePanel({
       return;
     }
     fetchClusters();
-    const timer = setInterval(fetchClusters, 5000);
+    const timer = setInterval(fetchClusters, 2000);
     return () => clearInterval(timer);
   }, [propClusters]);
 
   const totalTrapped = clusters.reduce((acc, c) => acc + (c.trapped_headcount || c.reporting_devices.length), 0);
-  const confirmedCount = clusters.filter((c) => c.status === "CONFIRMED_COLLAPSE").length;
+  const confirmedCount = clusters.filter((c) => c.status === "CONFIRMED_COLLAPSE" || (c.reporting_devices && c.reporting_devices.length >= 3)).length;
 
   const handleDispatch = (cid: string) => {
     setDispatchedIds((prev) => new Set(prev).add(cid));
@@ -64,10 +74,17 @@ export default function BuildingCollapsePanel({
     }
   };
 
+  const getLocalityLabel = (lat: number, lng: number) => {
+    return resolveAreaName(lat, lng);
+  };
+
   const handleSimulateShock = async () => {
     setIsSimulating(true);
-    let coords = { lat: 27.6015, lng: 77.5975 };
-    if (typeof window !== "undefined" && "geolocation" in navigator) {
+    let coords = {
+      lat: activeZoneCenter ? activeZoneCenter[0] : 27.6048,
+      lng: activeZoneCenter ? activeZoneCenter[1] : 77.5996,
+    };
+    if (typeof window !== "undefined" && "geolocation" in navigator && !activeZoneCenter) {
       try {
         const pos = await new Promise<GeolocationPosition>((res, rej) =>
           navigator.geolocation.getCurrentPosition(res, rej, { timeout: 1500 })
@@ -77,20 +94,66 @@ export default function BuildingCollapsePanel({
         }
       } catch {}
     }
+    const area = activeZoneName || getLocalityLabel(coords.lat, coords.lng);
     try {
       const res = await fetch("/api/collapse/report", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          device_uuid: `phone_alpha_${Math.random().toString(36).slice(-4)}`,
           lat: coords.lat,
           lng: coords.lng,
-          peak_g: 4.5,
+          peak_g: 4.8,
           confidence: 0.94,
+          area_name: area,
         }),
       });
       if (res.ok) {
         await fetchClusters();
       }
+    } catch {}
+    setIsSimulating(false);
+  };
+
+  const handleSimulateQuorum = async () => {
+    setIsSimulating(true);
+    let coords = {
+      lat: activeZoneCenter ? activeZoneCenter[0] : 27.6048,
+      lng: activeZoneCenter ? activeZoneCenter[1] : 77.5996,
+    };
+    if (typeof window !== "undefined" && "geolocation" in navigator && !activeZoneCenter) {
+      try {
+        const pos = await new Promise<GeolocationPosition>((res, rej) =>
+          navigator.geolocation.getCurrentPosition(res, rej, { timeout: 1500 })
+        );
+        if (pos?.coords) {
+          coords = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+        }
+      } catch {}
+    }
+    const area = activeZoneName || getLocalityLabel(coords.lat, coords.lng);
+    try {
+      const phones = [
+        { uuid: `phone_alpha_${Date.now().toString(36).slice(-3)}`, lat: coords.lat, lng: coords.lng, g: 4.9 },
+        { uuid: `phone_bravo_${Date.now().toString(36).slice(-3)}`, lat: Number((coords.lat + 0.00015).toFixed(5)), lng: Number((coords.lng + 0.00018).toFixed(5)), g: 4.6 },
+        { uuid: `phone_charlie_${Date.now().toString(36).slice(-3)}`, lat: Number((coords.lat - 0.00015).toFixed(5)), lng: Number((coords.lng - 0.00015).toFixed(5)), g: 4.7 },
+      ];
+      for (const p of phones) {
+        await fetch("/api/collapse/report", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            device_uuid: p.uuid,
+            lat: p.lat,
+            lng: p.lng,
+            peak_g: p.g,
+            area_name: area,
+            free_fall_ms: 360,
+            confidence: 0.98,
+          }),
+        });
+      }
+      await fetchClusters();
     } catch {}
     setIsSimulating(false);
   };
@@ -132,10 +195,20 @@ export default function BuildingCollapsePanel({
             onClick={handleSimulateShock}
             disabled={isSimulating}
             className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 border border-slate-300 text-xs font-bold text-slate-700 transition flex items-center gap-1.5 cursor-pointer shadow-2xs"
-            title="Simulate a phone accelerometer hitting > 3.5g shock threshold"
+            title="Simulate 1 phone hitting shock threshold (Disarm test)"
           >
             <Zap className="w-3.5 h-3.5 text-amber-500" />
-            <span>Simulate Phone Tremor</span>
+            <span>Simulate 1 Phone</span>
+          </button>
+
+          <button
+            onClick={handleSimulateQuorum}
+            disabled={isSimulating}
+            className="px-3 py-1.5 rounded-xl bg-red-600 hover:bg-red-700 text-xs font-bold text-white transition flex items-center gap-1.5 cursor-pointer shadow-xs"
+            title="Simulate 3+ phones falling simultaneously within 100m (USAR Collapse Quorum)"
+          >
+            <ShieldAlert className="w-3.5 h-3.5 text-white" />
+            <span>Simulate 3+ Quorum</span>
           </button>
 
           {clusters.length > 0 && (
@@ -171,35 +244,49 @@ export default function BuildingCollapsePanel({
           </div>
         ) : (
           clusters.map((cluster) => {
-            const isConfirmed = cluster.status === "CONFIRMED_COLLAPSE";
+            const phoneCount = cluster.reporting_devices ? cluster.reporting_devices.length : 1;
+            const isConfirmed = cluster.status === "CONFIRMED_COLLAPSE" || phoneCount >= 3;
             const isDispatched = dispatchedIds.has(cluster.cluster_id);
-            const phoneCount = cluster.reporting_devices.length;
+            const area = cluster.area_name || getLocalityLabel(cluster.centroid_lat, cluster.centroid_lng);
 
             return (
               <div
                 key={cluster.cluster_id}
-                className={`p-4 rounded-2xl border transition-all ${
+                className={`p-5 rounded-2xl border transition-all ${
                   isDispatched
-                    ? "bg-slate-50/70 border-slate-200 opacity-90"
+                    ? "bg-slate-50/80 border-slate-200 opacity-95"
                     : isConfirmed
-                    ? "bg-red-50/70 border-red-200 shadow-xs"
-                    : "bg-amber-50/60 border-amber-200"
+                    ? "bg-red-50/90 border-red-300 shadow-md ring-1 ring-red-400"
+                    : "bg-amber-50/70 border-amber-200"
                 }`}
               >
+                {/* Critical Disaster Confirmation Callout */}
+                {isConfirmed && (
+                  <div className="mb-3.5 p-3 rounded-xl bg-red-600 text-white shadow-sm flex flex-col gap-1 border border-red-700">
+                    <div className="flex items-center gap-2 font-black text-xs uppercase tracking-wider">
+                      <span className="w-2.5 h-2.5 rounded-full bg-white animate-ping" />
+                      <span>🚨 DISASTER CONFIRMED: 3+ PHONES DROPPED IN THIS AREA</span>
+                    </div>
+                    <p className="text-xs text-red-50 leading-relaxed font-medium">
+                      In <strong className="text-white underline">{area}</strong>, 3+ phones dropped simultaneously (&gt;3.5g kinetic impact &amp; freefall), confirming a <strong>Structural Building Collapse</strong>. USAR rescue brigade is dispatched.
+                    </p>
+                  </div>
+                )}
+
                 <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
-                  <div className="space-y-1.5 flex-1">
+                  <div className="space-y-2 flex-1">
                     <div className="flex items-center gap-2 flex-wrap">
-                      <span className="font-bold text-sm text-slate-900 font-display">
+                      <span className="font-extrabold text-sm text-slate-900 font-display">
                         Structural Collapse Cluster #{cluster.cluster_id.slice(-6).toUpperCase()}
                       </span>
                       <span
-                        className={`text-[10px] font-extrabold px-2.5 py-0.5 rounded-full uppercase tracking-wider ${
+                        className={`text-[10px] font-black px-2.5 py-0.5 rounded-full uppercase tracking-wider ${
                           isConfirmed
-                            ? "bg-red-600 text-white"
+                            ? "bg-red-600 text-white animate-pulse"
                             : "bg-amber-500 text-white"
                         }`}
                       >
-                        {isConfirmed ? "Quorum Reached — Confirmed Alert" : "Analyzing Shockwave"}
+                        {isConfirmed ? "Quorum Reached — Disaster Confirmed" : "Analyzing Kinetic Shockwave"}
                       </span>
                     </div>
 
@@ -207,23 +294,45 @@ export default function BuildingCollapsePanel({
                       <span className="text-red-700 font-black text-sm">
                         {phoneCount} / 3
                       </span>
-                      <span>Phones Hit Acceleration Threshold (&gt; 3.5g)</span>
+                      <span>Phones Hit Acceleration &amp; Fall Threshold (&gt; 3.5g)</span>
                       <span className="text-slate-400">•</span>
                       <span className="text-slate-600 font-mono text-[11px]">
-                        {Math.min(100, Math.round((phoneCount / 3) * 100))}% towards quorum
+                        {isConfirmed ? "100% QUORUM CONFIRMED" : `${Math.min(100, Math.round((phoneCount / 3) * 100))}% towards quorum`}
                       </span>
                     </div>
 
+                    {/* Reporting Phone Nodes Roster */}
+                    <div className="p-2.5 rounded-xl bg-white/90 border border-slate-200 text-xs space-y-1.5 shadow-2xs">
+                      <div className="text-[11px] font-extrabold text-slate-700 uppercase tracking-wider flex items-center gap-1.5">
+                        <Smartphone className="w-3.5 h-3.5 text-slate-600" />
+                        <span>Fallen Devices in 100m Sector ({phoneCount} Phones):</span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-0.5">
+                        {cluster.reporting_devices.map((devId, idx) => (
+                          <div
+                            key={devId}
+                            className="p-1.5 rounded-lg bg-red-50 border border-red-200 text-[11px] font-mono flex items-center justify-between text-red-900"
+                          >
+                            <span className="truncate font-bold">📱 Phone {idx + 1} ({devId.slice(0, 10)})</span>
+                            <span className="font-black text-red-600 shrink-0 text-[10px]">FALLEN</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
                     <div className="text-xs text-slate-600 flex flex-wrap items-center gap-3 pt-1">
-                      <span className="flex items-center gap-1 text-slate-700 font-mono font-bold">
+                      <span className="flex items-center gap-1 text-slate-800 font-mono font-extrabold">
                         <Activity className="w-3.5 h-3.5 text-red-500" />
                         Peak Impact: {cluster.max_peak_g.toFixed(1)}g
                       </span>
-                      <span className="text-slate-500">
+                      <span className="text-slate-500 font-medium">
                         Confidence: {Math.round(cluster.average_confidence * 100)}%
                       </span>
+                      <span className="text-slate-900 font-bold bg-slate-100 px-2 py-0.5 rounded-md text-[11px] border border-slate-200">
+                        📍 {area}
+                      </span>
                       <span className="text-slate-500 font-mono text-[11px]">
-                        Location: {cluster.centroid_lat.toFixed(4)}°N, {cluster.centroid_lng.toFixed(4)}°E (±{cluster.radius_meters}m)
+                        ({cluster.centroid_lat.toFixed(4)}°N, {cluster.centroid_lng.toFixed(4)}°E ±{cluster.radius_meters || 100}m)
                       </span>
                     </div>
                   </div>
@@ -251,9 +360,9 @@ export default function BuildingCollapsePanel({
                     {onFocusCoordinates && (
                       <button
                         onClick={() => onFocusCoordinates(cluster.centroid_lat, cluster.centroid_lng)}
-                        className="text-xs text-slate-500 hover:text-slate-900 font-medium flex items-center gap-1 transition-colors"
+                        className="text-xs text-slate-600 hover:text-slate-900 font-bold flex items-center gap-1 transition-colors px-2 py-1 rounded-lg hover:bg-slate-100"
                       >
-                        <Navigation className="w-3 h-3" />
+                        <Navigation className="w-3 h-3 text-slate-600" />
                         <span>Locate on Map</span>
                       </button>
                     )}

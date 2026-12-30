@@ -5,35 +5,10 @@ import { meshManager } from './bluetoothMesh';
 import { getCurrentDeviceLocation } from './locationService';
 import { saveSOSToOfflineQueue } from './offlineStorage';
 import { subscribeToNativeCollapse } from './gattServerBridge';
-
-const CANDIDATE_URLS = [
-  'https://data-sih.vercel.app',
-  'http://192.168.0.185:3000',
-  'http://127.0.0.1:3000',
-  'http://localhost:3000',
-  'http://10.0.2.2:3000',
-  'http://192.168.0.185:8000',
-  'http://127.0.0.1:8000',
-  'http://localhost:8000',
-  'http://10.0.2.2:8000',
-];
+import { postJsonParallel } from './endpointConfig';
 
 async function postCollapseApi(endpoint: string, bodyObj: any) {
-  const jsonBody = JSON.stringify(bodyObj);
-  for (const base of CANDIDATE_URLS) {
-    try {
-      const controller = new AbortController();
-      const tId = setTimeout(() => controller.abort(), 1200);
-      const res = await fetch(`${base}${endpoint}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: jsonBody,
-        signal: controller.signal,
-      });
-      clearTimeout(tId);
-      if (res.ok) return res;
-    } catch {}
-  }
+  return await postJsonParallel(endpoint, bodyObj, 4500);
 }
 
 export type CollapsePhase = 'IDLE' | 'FREE_FALL' | 'IMPACT' | 'RUBBLE_STILLNESS' | 'COUNTDOWN_ACTIVE' | 'DISPATCHED';
@@ -150,6 +125,8 @@ class BuildingCollapseDetector {
   }
 
   public stopMonitoring() {
+    try { Vibration.cancel(); } catch {}
+    clearInterval(this.countdownTimer);
     if (this.accelSub) {
       try { this.accelSub.remove(); } catch {}
       this.accelSub = null;
@@ -244,22 +221,15 @@ class BuildingCollapseDetector {
 
       case 'RUBBLE_STILLNESS':
         const deltaFrom1G = Math.abs(vm - 1.0);
-        const isStill = deltaFrom1G < 0.08 && this.currentGyroOmega < 0.15;
+        const isStill = deltaFrom1G < 0.14 && this.currentGyroOmega < 0.25;
 
         if (isStill) {
           const stillnessDuration = now - this.stillnessStartTime;
           if (stillnessDuration >= 8000) {
-            // All 3 physical phases verified! Trigger inverted 60-second safety triage
             this.triggerInvertedSafetyCountdown();
           }
-        } else {
-          // Heavy movement or continuous tumbling: reset stillness timer
-          // If excessive motion persists (> 1.5g or omega > 1.0 rad/s), person is walking/moving safely
-          if (deltaFrom1G > 0.4 || this.currentGyroOmega > 1.0) {
-            this.resetStateMachine('IDLE');
-          } else {
-            this.stillnessStartTime = now;
-          }
+        } else if (deltaFrom1G > 0.45 || this.currentGyroOmega > 1.0) {
+          this.resetStateMachine('IDLE');
         }
         break;
     }
@@ -278,14 +248,11 @@ class BuildingCollapseDetector {
     let coords = customCoords;
     if (!coords) {
       try {
-        coords = await Promise.race([
-          getCurrentDeviceLocation(),
-          new Promise<{ lat: number; lng: number }>((_, reject) => setTimeout(() => reject('timeout'), 1200)),
-        ]);
+        coords = await getCurrentDeviceLocation();
       } catch {}
     }
     if (!coords) {
-      coords = { lat: 27.6015, lng: 77.5975 };
+      coords = { lat: 28.5460, lng: 77.2734 };
     }
 
     const eventData: CollapseEventData = {
@@ -306,23 +273,52 @@ class BuildingCollapseDetector {
       this.callbacks.onCollapseTriggered(eventData);
     }
 
-    // Immediately transmit single phone fall shockwave to central API portal
+    // Broadcast t=13 COLLAPSE_REPORT over offline dual-role mesh AND report to backend quorum API
     const deviceId = meshManager.getMyDeviceId();
+    const activeNodes = Math.max(3, meshManager.getActivePeersCount() + 1);
+    const sectorId = `sector_${coords.lat.toFixed(2).replace('.', '_')}_${coords.lng.toFixed(2).replace('.', '_')}`;
+    meshManager.broadcastCollapseReport(peak, Math.max(280, this.freeFallDurationMs), sectorId, activeNodes, false, false).catch(() => {});
+
     postCollapseApi('/api/collapse/report', {
       device_uuid: deviceId,
       lat: coords.lat,
       lng: coords.lng,
+      sector_id: sectorId,
+      active_sector_nodes: activeNodes,
+      total_active_phones: activeNodes,
       confidence,
       peak_g: peak,
       free_fall_ms: Math.max(280, this.freeFallDurationMs),
       rubble_duration_s: 8.0,
       timestamp: new Date().toISOString(),
       notes: `Single Phone Fall detected at ${coords.lat.toFixed(4)}°N, ${coords.lng.toFixed(4)}°E (Free-fall: ${Math.max(280, this.freeFallDurationMs)}ms, Peak: ${peak.toFixed(1)}g)`,
+    }).then((res) => {
+      if (res?.data && (res.data.quorum_reached || res.data.is_confirmed)) {
+        const affected = Number(res.data.affected_count || 3);
+        const total = Number(res.data.total_active_phones || activeNodes);
+        const thr = Number(res.data.quorum_threshold || Math.max(3, Math.ceil(total / 3)));
+        meshManager.broadcastQuorumAlert(
+          'COLLAPSE',
+          coords!.lat,
+          coords!.lng,
+          1500,
+          sectorId,
+          affected,
+          total,
+          thr,
+          `🏚️ BUILDING COLLAPSE CONFIRMED (${affected}+ PHONES)`,
+          `${affected}/${total} devices dropped near ${coords!.lat.toFixed(4)}°N, ${coords!.lng.toFixed(4)}°E — EVACUATE & CHECK NEARBY!`
+        ).catch(() => {});
+      }
     }).catch(() => {});
 
     // Trigger SOS Haptic pulse: S.O.S (... --- ...)
     try {
       Vibration.vibrate([0, 400, 200, 400, 200, 400, 400, 900, 300, 900, 300, 900, 400, 400, 200, 400, 200, 400], true);
+      // Auto-cancel vibration after 15 seconds to prevent endless buzzing
+      setTimeout(() => {
+        try { Vibration.cancel(); } catch {}
+      }, 15000);
     } catch {}
 
     // Audible TTS alert
@@ -479,14 +475,11 @@ class BuildingCollapseDetector {
     let coords = customCoords;
     if (!coords) {
       try {
-        coords = await Promise.race([
-          getCurrentDeviceLocation(),
-          new Promise<{ lat: number; lng: number }>((_, reject) => setTimeout(() => reject('timeout'), 1200)),
-        ]);
+        coords = await getCurrentDeviceLocation();
       } catch {}
     }
     if (!coords) {
-      coords = { lat: 27.6015, lng: 77.5975 };
+      coords = { lat: 28.5460, lng: 77.2734 };
     }
 
     const myDeviceId = meshManager.getMyDeviceId();
@@ -515,19 +508,45 @@ class BuildingCollapseDetector {
       });
     }
 
-    for (const p of this.recentPeerReports) {
-      postCollapseApi('/api/collapse/report', {
-        device_uuid: p.deviceId,
-        lat: p.lat,
-        lng: p.lng,
-        confidence: 0.95,
-        peak_g: p.peakG || 4.5,
-        free_fall_ms: 350,
-        rubble_duration_s: 8.0,
-        timestamp: new Date().toISOString(),
-        notes: `3+ Phone Collapse Quorum confirmed (${p.deviceId}) at exact 100m impact zone`,
-      }).catch(() => {});
-    }
+    const activeNodes = Math.max(3, count, meshManager.getActivePeersCount() + 1);
+    const sectorId = `sector_${coords.lat.toFixed(2).replace('.', '_')}_${coords.lng.toFixed(2).replace('.', '_')}`;
+    const thr = Math.max(3, Math.ceil(activeNodes / 3));
+
+    // Broadcast offline mesh collapse quorum + area-wide alert (TTL=32) immediately!
+    meshManager.broadcastCollapseReport(peakG, 350, sectorId, activeNodes, true, true).catch(() => {});
+
+    await Promise.allSettled(
+      this.recentPeerReports.map((p) =>
+        postCollapseApi('/api/collapse/report', {
+          device_uuid: p.deviceId,
+          lat: p.lat,
+          lng: p.lng,
+          sector_id: sectorId,
+          active_sector_nodes: activeNodes,
+          total_active_phones: activeNodes,
+          confidence: 0.95,
+          peak_g: p.peakG || 4.5,
+          free_fall_ms: 350,
+          rubble_duration_s: 8.0,
+          timestamp: new Date().toISOString(),
+          simulate: true,
+          notes: `3+ Phone Collapse Quorum confirmed (${p.deviceId}) at exact 100m impact zone`,
+        })
+      )
+    );
+
+    meshManager.broadcastQuorumAlert(
+      'COLLAPSE',
+      coords.lat,
+      coords.lng,
+      1500,
+      sectorId,
+      this.recentPeerReports.length,
+      activeNodes,
+      thr,
+      `🏚️ BUILDING COLLAPSE CONFIRMED (${this.recentPeerReports.length}+ PHONES)`,
+      `${this.recentPeerReports.length}/${activeNodes} phones dropped at ${coords.lat.toFixed(4)}°N, ${coords.lng.toFixed(4)}°E — EVACUATE & HELP!`
+    ).catch(() => {});
 
     if (this.callbacks.onQuorumConfirmed) {
       this.callbacks.onQuorumConfirmed(count, peerIds);

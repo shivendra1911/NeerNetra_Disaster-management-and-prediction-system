@@ -24,8 +24,15 @@ import {
   wakeUpScreenAndShowCall,
   triggerNativeSosAlert,
   dismissIncomingCall,
+  cancelAllVibrations,
   showNativeChatNotification,
+  getLocalNodeId,
   setLocalNodeId,
+  isNativeMeshActive,
+  markCallAnsweredNative,
+  reportNativeTremor,
+  reportNativeCollapse,
+  broadcastNativeQuorumAlert,
   triggerWifiDirectCall,
   triggerWifiDirectMessage,
   triggerWifiDirectVoiceBurst,
@@ -65,17 +72,23 @@ export const NOTIFY_CHAR_UUID       = '4E656572-4E65-7472-6100-000000000003'; //
 
 // ─── Message Types ───────────────────────────────────────────────────────────
 export enum BLEMsgType {
-  HELLO        = 0x01,  // peer announcement
-  CHAT         = 0x02,  // broadcast chat
-  SOS          = 0x03,  // emergency SOS
-  SAFE         = 0x04,  // "I am safe" confirmation
-  RELAY        = 0x05,  // multi-hop relay packet
-  ACK          = 0x06,  // acknowledgement
-  CALL_REQUEST = 0x07,  // incoming call / intercom invite
-  CALL_ACCEPT  = 0x08,  // call accepted by peer
-  CALL_DECLINE = 0x09,  // call rejected / busy
-  CALL_END     = 0x0A,  // call terminated / hung up
-  VOICE_BURST  = 0x0B,  // compressed PTT voice chunk
+  HELLO           = 0x01,  // peer announcement
+  CHAT            = 0x02,  // broadcast chat
+  SOS             = 0x03,  // emergency SOS
+  SAFE            = 0x04,  // "I am safe" confirmation
+  RELAY           = 0x05,  // multi-hop relay packet
+  ACK             = 0x06,  // acknowledgement
+  CALL_REQUEST    = 0x07,  // incoming call / intercom invite
+  CALL_ACCEPT     = 0x08,  // call accepted by peer
+  CALL_DECLINE    = 0x09,  // call rejected / busy
+  CALL_END        = 0x0A,  // call terminated / hung up
+  VOICE_BURST     = 0x0B,  // compressed PTT voice chunk
+  TREMOR_REPORT   = 0x0C,  // landslide harmonic tremor report (1/3rd quorum)
+  COLLAPSE_REPORT = 0x0D,  // building collapse kinetic report (3+ / 1/3rd quorum)
+  QUORUM_ALERT    = 0x0E,  // confirmed sector evacuation & group call alert
+  CACHE_DIGEST    = 0x0F,  // DTN disaster cache summary digest (Serval Rhizome style)
+  CACHE_DELTA     = 0x10,  // DTN disaster cache missing/newer entries batch
+  CACHE_ACK       = 0x11,  // DTN gateway portal upload confirmation ACK
 }
 
 // ─── Packet Encoder/Decoder ──────────────────────────────────────────────────
@@ -124,7 +137,17 @@ function extractNodeIdFromManufacturerData(b64?: string | null): string | null {
     const raw = atob(cleanBase64(b64));
     const idx = raw.indexOf('NEER');
     if (idx !== -1 && raw.length > idx + 4) {
-      const candidate = raw.substring(idx + 4).replace(/[^a-zA-Z0-9_-]/g, '');
+      let body = raw.substring(idx + 4);
+      // Skip low-power beacon flag byte 0x01
+      if (body.length > 0 && body.charCodeAt(0) === 0x01) return null;
+      // Strip legacy 2 trailing sequence bytes if either byte is outside [a-zA-Z0-9_-]
+      if (body.length >= 10) {
+        const tail2 = body.substring(body.length - 2);
+        if (!/^[a-zA-Z0-9_-]{2}$/.test(tail2)) {
+          body = body.substring(0, body.length - 2);
+        }
+      }
+      const candidate = body.replace(/[^a-zA-Z0-9_-]/g, '');
       if (candidate.startsWith('dev_') && candidate.length >= 8) {
         return candidate;
       }
@@ -136,35 +159,26 @@ function extractNodeIdFromManufacturerData(b64?: string | null): string | null {
 export function isMockOrFalsePeer(id?: string, name?: string): boolean {
   if (!id && !name) return true;
 
-  const s = `${id || ''} ${name || ''}`.toLowerCase();
+  const idL = (id || '').trim().toLowerCase();
+  const nmL = (name || '').trim().toLowerCase();
+  const s = `${idL} ${nmL}`;
 
-  // Generic mock / simulation tokens and non-phone PC hosts
   return (
-    s.includes('mock') ||
-    s.includes('test_') ||
+    idL.startsWith('mock_') ||
+    idL.startsWith('test_') ||
+    idL.startsWith('sim_') ||
+    idL.startsWith('dummy_') ||
+    idL.startsWith('fake_') ||
+    idL.startsWith('seed_') ||
+    idL.startsWith('cloud_device') ||
+    idL === 'dev_priyanshu_phone' ||
+    idL === 'dev_ramesh_kumar' ||
+    idL === 'dev_katy_fuller' ||
+    idL === 'dev_anita_sharma' ||
     s.includes('test node') ||
-    s.includes('sim_') ||
-    s.includes('dummy') ||
     s.includes('synthetic') ||
-    s.includes('seed') ||
-    s.includes('sample') ||
-    s.includes('fake') ||
-    s.includes('audit') ||
-    s.includes('cloud_device') ||
-    s.includes('laptop') ||
-    s.includes('desktop') ||
-    s.includes('windows') ||
-    s.includes('macbook') ||
-    s.includes('kushagra') ||
     s.includes('hp-i5') ||
-    s.includes('ramesh') ||
-    s.includes('anita') ||
-    s.includes('katy') ||
-    s.includes('priyanshu (citizen node 01)') ||
-    s.includes('dev_priyanshu_phone') ||
-    s.includes('dev_ramesh_kumar') ||
-    s.includes('dev_katy_fuller') ||
-    s.includes('dev_anita_sharma')
+    s.includes('priyanshu (citizen node 01)')
   );
 }
 
@@ -174,27 +188,42 @@ function encodePacket(
   payload: string,
   ttl: number = 7,
   msgId?: string,
-  targetId?: string
+  targetId?: string,
+  senderName?: string
 ): string {
   const m = msgId || (Math.random().toString(36).substring(2, 10) + Date.now().toString(36).slice(-4) + Math.floor(Math.random() * 1000).toString(36));
-  let callerName: string | undefined;
-  if (type === BLEMsgType.CALL_REQUEST && payload) {
+  let resolvedName: string | undefined = senderName;
+  if (!resolvedName && payload && payload.trim().startsWith('{')) {
     try {
       const pObj = JSON.parse(payload);
-      callerName = pObj.callerName || pObj.name;
+      resolvedName = pObj.callerName || pObj.senderName || pObj.name;
     } catch {}
   }
+  const typeLabel =
+    type === BLEMsgType.CALL_REQUEST ? 'CALL_REQUEST' :
+    type === BLEMsgType.CALL_ACCEPT ? 'CALL_ACCEPT' :
+    type === BLEMsgType.CALL_DECLINE ? 'CALL_DECLINE' :
+    type === BLEMsgType.CALL_END ? 'CALL_END' :
+    type === BLEMsgType.VOICE_BURST ? 'VOICE_BURST' :
+    type === BLEMsgType.TREMOR_REPORT ? 'TREMOR_REPORT' :
+    type === BLEMsgType.COLLAPSE_REPORT ? 'COLLAPSE_REPORT' :
+    type === BLEMsgType.QUORUM_ALERT ? 'QUORUM_ALERT' :
+    type === BLEMsgType.CACHE_DIGEST ? 'CACHE_DIGEST' :
+    type === BLEMsgType.CACHE_DELTA ? 'CACHE_DELTA' :
+    type === BLEMsgType.CACHE_ACK ? 'CACHE_ACK' :
+    type === BLEMsgType.HELLO ? 'GOSSIP' :
+    type === BLEMsgType.CHAT ? 'CHAT' :
+    type === BLEMsgType.SOS ? 'SOS' :
+    type === BLEMsgType.SAFE ? 'SAFE' : 'BLE_PACKET';
   const envelope = {
     t: type,
-    type: type === BLEMsgType.CALL_REQUEST ? 'MESH_CALL_REQ' : (type === BLEMsgType.HELLO ? 'GOSSIP' : 'BLE_PACKET'),
+    type: typeLabel,
     m,
-    msg_id: m,
     call_id: type === BLEMsgType.CALL_REQUEST ? `call_${m}` : undefined,
-    caller_name: callerName,
-    s: senderId.substring(0, 16),
-    origin_id: senderId,
+    sn: resolvedName,
+    name: resolvedName,
+    s: senderId,
     d: targetId || 'BROADCAST',
-    dest_id: targetId || 'BROADCAST',
     path: [senderId],
     ttl,
     p: payload,
@@ -261,6 +290,20 @@ function decodePacket(base64: string): {
           type = BLEMsgType.SOS;
         } else if (typeStr === 'SAFE') {
           type = BLEMsgType.SAFE;
+        } else if (typeStr === 'ACK') {
+          type = BLEMsgType.ACK;
+        } else if (typeStr === 'TREMOR_REPORT') {
+          type = BLEMsgType.TREMOR_REPORT;
+        } else if (typeStr === 'COLLAPSE_REPORT') {
+          type = BLEMsgType.COLLAPSE_REPORT;
+        } else if (typeStr === 'QUORUM_ALERT') {
+          type = BLEMsgType.QUORUM_ALERT;
+        } else if (typeStr === 'CACHE_DIGEST') {
+          type = BLEMsgType.CACHE_DIGEST;
+        } else if (typeStr === 'CACHE_DELTA') {
+          type = BLEMsgType.CACHE_DELTA;
+        } else if (typeStr === 'CACHE_ACK') {
+          type = BLEMsgType.CACHE_ACK;
         }
       }
 
@@ -322,13 +365,13 @@ class NeerNetraBLEMesh {
   private isMessageSeen(msgId: string): boolean {
     const now = Date.now();
     for (const [id, ts] of this.seenMsgIds.entries()) {
-      if (now - ts > 20000) {
+      if (now - ts > 300000) {
         this.seenMsgIds.delete(id);
       }
     }
-    if (this.seenMsgIds.size > 500) {
+    if (this.seenMsgIds.size > 2000) {
       const sorted = Array.from(this.seenMsgIds.entries()).sort((a, b) => a[1] - b[1]);
-      const toRemove = this.seenMsgIds.size - 250;
+      const toRemove = this.seenMsgIds.size - 1000;
       for (let i = 0; i < toRemove && i < sorted.length; i++) {
         this.seenMsgIds.delete(sorted[i][0]);
       }
@@ -350,7 +393,7 @@ class NeerNetraBLEMesh {
     const nowMs = Date.now();
     for (const [id, peer] of this.activePeers.entries()) {
       const lastSeenMs = peer.lastSeen ? new Date(peer.lastSeen).getTime() : 0;
-      if (isMacAddress(id) || id.startsWith('wifi:') || isMockOrFalsePeer(id, peer.name) || (nowMs - lastSeenMs > 120000)) {
+      if (isMacAddress(id) || id.startsWith('wifi:') || isMockOrFalsePeer(id, peer.name) || (nowMs - lastSeenMs > 600000)) {
         this.activePeers.delete(id);
         this.peerNodeIdToMac.delete(id);
         this.macToNodeId.delete(id);
@@ -378,15 +421,60 @@ class NeerNetraBLEMesh {
   private myName: string = '';
   private isScanning: boolean = false;
   private isMeshStarted: boolean = false;
+  private nativeDualRoleActive: boolean = false;
+  private activeCallPeerId: string = '';
   private scanTimer: any = null;
   private gossipTimer: any = null;
+  private presenceTimer: any = null;
   private wifiBeaconTimer: any = null;
   private voiceBuffers: Map<string, { total: number; chunks: Map<number, string>; timer: any }> = new Map();
   private notifySlices: Map<string, { total: number; chunks: Map<number, string>; timer: any }> = new Map();
   private peripheralClients: Set<string> = new Set();
   private peersListeners: Set<(peers: MeshPeer[]) => void> = new Set();
+  private messageListeners: Set<(msg: MeshChatMessage) => void> = new Set();
+  private incomingCallListeners: Set<(caller: any) => void> = new Set();
+  private outgoingCallListeners: Set<(call: any) => void> = new Set();
+  private callAnsweredListeners: Set<(peerId: string, peerName?: string) => void> = new Set();
+  private callDeclinedListeners: Set<(peerId: string) => void> = new Set();
+  private callEndedListeners: Set<(peerId: string) => void> = new Set();
+  private voiceBurstListeners: Set<(senderId: string, base64Audio: string) => void> = new Set();
+  private sosListeners: Set<(senderId: string, lat: number, lng: number) => void> = new Set();
   private peerNodeIdToMac: Map<string, string> = new Map();
   private macToNodeId: Map<string, string> = new Map();
+
+  // Multi-listener subscription APIs (prevent single-slot callback clobbering across screens)
+  public subscribeMessages(cb: (msg: MeshChatMessage) => void): () => void {
+    this.messageListeners.add(cb);
+    return () => { this.messageListeners.delete(cb); };
+  }
+  public subscribeIncomingCalls(cb: (caller: any) => void): () => void {
+    this.incomingCallListeners.add(cb);
+    return () => { this.incomingCallListeners.delete(cb); };
+  }
+  public subscribeOutgoingCalls(cb: (call: any) => void): () => void {
+    this.outgoingCallListeners.add(cb);
+    return () => { this.outgoingCallListeners.delete(cb); };
+  }
+  public subscribeCallAnswered(cb: (peerId: string, peerName?: string) => void): () => void {
+    this.callAnsweredListeners.add(cb);
+    return () => { this.callAnsweredListeners.delete(cb); };
+  }
+  public subscribeCallDeclined(cb: (peerId: string) => void): () => void {
+    this.callDeclinedListeners.add(cb);
+    return () => { this.callDeclinedListeners.delete(cb); };
+  }
+  public subscribeCallEnded(cb: (peerId: string) => void): () => void {
+    this.callEndedListeners.add(cb);
+    return () => { this.callEndedListeners.delete(cb); };
+  }
+  public subscribeVoiceBursts(cb: (senderId: string, base64Audio: string) => void): () => void {
+    this.voiceBurstListeners.add(cb);
+    return () => { this.voiceBurstListeners.delete(cb); };
+  }
+  public subscribeSOS(cb: (senderId: string, lat: number, lng: number) => void): () => void {
+    this.sosListeners.add(cb);
+    return () => { this.sosListeners.delete(cb); };
+  }
 
   // Callbacks for UI updates
   public onPeersChanged?: (peers: MeshPeer[]) => void;
@@ -445,18 +533,19 @@ class NeerNetraBLEMesh {
           for (const p of storedPeers) {
             if (!p || !p.id) continue;
             if (isMacAddress(p.id) || p.id.startsWith('wifi:')) continue;
-            if (this.myDeviceId && (p.id === this.myDeviceId || p.id.includes(this.myDeviceId) || this.myDeviceId.includes(p.id) || (p.nodeId && (p.nodeId === this.myDeviceId || p.nodeId.includes(this.myDeviceId))))) continue;
-            if (this.myName && p.name && (p.name === this.myName || p.name.includes(this.myName))) continue;
+            if (this.myDeviceId && p.id.toLowerCase() === this.myDeviceId.toLowerCase()) continue;
             if (isMockOrFalsePeer(p.id, p.name)) continue;
-            if (p.hopCount && p.hopCount > 15) continue;
-            if (p.distanceMeters && p.distanceMeters > 3000) continue;
+            if (p.hopCount && p.hopCount > 16) continue;
+            if (p.distanceMeters && p.distanceMeters > 4000) continue;
             const lastSeenTime = p.lastSeen ? new Date(p.lastSeen).getTime() : 0;
-            if (nowMs - lastSeenTime > 120000) continue; // Purge stale peers older than 2 minutes
-            const isIdle = (nowMs - lastSeenTime > 60000);
+            if (nowMs - lastSeenTime > 600000) continue; // Purge stale peers older than 10 minutes (600,000 ms)
+            const ageMs = nowMs - lastSeenTime;
+            const isOffline = ageMs > 300000;
+            const isIdle = ageMs > 30000 && !isOffline;
             const peer: MeshPeer = {
               ...p,
               lastSeen: p.lastSeen ? new Date(p.lastSeen) : new Date(),
-              status: isIdle && p.status !== 'SOS' ? 'IDLE' : (p.status || 'SAFE'),
+              status: p.status === 'SOS' ? 'SOS' : (isOffline ? 'PREVIOUSLY_SEEN' : (isIdle ? 'IDLE' : 'SAFE')),
             };
             this.activePeers.set(peer.id, peer);
           }
@@ -469,20 +558,21 @@ class NeerNetraBLEMesh {
       if (Array.isArray(nativePeers) && nativePeers.length > 0) {
         for (const np of nativePeers) {
           if (!np || !np.id) continue;
-          if (this.myDeviceId && (np.id === this.myDeviceId || np.id.includes(this.myDeviceId) || this.myDeviceId.includes(np.id) || (np.nodeId && (np.nodeId === this.myDeviceId || np.nodeId.includes(this.myDeviceId))))) continue;
-          if (this.myName && np.name && (np.name === this.myName || np.name.includes(this.myName))) continue;
+          if (this.myDeviceId && np.id.toLowerCase() === this.myDeviceId.toLowerCase()) continue;
           if (isMockOrFalsePeer(np.id, np.name)) continue;
-          if (np.hopCount && np.hopCount > 15) continue;
-          if (np.distanceMeters && np.distanceMeters > 3000) continue;
+          if (np.hopCount && np.hopCount > 16) continue;
+          if (np.distanceMeters && np.distanceMeters > 4000) continue;
           const existing = this.activePeers.get(np.id);
           const hops = np.hopCount || (existing?.hopCount || 1);
-          if (hops > 15) continue;
+          if (hops > 16) continue;
           const isRelayed = hops > 1;
           const dist = np.distanceMeters || (isRelayed ? hops * 200 : 45);
-          if (dist > 3000) continue;
+          if (dist > 4000) continue;
           const lastSeenTime = np.lastSeen ? Number(np.lastSeen) : (existing?.lastSeen ? new Date(existing.lastSeen).getTime() : nowMs);
-          if (nowMs - lastSeenTime > 120000) continue; // Purge stale native peers older than 2 minutes
-          const isIdle = (nowMs - lastSeenTime > 60000);
+          if (nowMs - lastSeenTime > 600000) continue; // Purge stale native peers older than 10 minutes (600,000 ms)
+          const ageMs = nowMs - lastSeenTime;
+          const isOffline = ageMs > 300000;
+          const isIdle = ageMs > 30000 && !isOffline;
           const merged: MeshPeer = {
             id: np.id,
             nodeId: np.id,
@@ -491,7 +581,7 @@ class NeerNetraBLEMesh {
             relayedPacketsCount: existing ? existing.relayedPacketsCount : 0,
             role: isRelayed ? 'Mesh Relay Node' : 'Citizen Node',
             distanceMeters: dist,
-            status: isIdle && (np.status !== 'SOS' && existing?.status !== 'SOS') ? 'IDLE' : (np.status || existing?.status || 'SAFE'),
+            status: (np.status === 'SOS' || existing?.status === 'SOS') ? 'SOS' : (isOffline ? 'PREVIOUSLY_SEEN' : (isIdle ? 'IDLE' : 'SAFE')),
             lastSeen: new Date(lastSeenTime),
             hopCount: hops,
             nextHop: np.nextHop || existing?.nextHop,
@@ -610,22 +700,22 @@ class NeerNetraBLEMesh {
 
   // ── Initialise ─────────────────────────────────────────────────────────────
   async init(deviceId?: string, userName?: string): Promise<boolean> {
-    const rawId = deviceId || 'dev_' + Math.random().toString(36).substring(2, 10);
-    this.myDeviceId = rawId.substring(0, 16);
-    this.myName = userName || 'NeerNetra Node';
+    // Always prefer native Android's persistent 14-char local_node_id so advertising & mesh stay synced!
+    let nativeId = '';
+    if (Platform.OS === 'android') {
+      nativeId = await getLocalNodeId();
+    }
+    const candidateId = nativeId || deviceId || 'dev_' + Math.random().toString(16).substring(2, 12);
+    this.myDeviceId = candidateId.trim();
+    this.myName = userName || `Citizen [${this.myDeviceId.slice(-4)}]`;
 
-    setLocalNodeId(this.myDeviceId).catch(() => {});
+    if (Platform.OS === 'android' && !nativeId) {
+      setLocalNodeId(this.myDeviceId).catch(() => {});
+    }
 
-    // Ensure self identity is purged from activePeers and reload persisted routes
-    for (const [id, peer] of this.activePeers.entries()) {
-      if (
-        id === this.myDeviceId ||
-        id === rawId ||
-        (deviceId && (id === deviceId || id.includes(deviceId) || deviceId.includes(id))) ||
-        id.includes(this.myDeviceId) ||
-        this.myDeviceId.includes(id) ||
-        (this.myName && peer.name && (peer.name === this.myName || peer.name.includes(this.myName)))
-      ) {
+    // Remove only exact self-ID entries (never filter peers sharing a model/default name!)
+    for (const [id] of this.activePeers.entries()) {
+      if (id.toLowerCase() === this.myDeviceId.toLowerCase()) {
         this.activePeers.delete(id);
         this.peerNodeIdToMac.delete(id);
         this.macToNodeId.delete(id);
@@ -636,30 +726,36 @@ class NeerNetraBLEMesh {
     try {
       await this.requestAndroidPermissions();
 
-      if (!this.manager && (Platform.OS === 'android' || Platform.OS === 'ios') && BleManager) {
+      if (Platform.OS === 'android') {
+        await startMeshForegroundService().catch(() => {});
+        await this.startMesh();
+        // Only fall back to JS react-native-ble-plx if native dual-role mesh failed to initialize
+        if (!this.nativeDualRoleActive && BleManager && !this.manager) {
+          try {
+            this.manager = new BleManager();
+            this.setupStateListener();
+            const state = await this.manager.state();
+            if (state === State.PoweredOn) {
+              await this.startScanning();
+            }
+          } catch (e) {
+            console.warn('[BLE Mesh] Fallback BleManager init error:', e);
+          }
+        }
+        return true;
+      }
+
+      if (!this.manager && Platform.OS === 'ios' && BleManager) {
         try {
           this.manager = new BleManager();
           this.setupStateListener();
-        } catch (e) {
-          console.warn('[BLE Mesh] Could not instantiate BleManager:', e);
-        }
-      }
-
-      if (this.manager) {
-        try {
           const state = await this.manager.state();
-          console.log('[BLE Mesh] Bluetooth manager state:', state);
           if (state === State.PoweredOn && !this.isMeshStarted) {
             await this.startMesh();
           }
-        } catch (err) {
-          console.warn('[BLE Mesh] Error checking manager state:', err);
+        } catch (e) {
+          console.warn('[BLE Mesh] Could not instantiate BleManager:', e);
         }
-      }
-
-      // Automatically kick off mesh on Android to begin advertising and scanning
-      if (Platform.OS === 'android' && !this.isMeshStarted) {
-        await this.startMesh();
       }
 
       return true;
@@ -680,7 +776,7 @@ class NeerNetraBLEMesh {
       const gattStarted = await startGattServer(
         this.myName || 'NeerNetra Node',
         (fromDevice, data) => {
-          this.handleIncomingPacket(fromDevice, data);
+          this.handleIncomingPacket(fromDevice, data, true);
         },
         (clientAddress) => {
           console.log('[BLE Mesh] Remote device connected as Central to us:', clientAddress);
@@ -718,11 +814,10 @@ class NeerNetraBLEMesh {
         // Native scanner callback: Java found a NeerNetra peer via its own BLE scan or multi-hop routing table
         (nativeDeviceId, nativeDeviceName, rssi, nativeHopCount, nativeDistanceMeters, bleAddress, transport) => {
           if (!nativeDeviceId) return;
-          if (this.myDeviceId && (nativeDeviceId === this.myDeviceId || nativeDeviceId.includes(this.myDeviceId) || this.myDeviceId.includes(nativeDeviceId))) return;
-          if (this.myName && nativeDeviceName && (nativeDeviceName === this.myName || nativeDeviceName.includes(this.myName))) return;
+          if (this.myDeviceId && nativeDeviceId.toLowerCase() === this.myDeviceId.toLowerCase()) return;
           if (isMockOrFalsePeer(nativeDeviceId, nativeDeviceName)) return;
-          if (nativeHopCount && nativeHopCount > 15) return;
-          if (nativeDistanceMeters && nativeDistanceMeters > 3000) return;
+          if (nativeHopCount && nativeHopCount > 16) return;
+          if (nativeDistanceMeters && nativeDistanceMeters > 4000) return;
 
           if (bleAddress && isMacAddress(bleAddress) && !isMacAddress(nativeDeviceId)) {
             this.peerNodeIdToMac.set(nativeDeviceId, bleAddress);
@@ -738,7 +833,7 @@ class NeerNetraBLEMesh {
           }
 
           const hopCount = nativeHopCount || 1;
-          if (hopCount > 15) return;
+          if (hopCount > 16) return;
 
           // Only insert into activePeers once canonical non-MAC nodeId is known
           if (!isMacAddress(canonicalId) && !canonicalId.startsWith('wifi:')) {
@@ -763,7 +858,10 @@ class NeerNetraBLEMesh {
             this.emitPeersUpdate();
           }
 
-          // Always attempt BLE GATT connection when we have a valid Bluetooth MAC address for a direct (1-hop) peer
+          // When native dual-role mesh is active on Android, Java owns Central BluetoothGatt connections!
+          if (this.nativeDualRoleActive) return;
+
+          // Fallback JS Central connect (only when native dual-role unavailable)
           const targetBleMac = (bleAddress && isMacAddress(bleAddress))
             ? bleAddress
             : (isMacAddress(nativeDeviceId) ? nativeDeviceId : this.peerNodeIdToMac.get(canonicalId));
@@ -790,7 +888,8 @@ class NeerNetraBLEMesh {
           }
         }
       );
-      console.log('[BLE Mesh] Native GATT Server started:', gattStarted);
+      console.log('[BLE Mesh] Native Dual-Role Mesh started:', gattStarted);
+      this.nativeDualRoleActive = Boolean(gattStarted) || (await isNativeMeshActive());
       await startMeshForegroundService();
       if (!gattStarted) {
         await startBLEAdvertising(this.myName || 'NeerNetra Node');
@@ -799,24 +898,51 @@ class NeerNetraBLEMesh {
       console.warn('[BLE Mesh] Advertising init warning:', e);
     }
 
-    // 2. Start GATT Client scanning (Central mode) with resilient error handling
-    try {
-      await this.startScanning();
-    } catch (e) {
-      console.warn('[BLE Mesh] BLE startScanning warning (BT off or busy):', e);
+    // 2. Skip duplicate JS react-native-ble-plx scanning when native dual-role mesh owns Central+Peripheral
+    if (!this.nativeDualRoleActive) {
+      try {
+        await this.startScanning();
+      } catch (e) {
+        console.warn('[BLE Mesh] BLE startScanning warning (BT off or busy):', e);
+      }
+    } else {
+      console.log('[BLE Mesh] Delegating BLE Central+Peripheral & Wi-Fi scanning to 24/7 native engine (zero GATT 133 / scan-throttle collisions)');
     }
 
-    // 3. Start 7-second periodic distance-vector gossip
-    if (this.gossipTimer) clearInterval(this.gossipTimer);
-    this.gossipTimer = setInterval(() => {
-      this.broadcastDistanceVectorGossip().catch(() => {});
-    }, 7000);
+    // 3. Only run JS gossip/wifi timers as fallback; native service runs them 24/7 when active
+    if (!this.nativeDualRoleActive) {
+      if (this.gossipTimer) clearInterval(this.gossipTimer);
+      this.gossipTimer = setInterval(() => {
+        this.broadcastDistanceVectorGossip().catch(() => {});
+      }, 7000);
 
-    // 4. Start 5-second periodic high-speed 250m Wi-Fi discovery beacon
-    if (this.wifiBeaconTimer) clearInterval(this.wifiBeaconTimer);
-    this.wifiBeaconTimer = setInterval(() => {
-      broadcastWifiBeacon().catch(() => {});
-    }, 5000);
+      if (this.presenceTimer) clearInterval(this.presenceTimer);
+      this.presenceTimer = setInterval(() => {
+        this.broadcastPresenceKeepalive().catch(() => {});
+      }, 25000);
+
+      if (this.wifiBeaconTimer) clearInterval(this.wifiBeaconTimer);
+      this.wifiBeaconTimer = setInterval(() => {
+        broadcastWifiBeacon().catch(() => {});
+      }, 5000);
+    }
+  }
+
+  public async broadcastPresenceKeepalive(): Promise<void> {
+    try {
+      const payload = JSON.stringify({
+        id: this.myDeviceId,
+        name: this.myName || 'Citizen Node',
+        hop_count: 1,
+        status: 'SAFE',
+        timestamp: Date.now(),
+        isPresenceKeepalive: true,
+      });
+      await this.broadcastToAll(BLEMsgType.HELLO, payload, 7, undefined, this.myDeviceId, 'BROADCAST');
+      console.log(`[BLE Mesh] 💓 Broadcast 25s presence keepalive HELLO packet from ${this.myDeviceId}`);
+    } catch (e: any) {
+      console.warn('[BLE Mesh] Presence keepalive broadcast error:', e?.message);
+    }
   }
 
   public async broadcastDistanceVectorGossip() {
@@ -1009,24 +1135,23 @@ class NeerNetraBLEMesh {
 
   async triggerManualScan(): Promise<MeshPeer[]> {
     console.log('[Dual-Radio Mesh] Manual scan triggered by user');
-    try {
-      this.manager?.stopDeviceScan();
-    } catch {}
-    this.isScanning = false;
-
-    // 1. Kick off high-performance Wi-Fi discovery beacon over UDP 8765 / Wi-Fi Direct
+    // 1. Trigger immediate Wi-Fi discovery beacon over UDP 8765 / Wi-Fi Direct
     broadcastWifiBeacon().catch(() => {});
 
-    // 2. Kick off BLE scanner with safe error handling
-    try {
-      await this.startScanning();
-    } catch (e) {
-      console.warn('[Dual-Radio Mesh] BLE scan start warning:', e);
+    // 2. Only cycle JS ble-plx scanner when native dual-role engine isn't active
+    //    (prevents Android 5-scans/30s throttling & GATT 133 disconnects on tab switches!)
+    if (!this.nativeDualRoleActive && this.manager) {
+      try { this.manager.stopDeviceScan(); } catch {}
+      this.isScanning = false;
+      try {
+        await this.startScanning();
+      } catch (e) {
+        console.warn('[Dual-Radio Mesh] BLE scan start warning:', e);
+      }
     }
 
-    // 3. Reload active peers from native routing table (Wi-Fi Direct + BLE)
+    // 3. Reload active peers from native dual-role routing table
     await this.loadPersistedPeers();
-
     return this.getConnectedPeers();
   }
 
@@ -1078,15 +1203,18 @@ class NeerNetraBLEMesh {
         connected = await deviceOrId.connect({ timeout: 6000 });
       }
 
-      // Request MTU 512 for large packet & audio throughput
+      // Request MTU 512 — ALWAYS record actual negotiated MTU (default 23 on failure, never fake 512!)
       try {
         const withMtu = await connected.requestMTU(512);
         if (withMtu) {
           connected = withMtu;
+          const negotiated = Number((withMtu as any).mtu || 23);
+          (connected as any).mtu = negotiated >= 23 ? negotiated : 23;
+        } else {
+          (connected as any).mtu = 23;
         }
-        (connected as any).mtu = 512;
-      } catch (mtuErr) {
-        (connected as any).mtu = 512;
+      } catch {
+        (connected as any).mtu = 23;
       }
 
       const discovered = await connected.discoverAllServicesAndCharacteristics();
@@ -1159,7 +1287,7 @@ class NeerNetraBLEMesh {
           if (knownDevices && knownDevices.length > 0) {
             const dev = knownDevices[0];
             const discovered = await dev.discoverAllServicesAndCharacteristics();
-            (discovered as any).mtu = 512;
+            (discovered as any).mtu = Number((dev as any).mtu || 23);
             await this.subscribeToNotifications(discovered);
             this.connectedDevices.set(devId, discovered);
             console.log(`[BLE Mesh] ✅ Adopted connected device: ${devId}`);
@@ -1202,20 +1330,22 @@ class NeerNetraBLEMesh {
         rawString = rawBase64Packet;
       }
       const rawLen = rawString.length;
-      const headerSize = 4;
-      const mtu = (device as any).mtu || 240;
-      // Up to 236-byte chunk size guarantees high throughput while fitting safely in negotiated MTU
-      const sliceSize = Math.max(20, Math.min(236, mtu - headerSize));
-      const totalSlices = Math.min(255, Math.ceil(rawLen / sliceSize));
+      const mtu = Math.max(23, Number((device as any).mtu || 23));
+      const maxAttrLen = Math.max(20, Math.min(509, mtu - 3));
+      const stdSliceSize = Math.max(16, maxAttrLen - 4);
+      const useExtended = Math.ceil(rawLen / stdSliceSize) > 255;
+      const headerSize = useExtended ? 6 : 4;
+      const sliceSize = Math.max(14, maxAttrLen - headerSize);
+      const totalSlices = Math.min(useExtended ? 65535 : 255, Math.ceil(rawLen / sliceSize));
       const pktId = Math.floor(Math.random() * 255) & 0xFF;
 
       for (let i = 0; i < totalSlices; i++) {
         const start = i * sliceSize;
         const end = Math.min(start + sliceSize, rawLen);
-        const chunkHeader = String.fromCharCode(0x53, pktId, i, totalSlices);
-        const chunkBinary = chunkHeader + rawString.substring(start, end);
-        // Direct btoa on 8-bit binary string ensures exact byte values without UTF-8 corruption
-        const chunkBase64 = btoa(chunkBinary);
+        const chunkHeader = useExtended
+          ? String.fromCharCode(0x54, pktId, (i >> 8) & 0xFF, i & 0xFF, (totalSlices >> 8) & 0xFF, totalSlices & 0xFF)
+          : String.fromCharCode(0x53, pktId, i, totalSlices);
+        const chunkBase64 = btoa(chunkHeader + rawString.substring(start, end));
 
         try {
           const chunkPromise = device.writeCharacteristicWithResponseForService(
@@ -1238,7 +1368,7 @@ class NeerNetraBLEMesh {
         }
 
         if (i < totalSlices - 1) {
-          await new Promise((r) => setTimeout(r, 20));
+          await new Promise((r) => setTimeout(r, 15));
         }
       }
       return true;
@@ -1259,11 +1389,14 @@ class NeerNetraBLEMesh {
   ): Promise<boolean> {
     try {
       const sender = originSenderId || this.myDeviceId;
-      const packet = encodePacket(type, sender, payload, ttl, msgId, targetId);
+      const packet = encodePacket(type, sender, payload, ttl, msgId, targetId, this.myName);
       const writeTimeoutMs = type === BLEMsgType.VOICE_BURST ? 4000 : 1800;
 
-      // Enforce automatic slicing for any packet > 450 bytes to prevent GATT MTU write failure
-      if (packet.length > 450) {
+      // Compare ACTUAL decoded byte length against negotiated ATT MTU - 3
+      const mtu = Math.max(23, Number((device as any).mtu || 23));
+      const maxAttrLen = Math.max(20, Math.min(509, mtu - 3));
+      const approxBytes = Math.ceil((cleanBase64(packet).length * 3) / 4);
+      if (approxBytes > maxAttrLen) {
         return await this.sendSlicedWriteToPeer(device, packet);
       }
 
@@ -1304,78 +1437,76 @@ class NeerNetraBLEMesh {
     // Register msgId immediately so we never loop back our own broadcast
     this.markMessageSeen(mId);
 
-    const packet = encodePacket(type, sender, payload, ttl, mId, targetId);
+    const packet = encodePacket(type, sender, payload, ttl, mId, targetId, this.myName);
 
-    // 1. Notify all Centrals connected to our GATT Server (Peripheral -> Central)
+    // 1. Send via native dual-role engine (BLE Centrals + BLE Peripherals + Wi-Fi NAN/P2P/UDP 8765)
     notifyAllCentrals(packet).catch(() => {});
 
-    // 2. Write to all Peripherals we connected to as Central (Central -> Peripheral)
-    const writePromises = Array.from(this.connectedDevices.values()).map((d) =>
-      this.sendToPeer(d, type, payload, ttl, mId, sender, targetId).catch(() => false)
-    );
-
-    // Dynamic timeout ceiling: allows audio bursts to finish without truncating
-    const timeoutMs = type === BLEMsgType.VOICE_BURST ? 5000 : Math.max(1800, Math.ceil(payload.length / 200) * 150);
-    const allWrites = Promise.allSettled(writePromises);
-    const hardCeiling = new Promise((r) => setTimeout(r, timeoutMs));
-    await Promise.race([allWrites, hardCeiling]);
+    // 2. Fallback JS ble-plx writes only if native dual-role isn't active
+    if (!this.nativeDualRoleActive && this.connectedDevices.size > 0) {
+      const writePromises = Array.from(this.connectedDevices.values()).map((d) =>
+        this.sendToPeer(d, type, payload, ttl, mId, sender, targetId).catch(() => false)
+      );
+      const timeoutMs = type === BLEMsgType.VOICE_BURST ? 5000 : Math.max(1800, Math.ceil(payload.length / 200) * 150);
+      await Promise.race([Promise.allSettled(writePromises), new Promise((r) => setTimeout(r, timeoutMs))]);
+    }
   }
 
   // ── Handle an incoming BLE packet ──────────────────────────────────────────
-  public handleIncomingPacket(fromDeviceId: string, base64Value: string) {
+  public handleIncomingPacket(fromDeviceId: string, base64Value: string, fromNative: boolean = false) {
     if (!base64Value) return;
 
     let packetBase64 = base64Value;
 
-    // Check if this is a sliced packet frame: [0x53, pktId, seq, total, ...sliceData]
+    // Check if this is a sliced packet frame: 0x53 standard or 0x54 extended
     try {
       const raw = atob(cleanBase64(base64Value));
-      if (raw.length >= 4 && raw.charCodeAt(0) === 0x53 && raw.charCodeAt(3) > 1 && raw.charCodeAt(2) < raw.charCodeAt(3)) {
+      const isStd = raw.length >= 4 && raw.charCodeAt(0) === 0x53;
+      const isExt = raw.length >= 6 && raw.charCodeAt(0) === 0x54;
+      if (isStd || isExt) {
         const pktId = raw.charCodeAt(1);
-        const seq = raw.charCodeAt(2);
-        const total = raw.charCodeAt(3);
-        const sliceData = raw.substring(4);
-        const sliceKey = `${fromDeviceId}_${pktId}`;
+        const seq = isExt ? ((raw.charCodeAt(2) << 8) | raw.charCodeAt(3)) : raw.charCodeAt(2);
+        const total = isExt ? ((raw.charCodeAt(4) << 8) | raw.charCodeAt(5)) : raw.charCodeAt(3);
+        if (total > 1 && seq < total) {
+          const sliceData = raw.substring(isExt ? 6 : 4);
+          const sliceKey = `${isExt ? 'X' : 'S'}_${fromDeviceId}_${pktId}`;
 
-        let buf = this.notifySlices.get(sliceKey);
-        if (!buf) {
-          buf = {
-            total,
-            chunks: new Map(),
-            timer: setTimeout(() => {
-              this.notifySlices.delete(sliceKey);
-            }, 30000),
-          };
-          this.notifySlices.set(sliceKey, buf);
-        }
-
-        buf.chunks.set(seq, sliceData);
-
-        if (buf.chunks.size >= total) {
-          clearTimeout(buf.timer);
-          this.notifySlices.delete(sliceKey);
-
-          let fullRaw = '';
-          for (let s = 0; s < total; s++) {
-            fullRaw += buf.chunks.get(s) || '';
+          let buf = this.notifySlices.get(sliceKey);
+          if (!buf) {
+            buf = {
+              total,
+              chunks: new Map(),
+              timer: setTimeout(() => {
+                this.notifySlices.delete(sliceKey);
+              }, 30000),
+            };
+            this.notifySlices.set(sliceKey, buf);
           }
-          if (fullRaw.startsWith('{')) {
-            packetBase64 = fullRaw;
-          } else {
+
+          buf.chunks.set(seq, sliceData);
+
+          if (buf.chunks.size >= total) {
+            clearTimeout(buf.timer);
+            this.notifySlices.delete(sliceKey);
+
+            let fullBinary = '';
+            for (let s = 0; s < total; s++) {
+              fullBinary += buf.chunks.get(s) || '';
+            }
+            // Proper UTF-8 decoding from binary Latin-1 bytes (preserves emojis & Unicode names!)
             try {
-              packetBase64 = btoa(unescape(encodeURIComponent(fullRaw)));
+              packetBase64 = decodeURIComponent(escape(fullBinary));
             } catch {
               try {
-                packetBase64 = btoa(fullRaw);
+                packetBase64 = btoa(fullBinary);
               } catch {
-                packetBase64 = fullRaw;
+                packetBase64 = fullBinary;
               }
             }
+            console.log(`[BLE Mesh] Reassembled sliced notification from ${fromDeviceId} (${fullBinary.length}B across ${total} slices)`);
+          } else {
+            return;
           }
-          console.log(`[BLE Mesh] Reassembled sliced notification from ${fromDeviceId} (${fullRaw.length} bytes across ${total} slices)`);
-        } else {
-          // Waiting for remaining slices
-          return;
         }
       }
     } catch {}
@@ -1383,20 +1514,29 @@ class NeerNetraBLEMesh {
     const packet = decodePacket(packetBase64);
     if (!packet) return;
 
-    // 1. Ignore if sent or originated by ourselves
-    if (packet.senderId === this.myDeviceId) return;
+    // 1. Exact self-echo rejection
+    if (packet.senderId && this.myDeviceId && packet.senderId.toLowerCase() === this.myDeviceId.toLowerCase()) return;
 
-    // Overhearing suppression: If another node already relayed this packet while we were in backoff, cancel our relay!
-    if (this.pendingRelays.has(packet.msgId)) {
+    const isCriticalPkt =
+      packet.type === BLEMsgType.CALL_REQUEST ||
+      packet.type === BLEMsgType.CALL_ACCEPT ||
+      packet.type === BLEMsgType.CALL_DECLINE ||
+      packet.type === BLEMsgType.CALL_END ||
+      packet.type === BLEMsgType.SOS ||
+      packet.type === BLEMsgType.QUORUM_ALERT ||
+      packet.type === BLEMsgType.TREMOR_REPORT ||
+      packet.type === BLEMsgType.COLLAPSE_REPORT;
+
+    // Overhearing suppression ONLY for non-critical chat/data (never cancel multi-hop relays for calls/SOS/quorum!)
+    if (!isCriticalPkt && this.pendingRelays.has(packet.msgId)) {
       const pending = this.pendingRelays.get(packet.msgId);
       if (pending) {
         clearTimeout(pending.timer);
         this.pendingRelays.delete(packet.msgId);
-        console.log(`[BLE Mesh] 🔇 Overhearing suppression: canceled redundant relay for ${packet.msgId}`);
       }
     }
 
-    // 2. Ignore if already processed this message ID (except for HELLO beacons, which refresh lastSeen)
+    // 2. Dedup check (5 min / 2000 entries)
     if (this.isMessageSeen(packet.msgId)) {
       if (packet.type === BLEMsgType.HELLO && packet.senderId) {
         const existing = this.activePeers.get(packet.senderId);
@@ -1408,36 +1548,32 @@ class NeerNetraBLEMesh {
     }
     this.markMessageSeen(packet.msgId);
 
-    console.log(`[BLE Mesh] 📥 Packet type=${packet.type} from=${packet.senderId} id=${packet.msgId} target=${packet.targetId} ttl=${packet.ttl}`);
+    // Deterministic EXACT nodeId addressing (no substring collisions!)
+    const tUpper = (packet.targetId || '').toUpperCase();
+    const isBroadcast = !packet.targetId || tUpper === 'BROADCAST' || tUpper === 'GROUP_CALL';
 
-    // Deterministic 1-to-1 Node Addressing Filter
-    const isBroadcast = !packet.targetId || packet.targetId === 'BROADCAST' || packet.targetId === 'GROUP_CALL';
-    const targetMac = packet.targetId ? this.peerNodeIdToMac.get(packet.targetId) : undefined;
-    const targetNode = packet.targetId ? this.macToNodeId.get(packet.targetId) : undefined;
+    let payloadTargetId: string | undefined;
+    if (typeof packet.payload === 'string' && packet.payload.trim().startsWith('{')) {
+      try {
+        const parsed = JSON.parse(packet.payload);
+        if (parsed.targetNodeId) payloadTargetId = String(parsed.targetNodeId);
+        else if (parsed.targetId) payloadTargetId = String(parsed.targetId);
+      } catch {}
+    }
+
+    const effTarget = payloadTargetId || packet.targetId || 'BROADCAST';
+    const effTargetUpper = effTarget.toUpperCase();
     const isTargetingMe = Boolean(
-      (this.myDeviceId && (
-        packet.targetId === this.myDeviceId ||
-        (packet as any).targetNodeId === this.myDeviceId ||
-        targetMac === this.myDeviceId ||
-        targetNode === this.myDeviceId
-      )) ||
-      (Boolean(this.myName) && Boolean(packet.targetId) &&
-       (packet.targetId.toLowerCase().includes(this.myName.toLowerCase()) ||
-        ((packet as any).targetName && (packet as any).targetName.toLowerCase().includes(this.myName.toLowerCase())))) ||
-      packet.targetId === 'self' ||
-      packet.targetId === 'me'
+      this.myDeviceId && (
+        effTarget.toLowerCase() === this.myDeviceId.toLowerCase() ||
+        (packet.targetId && packet.targetId.toLowerCase() === this.myDeviceId.toLowerCase()) ||
+        effTargetUpper === 'SELF' ||
+        effTargetUpper === 'ME'
+      )
     );
-    const isVoiceBurst = packet.type === BLEMsgType.VOICE_BURST;
-    const isStrictlyOtherPeer = Boolean(
-      packet.targetId &&
-      !isBroadcast &&
-      this.activePeers.has(packet.targetId) &&
-      packet.targetId !== this.myDeviceId &&
-      (packet as any).targetNodeId !== this.myDeviceId
-    );
-    const isForMe = isBroadcast || isTargetingMe || (isVoiceBurst && !isStrictlyOtherPeer);
+    const isForMe = isBroadcast || isTargetingMe;
 
-    if (isForMe || packet.type === BLEMsgType.HELLO) {
+    if (isForMe || packet.type === BLEMsgType.HELLO || packet.type === BLEMsgType.TREMOR_REPORT || packet.type === BLEMsgType.COLLAPSE_REPORT || packet.type === BLEMsgType.QUORUM_ALERT) {
       switch (packet.type) {
         case BLEMsgType.HELLO:
           this.handleHello(fromDeviceId, packet.senderId, packet.payload, packet.ttl);
@@ -1448,67 +1584,73 @@ class NeerNetraBLEMesh {
           break;
 
         case BLEMsgType.SOS:
-          this.handleSOSPacket(packet.senderId, packet.payload, packet.ttl);
+          this.handleSOSPacket(packet.senderId, packet.payload, packet.ttl, fromNative);
           break;
 
         case BLEMsgType.SAFE:
           this.handleSafeConfirmation(packet.senderId, packet.payload);
           break;
 
-        case BLEMsgType.RELAY:
-          break;
-
         case BLEMsgType.CALL_REQUEST:
-          this.handleCallRequest(packet.senderId, packet.payload, packet.ttl);
+          this.handleCallRequest(packet.senderId, packet.payload, packet.ttl, fromNative);
           break;
 
         case BLEMsgType.CALL_ACCEPT:
-          this.handleCallAccept(packet.senderId, packet.payload);
+          this.handleCallAccept(packet.senderId, packet.payload, isTargetingMe);
           break;
 
         case BLEMsgType.CALL_DECLINE:
-          this.handleCallDecline(packet.senderId, packet.payload);
+          this.handleCallDecline(packet.senderId, packet.payload, isTargetingMe);
           break;
 
         case BLEMsgType.CALL_END:
-          this.handleCallEnd(packet.senderId, packet.payload);
+          this.handleCallEnd(packet.senderId, packet.payload, isTargetingMe);
           break;
 
         case BLEMsgType.VOICE_BURST:
-          this.handleVoiceBurst(packet.senderId, packet.payload);
+          this.handleVoiceBurst(packet.senderId, packet.payload, isTargetingMe, fromNative);
+          break;
+
+        case BLEMsgType.TREMOR_REPORT:
+          this.handleTremorReportPacket(packet.senderId, packet.payload);
+          break;
+
+        case BLEMsgType.COLLAPSE_REPORT:
+          this.handleCollapseReportPacket(packet.senderId, packet.payload);
+          break;
+
+        case BLEMsgType.QUORUM_ALERT:
+          this.handleQuorumAlertPacket(packet.payload, fromNative);
+          break;
+
+        case BLEMsgType.CACHE_DIGEST:
+        case BLEMsgType.CACHE_DELTA:
+        case BLEMsgType.CACHE_ACK:
+          // Handled atomically by native NeerNetraNativeMeshManager DTN engine
           break;
       }
     } else {
-      console.log(`[BLE Mesh] 🔀 Packet ${packet.msgId} (type ${packet.type}) is directed to ${packet.targetId} (not me: ${this.myDeviceId}). Forwarding without ringing.`);
+      console.log(`[BLE Mesh] Relaying private packet ${packet.msgId} (type=${packet.type}) for ${effTarget} silently.`);
     }
 
-    // Multi-hop managed relay: Relay data/control packets (CHAT, SOS, SAFE, CALL, VOICE) when ttl > 1.
-    // Do not flood-relay HELLO beacons (distance-vector neighbors array handles multi-hop discovery).
-    if (packet.ttl > 1 && packet.type !== BLEMsgType.HELLO) {
+    // Multi-hop relay in JS ONLY when native dual-role engine did NOT already relay it!
+    if (!fromNative && !this.nativeDualRoleActive && packet.ttl > 1 && packet.type !== BLEMsgType.HELLO && packet.type !== BLEMsgType.CACHE_DIGEST && packet.type !== BLEMsgType.CACHE_DELTA && !isTargetingMe) {
       const peer = this.activePeers.get(fromDeviceId);
-      const rssi = peer?.signalStrength || -75;
-
-      // Inverse SNR Delay Backoff:
-      // Farthest nodes (weaker RSSI ~ -95dBm) relay first (25-50ms) to advance the perimeter rapidly!
-      // Closer nodes (stronger RSSI ~ -50dBm) wait longer (120-180ms) and will likely overhear and suppress!
-      const rssiClamped = Math.max(-95, Math.min(-50, rssi));
-      const distanceFactor = (-50 - rssiClamped) / 45; // 0 for strong/close, 1 for weak/far
-      const backoffDelay = packet.type === BLEMsgType.SOS ? 15 : (packet.type === BLEMsgType.VOICE_BURST ? 20 : Math.round(180 - distanceFactor * 140 + Math.random() * 20));
-
+      const backoffDelay = isCriticalPkt ? 15 : 80;
       const relayTimer = setTimeout(() => {
         this.pendingRelays.delete(packet.msgId);
-        // Only forward to Peripherals connected in Central mode (Java already broadcast to Centrals and Wi-Fi)
         const sender = packet.senderId || this.myDeviceId;
         const newTtl = packet.ttl - 1;
-        Array.from(this.connectedDevices.values()).forEach((d) => {
-          this.sendToPeer(d, packet.type, packet.payload, newTtl, packet.msgId, sender, packet.targetId).catch(() => false);
+        this.connectedDevices.forEach((d) => {
+          if (d.id !== fromDeviceId) {
+            this.sendToPeer(d, packet.type, packet.payload, newTtl, packet.msgId, sender, packet.targetId).catch(() => false);
+          }
         });
         if (peer) {
           peer.relayedPacketsCount = (peer.relayedPacketsCount || 0) + 1;
           this.activePeers.set(fromDeviceId, peer);
         }
       }, backoffDelay);
-
       this.pendingRelays.set(packet.msgId, { timer: relayTimer, packet });
     }
   }
@@ -1612,8 +1754,8 @@ class NeerNetraBLEMesh {
       }
       console.log(`[BLE Mesh] HELLO registered from ${cleanPeerName} (${senderId}) [Hop: ${hopCount}]`);
 
-      // Bidirectional handshake: reply with our own identity so both nodes know each other
-      if (!info.isAck) {
+      // Bidirectional handshake: direct 1-hop ACK reply (never flood ttl=7 on HELLO!)
+      if (!info.isAck && !this.nativeDualRoleActive) {
         const replyPayload = JSON.stringify({
           name: this.myName,
           id: this.myDeviceId,
@@ -1623,7 +1765,7 @@ class NeerNetraBLEMesh {
         this.broadcastToAll(
           BLEMsgType.HELLO,
           replyPayload,
-          7,
+          1,
           undefined,
           this.myDeviceId,
           canonicalId
@@ -1661,8 +1803,8 @@ class NeerNetraBLEMesh {
         senderName: data.senderName || `Peer_${senderId.substring(0, 6)}`,
         text: data.text,
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        isMeshRelayed: ttl < 7,
-        hopCount: Math.max(1, 8 - ttl),
+        isMeshRelayed: ttl < 32,
+        hopCount: Math.max(1, 33 - ttl),
         timestampMs: now,
       };
 
@@ -1676,11 +1818,14 @@ class NeerNetraBLEMesh {
       showNativeChatNotification(msg.senderName, msg.text).catch(() => {});
 
       if (this.onMessageReceived) this.onMessageReceived(msg);
+      this.messageListeners.forEach((cb) => {
+        try { cb(msg); } catch {}
+      });
       console.log(`[BLE Mesh] 💬 CHAT received from ${msg.senderName}: "${msg.text}" (hop ${msg.hopCount})`);
     } catch {}
   }
 
-  private handleSOSPacket(senderId: string, payload: string, ttl: number) {
+  private handleSOSPacket(senderId: string, payload: string, ttl: number, fromNative: boolean = false) {
     try {
       const data = JSON.parse(payload);
       console.warn(`[BLE Mesh] 🚨 SOS RECEIVED from ${senderId}! Type: ${data.sosType}`);
@@ -1702,6 +1847,9 @@ class NeerNetraBLEMesh {
       if (this.onSOSReceived) {
         this.onSOSReceived(senderId, data.lat || 0, data.lng || 0);
       }
+      this.sosListeners.forEach((cb) => {
+        try { cb(senderId, data.lat || 0, data.lng || 0); } catch {}
+      });
 
       // 3+ Phone Mesh Quorum Consensus: Ingest collapse report into edge sentinel
       if (data.sosType === 'COLLAPSE' || data.sos_type === 'COLLAPSE' || (data.notes && data.notes.includes('COLLAPSE'))) {
@@ -1722,12 +1870,15 @@ class NeerNetraBLEMesh {
         }
       }
 
-      triggerNativeSosAlert(
-        data.senderName || `Citizen (${senderId.substring(0, 6)})`,
-        `🚨 Critical Emergency Distress Beacon received! Lat: ${data.lat || 0}, Lng: ${data.lng || 0}`,
-        data.lat || 0,
-        data.lng || 0
-      );
+      // Native engine already wakes the screen & shows SOS alert when fromNative=true;
+      // pass proper (title, body, senderIdString) types to avoid RN bridge crash!
+      if (!fromNative) {
+        triggerNativeSosAlert(
+          data.senderName || `Citizen (${senderId.substring(0, 6)})`,
+          `🚨 Critical Emergency Distress Beacon received! Lat: ${data.lat || 0}, Lng: ${data.lng || 0}`,
+          String(senderId || data.deviceId || 'unknown')
+        );
+      }
       if (this.onSOSRelayed) {
         this.onSOSRelayed();
       }
@@ -1746,42 +1897,50 @@ class NeerNetraBLEMesh {
     console.log(`[BLE Mesh] SAFE confirmation from ${senderId}`);
   }
 
-  private handleCallRequest(senderId: string, payload: string, ttl: number) {
+  private handleCallRequest(senderId: string, payload: string, ttl: number, fromNative: boolean = false) {
     try {
       const data = JSON.parse(payload);
-      // Don't ring if the call request was sent by me
       if (senderId === this.myDeviceId || (data.callerId && data.callerId === this.myDeviceId)) return;
 
-      const isGroup = Boolean(data.isGroupCall || data.targetId === 'GROUP_CALL' || data.targetId === 'BROADCAST');
+      const tId = String(data.targetNodeId || data.targetId || 'BROADCAST');
+      const isGroup = Boolean(data.isGroupCall || tId.toUpperCase() === 'GROUP_CALL' || tId.toUpperCase() === 'BROADCAST');
 
-      // Only skip if this is an explicit 1-to-1 call directed to a third device that is NOT us
-      if (!isGroup && data.targetId && data.targetId !== 'GROUP_CALL' && data.targetId !== 'BROADCAST') {
-        const isTargetedToMe =
-          data.targetId === this.myDeviceId ||
-          data.targetNodeId === this.myDeviceId ||
-          (this.myName && data.targetName && this.myName.trim().toLowerCase() === data.targetName.trim().toLowerCase()) ||
-          data.targetId === 'self' ||
-          data.targetId === 'me';
-
-        // Intermediate relay nodes should NOT ring or wake screen for third-party calls
+      if (!isGroup) {
+        const isTargetedToMe = Boolean(
+          this.myDeviceId && (
+            tId.toLowerCase() === this.myDeviceId.toLowerCase() ||
+            tId.toLowerCase() === 'self' ||
+            tId.toLowerCase() === 'me'
+          )
+        );
         if (!isTargetedToMe) {
-          console.log(`[BLE Mesh] 📞 Relaying private call for another peer: ${data.targetId} (suppressing local ring)`);
+          console.log(`[BLE Mesh] Relaying private 1-to-1 call addressed to ${tId} silently.`);
           return;
         }
       }
 
       const targetMac = this.peerNodeIdToMac.get(senderId);
       const peer = (targetMac && this.activePeers.get(targetMac)) || this.activePeers.get(senderId);
-      const baseCallerName = data.callerName || peer?.name || `Citizen_${senderId.substring(0, 6)}`;
+      const baseCallerName = data.callerName || peer?.name || `Citizen [${senderId.slice(-4)}]`;
       const callerName = isGroup ? `🚨 GROUP: ${baseCallerName}` : baseCallerName;
       const distance = peer?.distanceMeters || this.rssiToDistance(peer?.signalStrength || -65);
-      const hopCount = Math.max(1, 8 - ttl);
+      const hopCount = Math.max(1, 33 - ttl);
 
-      console.log(`[BLE Mesh] 📞 ${isGroup ? '🚨 INCOMING GROUP EMERGENCY CALL' : 'INCOMING 1-TO-1 CALL'} from ${callerName} (${senderId})`);
-      wakeUpScreenAndShowCall(callerName, isGroup, senderId);
+      this.activeCallPeerId = isGroup ? 'GROUP_CALL' : senderId;
 
-      // Emit in-app call event so any screen can show incoming call UI
-      // regardless of POST_NOTIFICATIONS permission status
+      // Native engine already wakes the screen & launches IncomingCallActivity when fromNative=true!
+      if (!fromNative) {
+        wakeUpScreenAndShowCall(callerName, isGroup, senderId);
+      }
+
+      const callerInfo = {
+        id: senderId,
+        name: callerName,
+        distance,
+        hopCount,
+        isGroupCall: isGroup,
+      };
+
       DeviceEventEmitter.emit('NEERNETRA_INCOMING_CALL', {
         callerId: senderId,
         callerName,
@@ -1792,84 +1951,90 @@ class NeerNetraBLEMesh {
       });
 
       if (this.onIncomingCall) {
-        this.onIncomingCall({
-          id: senderId,
-          name: callerName,
-          distance,
-          hopCount,
-          isGroupCall: isGroup,
-        });
+        try { this.onIncomingCall(callerInfo); } catch {}
       }
+      this.incomingCallListeners.forEach((cb) => {
+        try { cb(callerInfo); } catch {}
+      });
     } catch (e) {
       console.warn('[BLE Mesh] Error parsing CALL_REQUEST:', e);
     }
   }
 
-  private handleCallAccept(senderId: string, payload: string) {
+  private handleCallAccept(senderId: string, payload: string, isTargetingMe: boolean = false) {
     try {
       const data = JSON.parse(payload);
       if (senderId === this.myDeviceId) return;
+      const tId = String(data.targetNodeId || data.targetId || '');
+      const matchesMe = isTargetingMe
+        || Boolean(this.myDeviceId && tId.toLowerCase() === this.myDeviceId.toLowerCase())
+        || Boolean(this.activeCallPeerId && (senderId.toLowerCase() === this.activeCallPeerId.toLowerCase() || this.activeCallPeerId === 'GROUP_CALL'));
+      if (tId && !matchesMe) {
+        console.log(`[BLE Mesh] Ignoring CALL_ACCEPT addressed to ${tId} (not us)`);
+        return;
+      }
       console.log(`[BLE Mesh] 📞 CALL ACCEPTED by ${senderId}`);
       if (this.onCallAnswered) this.onCallAnswered(senderId, data.responderName);
+      this.callAnsweredListeners.forEach((cb) => {
+        try { cb(senderId, data.responderName); } catch {}
+      });
       try {
         DeviceEventEmitter.emit('NEERNETRA_CALL_ANSWERED', { peerId: senderId, responderName: data.responderName });
       } catch {}
-    } catch (e) {}
+    } catch {}
   }
 
-  private handleCallDecline(senderId: string, payload: string) {
+  private handleCallDecline(senderId: string, payload: string, isTargetingMe: boolean = false) {
     try {
       if (senderId === this.myDeviceId) return;
-      console.log(`[BLE Mesh] 📞 CALL DECLINED by ${senderId}`);
+      const matchesActive = Boolean(this.activeCallPeerId && senderId.toLowerCase() === this.activeCallPeerId.toLowerCase());
+      if (!isTargetingMe && !matchesActive) return;
+      this.activeCallPeerId = '';
       if (this.onCallDeclined) this.onCallDeclined(senderId);
+      this.callDeclinedListeners.forEach((cb) => {
+        try { cb(senderId); } catch {}
+      });
       try {
         DeviceEventEmitter.emit('NEERNETRA_CALL_ENDED', { peerId: senderId, reason: 'declined' });
       } catch {}
-    } catch (e) {}
+    } catch {}
   }
 
-  private handleCallEnd(senderId: string, payload: string) {
+  private handleCallEnd(senderId: string, payload: string, isTargetingMe: boolean = false) {
     try {
       if (senderId === this.myDeviceId) return;
-      console.log(`[BLE Mesh] 📞 CALL ENDED by ${senderId}`);
+      const matchesActive = Boolean(this.activeCallPeerId && senderId.toLowerCase() === this.activeCallPeerId.toLowerCase());
+      if (!isTargetingMe && !matchesActive && this.activeCallPeerId !== 'GROUP_CALL') return;
+      this.activeCallPeerId = '';
       if (this.onCallEnded) this.onCallEnded(senderId);
+      this.callEndedListeners.forEach((cb) => {
+        try { cb(senderId); } catch {}
+      });
       try {
         DeviceEventEmitter.emit('NEERNETRA_CALL_ENDED', { peerId: senderId, reason: 'remote_ended' });
       } catch {}
-    } catch (e) {}
+    } catch {}
   }
 
-  private handleVoiceBurst(senderId: string, payload: string) {
+  private handleVoiceBurst(senderId: string, payload: string, isTargetingMe: boolean = false, fromNative: boolean = false) {
     try {
       const data = JSON.parse(payload);
-      // Echo cancellation: skip our own transmitted voice bursts
       if (senderId === this.myDeviceId || (data.senderId && data.senderId === this.myDeviceId)) {
         return;
       }
 
-      const isGroup = Boolean(data.isGroupCall || data.targetId === 'GROUP_CALL' || data.targetId === 'BROADCAST' || !data.targetId);
+      const tId = String(data.targetNodeId || data.targetId || 'BROADCAST');
+      const isGroup = Boolean(data.isGroupCall || tId.toUpperCase() === 'GROUP_CALL' || tId.toUpperCase() === 'BROADCAST');
 
-      if (!isGroup) {
-        // 1-to-1 audio filtering: play audio if targeted to us or if target is not another distinct known peer
-        const isStrictlyOtherPeer = Boolean(
-          data.targetId &&
-          this.activePeers.has(data.targetId) &&
-          data.targetId !== this.myDeviceId &&
-          data.targetNodeId !== this.myDeviceId
+      if (!isGroup && !isTargetingMe) {
+        const isDirect = Boolean(
+          this.myDeviceId && (
+            tId.toLowerCase() === this.myDeviceId.toLowerCase() ||
+            tId.toLowerCase() === 'self' ||
+            tId.toLowerCase() === 'me'
+          )
         );
-        const isForMe =
-          data.targetNodeId === this.myDeviceId ||
-          data.targetId === this.myDeviceId ||
-          data.targetId === 'self' ||
-          data.targetId === 'me' ||
-          (this.myName && data.targetName && (
-            this.myName.trim().toLowerCase() === data.targetName.trim().toLowerCase() ||
-            data.targetName.trim().toLowerCase().includes(this.myName.trim().toLowerCase())
-          )) ||
-          !isStrictlyOtherPeer;
-
-        if (!isForMe) {
-          console.log(`[BLE Mesh] 🔇 Ignoring private 1-to-1 voice burst meant for ${data.targetName || data.targetId}`);
+        if (!isDirect) {
           return;
         }
       }
@@ -1880,9 +2045,10 @@ class NeerNetraBLEMesh {
         if (!fullAudio.startsWith('IyFBTVI') && !fullAudio.startsWith('#!AMR')) {
           fullAudio = 'IyFBTVIK' + fullAudio;
         }
-
-        console.log(`[BLE/Wi-Fi Mesh] 🔊 Direct voice burst received from ${senderId} (${fullAudio.length} chars)! Playing on loudspeaker...`);
-        audioStreamer.playVoice(fullAudio, true).catch((e) => console.warn('[BLE/Wi-Fi Mesh] Audio playback error:', e));
+        // Native engine already played this voice burst when fromNative=true (prevents echo/double audio!)
+        if (!fromNative) {
+          audioStreamer.playVoice(fullAudio, true).catch(() => {});
+        }
 
         try {
           DeviceEventEmitter.emit('NEERNETRA_VOICE_BURST', {
@@ -1893,9 +2059,10 @@ class NeerNetraBLEMesh {
           });
         } catch {}
 
-        if (this.onVoiceBurstReceived) {
-          this.onVoiceBurstReceived(senderId, fullAudio);
-        }
+        if (this.onVoiceBurstReceived) this.onVoiceBurstReceived(senderId, fullAudio);
+        this.voiceBurstListeners.forEach((cb) => {
+          try { cb(senderId, fullAudio); } catch {}
+        });
         return;
       }
 
@@ -2005,9 +2172,9 @@ class NeerNetraBLEMesh {
       targetId: targetNodeId,
     });
 
-    await this.broadcastToAll(BLEMsgType.CHAT, payload, 10, msgId, this.myDeviceId, targetNodeId);
+    await this.broadcastToAll(BLEMsgType.CHAT, payload, 32, msgId, this.myDeviceId, targetNodeId);
 
-    console.log(`[BLE Mesh] Broadcast chat "${text}" across dual-radio mesh (id=${msgId}, target=${targetNodeId})`);
+    console.log(`[BLE Mesh] Broadcast chat "${text}" across dual-radio mesh (id=${msgId}, target=${targetNodeId}, TTL=32)`);
     return msg;
   }
 
@@ -2031,8 +2198,8 @@ class NeerNetraBLEMesh {
       timestamp: payload.timestamp || new Date().toISOString(),
     });
 
-    await this.broadcastToAll(BLEMsgType.SOS, data, 32);
-    return { hops: 32, peersReached: this.connectedDevices.size };
+    await this.broadcastToAll(BLEMsgType.SOS, data, 40);
+    return { hops: 40, peersReached: this.connectedDevices.size };
   }
 
   /** Compatibility method: Broadcast SOS packet over mesh (as required by UI components) */
@@ -2068,6 +2235,23 @@ class NeerNetraBLEMesh {
     }
     const resolvedName = isGroup ? 'ALL NEARBY CITIZENS (GROUP CALL)' : (targetName || peer?.name || 'Citizen Node');
 
+    // On-demand connection if target peer is not connected in this.connectedDevices
+    if (!isGroup) {
+      const targetBleMac = this.peerNodeIdToMac.get(targetPeerId) || (isMacAddress(targetPeerId) ? targetPeerId : (peer?.nextHop && isMacAddress(peer.nextHop) ? peer.nextHop : targetPeerId));
+      const isAlreadyConnected = (targetBleMac && this.connectedDevices.has(targetBleMac)) || this.connectedDevices.has(targetPeerId);
+      if (!isAlreadyConnected && targetBleMac) {
+        console.log(`[BLE Mesh] 🔌 On-demand connecting to target peer ${targetBleMac} (${targetPeerId}) before call...`);
+        try {
+          await Promise.race([
+            this.connectToPeer(targetBleMac),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('Connection timeout')), 3500)),
+          ]);
+        } catch (err: any) {
+          console.warn(`[BLE Mesh] On-demand connection attempt timed out or failed (${err?.message}); proceeding with broadcastToAll fallback`);
+        }
+      }
+    }
+
     const payload = JSON.stringify({
       callerId: this.myDeviceId,
       callerName: this.myName || 'Citizen Node',
@@ -2087,14 +2271,18 @@ class NeerNetraBLEMesh {
       isGroupCall: isGroup,
       status: 'CALLING',
     };
+    this.activeCallPeerId = isGroup ? 'GROUP_CALL' : targetNodeId;
     if (this.onOutgoingCall) {
       try { this.onOutgoingCall(callInfo); } catch {}
     }
+    this.outgoingCallListeners.forEach((cb) => {
+      try { cb(callInfo); } catch {}
+    });
     try {
       DeviceEventEmitter.emit('NEERNETRA_OUTGOING_CALL', callInfo);
     } catch {}
 
-    await this.broadcastToAll(BLEMsgType.CALL_REQUEST, payload, 16, undefined, this.myDeviceId, targetNodeId);
+    await this.broadcastToAll(BLEMsgType.CALL_REQUEST, payload, 32, undefined, this.myDeviceId, targetNodeId);
     return true;
   }
 
@@ -2114,6 +2302,9 @@ class NeerNetraBLEMesh {
   /** Accept an incoming call (TTL=16) */
   async acceptCall(callerId: string): Promise<void> {
     console.log(`[BLE Mesh] Accepting call from: ${callerId}`);
+    this.activeCallPeerId = callerId;
+    markCallAnsweredNative().catch(() => {});
+    cancelAllVibrations().catch(() => {});
     const peer = this.activePeers.get(callerId) || Array.from(this.activePeers.values()).find((p) => p.id === callerId || p.nodeId === callerId);
     let targetNodeId = peer?.nodeId || this.macToNodeId.get(callerId) || callerId;
     if (peer?.nodeId && peer.nodeId.startsWith('dev_')) {
@@ -2128,12 +2319,13 @@ class NeerNetraBLEMesh {
       status: 'ACCEPTED',
       timestamp: Date.now(),
     });
-    this.broadcastToAll(BLEMsgType.CALL_ACCEPT, payload, 16, undefined, this.myDeviceId, targetNodeId).catch(() => {});
+    this.broadcastToAll(BLEMsgType.CALL_ACCEPT, payload, 32, undefined, this.myDeviceId, targetNodeId).catch(() => {});
   }
 
   /** Decline an incoming call (TTL=16) */
   async declineCall(callerId: string): Promise<void> {
     console.log(`[BLE Mesh] Declining call from: ${callerId}`);
+    cancelAllVibrations().catch(() => {});
     const peer = this.activePeers.get(callerId) || Array.from(this.activePeers.values()).find((p) => p.id === callerId || p.nodeId === callerId);
     let targetNodeId = peer?.nodeId || this.macToNodeId.get(callerId) || callerId;
     if (peer?.nodeId && peer.nodeId.startsWith('dev_')) {
@@ -2149,12 +2341,13 @@ class NeerNetraBLEMesh {
     });
     // Dismiss the IncomingCallActivity immediately on THIS device in 0ms
     dismissIncomingCall().catch(() => {});
-    this.broadcastToAll(BLEMsgType.CALL_DECLINE, payload, 16, undefined, this.myDeviceId, targetNodeId).catch(() => {});
+    this.broadcastToAll(BLEMsgType.CALL_DECLINE, payload, 32, undefined, this.myDeviceId, targetNodeId).catch(() => {});
   }
 
   /** Terminate an ongoing call (TTL=16) */
   async endCall(peerId: string): Promise<void> {
     console.log(`[BLE Mesh] Ending call with: ${peerId}`);
+    cancelAllVibrations().catch(() => {});
     const peer = this.activePeers.get(peerId) || Array.from(this.activePeers.values()).find((p) => p.id === peerId || p.nodeId === peerId);
     let targetNodeId = peer?.nodeId || this.macToNodeId.get(peerId) || peerId;
     if (peer?.nodeId && peer.nodeId.startsWith('dev_')) {
@@ -2170,7 +2363,7 @@ class NeerNetraBLEMesh {
     });
     // Dismiss IncomingCallActivity on THIS device immediately (0ms)
     dismissIncomingCall().catch(() => {});
-    this.broadcastToAll(BLEMsgType.CALL_END, payload, 16, undefined, this.myDeviceId, targetNodeId).catch(() => {});
+    this.broadcastToAll(BLEMsgType.CALL_END, payload, 32, undefined, this.myDeviceId, targetNodeId).catch(() => {});
     try {
       DeviceEventEmitter.emit('NEERNETRA_CALL_ENDED', { peerId, reason: 'user_ended' });
     } catch {}
@@ -2203,10 +2396,82 @@ class NeerNetraBLEMesh {
       timestamp: Date.now(),
     });
 
-    console.log(`[Dual Radio Mesh] 🎙️ Transmitting voice burst (${safeAudio.length} chars, TTL=10) to ${isGroup ? '🚨 ALL NODES (GROUP)' : (peer?.name || targetPeerId)}`);
+    console.log(`[Dual Radio Mesh] 🎙️ Transmitting voice burst (${safeAudio.length} chars, TTL=24) to ${isGroup ? '🚨 ALL NODES (GROUP)' : (peer?.name || targetPeerId)}`);
 
     // Broadcast across all transports (notifyAllCentrals dispatches over Wi-Fi UDP 8765 + BLE GATT Server, plus sendToPeer for BLE GATT Client)
-    await this.broadcastToAll(BLEMsgType.VOICE_BURST, payload, 10, undefined, this.myDeviceId, targetNodeId);
+    await this.broadcastToAll(BLEMsgType.VOICE_BURST, payload, 24, undefined, this.myDeviceId, targetNodeId);
+  }
+
+  private handleTremorReportPacket(senderId: string, payload: string) {
+    try {
+      const data = JSON.parse(payload);
+      DeviceEventEmitter.emit('NEERNETRA_TREMOR_REPORT', { senderId, ...data });
+    } catch {}
+  }
+
+  private handleCollapseReportPacket(senderId: string, payload: string) {
+    try {
+      const data = JSON.parse(payload);
+      const { buildingCollapseDetector } = require('./buildingCollapseDetector');
+      if (buildingCollapseDetector?.handlePeerCollapseReport) {
+        const sectorNodes = Math.max(3, Number(data.activeNodes || this.getConnectedPeers().length + 1));
+        buildingCollapseDetector.handlePeerCollapseReport({
+          deviceId: senderId,
+          lat: Number(data.lat || 0),
+          lng: Number(data.lng || 0),
+          timestamp: Date.now(),
+          peakG: Number(data.peakG || 4.5),
+        }, sectorNodes);
+      }
+    } catch {}
+  }
+
+  private handleQuorumAlertPacket(payload: string, fromNative: boolean = false) {
+    try {
+      const data = JSON.parse(payload);
+      DeviceEventEmitter.emit('NEERNETRA_QUORUM_ALERT', data);
+      if (!fromNative) {
+        wakeUpScreenAndShowCall(data.title || `${data.alertType} CONFIRMED`, true, `QUORUM_${data.sectorId || 'SECTOR'}`).catch(() => {});
+      }
+    } catch {}
+  }
+
+  public async broadcastTremorReport(deltaG: number, durationMs: number, sectorId: string = '', activeNodes: number = 0, simulate: boolean = false, forceQuorum: boolean = false): Promise<string> {
+    if (Platform.OS === 'android') {
+      return await reportNativeTremor(deltaG, durationMs, sectorId, activeNodes, simulate, forceQuorum);
+    }
+    const payload = JSON.stringify({ deltaG, durationMs, sectorId, activeNodes: Math.max(3, activeNodes || this.getConnectedPeers().length + 1), simulated: simulate, timestamp: Date.now() });
+    await this.broadcastToAll(BLEMsgType.TREMOR_REPORT, payload, 16);
+    return forceQuorum ? 'CONFIRMED' : 'PENDING';
+  }
+
+  public async broadcastCollapseReport(peakG: number, freeFallMs: number, sectorId: string = '', activeNodes: number = 0, simulate: boolean = false, forceQuorum: boolean = false): Promise<string> {
+    if (Platform.OS === 'android') {
+      return await reportNativeCollapse(peakG, freeFallMs, sectorId, activeNodes, simulate, forceQuorum);
+    }
+    const payload = JSON.stringify({ peakG, freeFallMs, sectorId, activeNodes: Math.max(3, activeNodes || this.getConnectedPeers().length + 1), simulated: simulate, timestamp: Date.now() });
+    await this.broadcastToAll(BLEMsgType.COLLAPSE_REPORT, payload, 24);
+    return forceQuorum ? 'CONFIRMED' : 'PENDING';
+  }
+
+  public async broadcastQuorumAlert(
+    alertType: 'LANDSLIDE' | 'COLLAPSE',
+    lat: number,
+    lng: number,
+    radiusM: number,
+    sectorId: string,
+    affectedCount: number,
+    totalNodes: number,
+    threshold: number,
+    title: string,
+    message: string
+  ): Promise<void> {
+    if (Platform.OS === 'android') {
+      await broadcastNativeQuorumAlert(alertType, lat, lng, radiusM, sectorId, affectedCount, totalNodes, threshold, title, message);
+      return;
+    }
+    const payload = JSON.stringify({ alertType, lat, lng, radiusM, sectorId, affectedCount, totalNodes, quorumThreshold: threshold, title, message, timestamp: Date.now() });
+    await this.broadcastToAll(BLEMsgType.QUORUM_ALERT, payload, 32);
   }
 
   /** Get device's own mesh ID */
@@ -2218,11 +2483,34 @@ class NeerNetraBLEMesh {
   getConnectedPeers(): MeshPeer[] {
     const seen = new Set<string>();
     const result: MeshPeer[] = [];
+    const nowMs = Date.now();
     for (const [key, p] of this.activePeers.entries()) {
       if (!p || !p.id) continue;
       if (key.startsWith('wifi:') || p.id.startsWith('wifi:') || isMacAddress(key) || isMacAddress(p.id)) continue;
       if (isMockOrFalsePeer(p.id, p.name)) continue;
       if (seen.has(p.id)) continue;
+
+      const lastSeenTime = p.lastSeen ? new Date(p.lastSeen).getTime() : 0;
+      const ageMs = nowMs - lastSeenTime;
+
+      // 10-minute multi-tier retention: purge if older than 10 minutes (600,000 ms)
+      if (ageMs > 600000) {
+        this.activePeers.delete(key);
+        this.peerNodeIdToMac.delete(p.id);
+        continue;
+      }
+
+      // Multi-tier status update
+      if (p.status !== 'SOS') {
+        if (ageMs <= 30000) {
+          p.status = 'SAFE'; // ACTIVE (<30s)
+        } else if (ageMs <= 300000) {
+          p.status = 'IDLE'; // IDLE (30s-300s, retained in UI and directly callable)
+        } else {
+          p.status = 'PREVIOUSLY_SEEN'; // OFFLINE / PREVIOUSLY_SEEN (>300s)
+        }
+      }
+
       seen.add(p.id);
       result.push(p);
     }
@@ -2240,6 +2528,18 @@ class NeerNetraBLEMesh {
   /** Stop mesh and cleanup */
   destroy() {
     this.stopScanning();
+    if (this.presenceTimer) {
+      clearInterval(this.presenceTimer);
+      this.presenceTimer = null;
+    }
+    if (this.gossipTimer) {
+      clearInterval(this.gossipTimer);
+      this.gossipTimer = null;
+    }
+    if (this.wifiBeaconTimer) {
+      clearInterval(this.wifiBeaconTimer);
+      this.wifiBeaconTimer = null;
+    }
     this.connectedDevices.forEach((d) => d.cancelConnection().catch(() => {}));
     this.connectedDevices.clear();
     this.activePeers.clear();

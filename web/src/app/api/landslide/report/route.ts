@@ -157,13 +157,63 @@ export async function POST(req: NextRequest) {
     received_at: nowIso,
   });
 
-  // Retain reports within last 15 minutes (900s)
+  // Persist pending tremor report to Supabase for cross-lambda durability
+  try {
+    await supabase.from("sos_alerts").insert([
+      {
+        device_id: deviceUuid,
+        lat,
+        lng,
+        sos_type: "TREMOR_REPORT",
+        status: "TREMOR_PENDING",
+        battery_level: 85,
+        notes: JSON.stringify({
+          sector_id: sectorId,
+          sector_name: sectorName,
+          tremor_g: tremorG,
+          frequency_hz: frequencyHz,
+          duration_s: durationS,
+        }),
+      },
+    ]);
+  } catch {}
+
+  // Retain reports within last 15 minutes (900s) and merge recent Supabase rows
   sec.reports = sec.reports.filter((r) => nowTs - r.timestamp_sec <= 900.0);
-  const uniqueDevices = Array.from(new Set(sec.reports.map((r) => r.device_uuid)));
+  const deviceSet = new Set<string>(sec.reports.map((r) => r.device_uuid));
+  try {
+    const cutoffIso = new Date(Date.now() - 900_000).toISOString();
+    const { data: recentTremors } = await supabase
+      .from("sos_alerts")
+      .select("device_id, notes")
+      .eq("sos_type", "TREMOR_REPORT")
+      .gte("created_at", cutoffIso)
+      .limit(100);
+    if (Array.isArray(recentTremors)) {
+      for (const row of recentTremors) {
+        try {
+          const parsed = typeof row.notes === "string" ? JSON.parse(row.notes) : row.notes;
+          if (parsed?.sector_id === sectorId && row.device_id) {
+            deviceSet.add(String(row.device_id));
+          }
+        } catch {}
+      }
+    }
+  } catch {}
+
+  const uniqueDevices = Array.from(deviceSet);
   sec.reporting_devices = uniqueDevices;
 
-  const totalPhones = sec.total_active_phones || 9;
+  // Dynamic sector active phones (no hardcoded 9!)
+  const liveInSector = ((global as any).__NEERNETRA_CITIZENS__ || []).filter((c: any) => {
+    const dLat = Math.abs(Number(c.lat || 0) - lat);
+    const dLng = Math.abs(Number(c.lng || 0) - lng);
+    return dLat <= 0.025 && dLng <= 0.025; // ~2.5km box
+  }).length;
+  const suppliedActive = Number(body.total_active_phones || body.active_sector_nodes || 0);
+  const totalPhones = Math.max(3, uniqueDevices.length, suppliedActive, liveInSector);
   const quorumThreshold = Math.max(2, Math.ceil(totalPhones / 3.0));
+  sec.total_active_phones = totalPhones;
   sec.quorum_threshold = quorumThreshold;
 
   const isConfirmed = uniqueDevices.length >= quorumThreshold;
@@ -276,9 +326,11 @@ export async function POST(req: NextRequest) {
       sector_name: sec.sector_name,
       status: sec.status,
       reporting_count: uniqueDevices.length,
+      tremor_device_count: uniqueDevices.length,
       quorum_threshold: quorumThreshold,
       total_active_phones: totalPhones,
       consensus_ratio_percent: consensusRatioPercent,
+      quorum_reached: isConfirmed,
       is_confirmed: isConfirmed,
       directive_broadcast_active: isConfirmed,
     },

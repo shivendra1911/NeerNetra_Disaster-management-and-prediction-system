@@ -48,23 +48,22 @@ export const ActiveCallHUD: React.FC<ActiveCallHUDProps> = ({ peer, onEndCall })
       }, 3500);
     });
 
-    const prevVoiceHandler = meshEngine.onVoiceBurstReceived;
-    meshEngine.onVoiceBurstReceived = (senderId, audio) => {
-      setIsPeerSpeaking(true);
-      setLastAudio(audio);
-      Vibration.vibrate(40);
-      setStatusNotice('🔊 Live audio received from peer!');
-      setTimeout(() => {
-        setIsPeerSpeaking(false);
-        setStatusNotice(null);
-      }, 3500);
-      if (prevVoiceHandler) prevVoiceHandler(senderId, audio);
-    };
+    const unsubVoice = (meshEngine as any).subscribeVoiceBursts
+      ? (meshEngine as any).subscribeVoiceBursts((_senderId: string, audio: string) => {
+          setIsPeerSpeaking(true);
+          setLastAudio(audio);
+          setStatusNotice('🔊 Live audio received from peer!');
+          setTimeout(() => {
+            setIsPeerSpeaking(false);
+            setStatusNotice(null);
+          }, 3500);
+        })
+      : undefined;
 
     return () => {
       clearInterval(timer);
       subVoice.remove();
-      meshEngine.onVoiceBurstReceived = prevVoiceHandler;
+      if (unsubVoice) unsubVoice();
     };
   }, []);
 
@@ -197,7 +196,10 @@ export const ActiveCallHUD: React.FC<ActiveCallHUDProps> = ({ peer, onEndCall })
 
         <TouchableOpacity
           style={styles.hangupBtn}
-          onPress={onEndCall}
+          onPress={() => {
+            try { Vibration.cancel(); } catch {}
+            onEndCall();
+          }}
           activeOpacity={0.8}
         >
           <PhoneOff size={20} color="#ffffff" />

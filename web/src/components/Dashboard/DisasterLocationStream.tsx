@@ -45,15 +45,29 @@ export default function DisasterLocationStream() {
   const [loading, setLoading] = useState<boolean>(true);
   const [lastSynced, setLastSynced] = useState<string>("Connecting...");
   const [selectedNodeId, setSelectedNodeId] = useState<string | "ALL">("PRIMARY");
+  const [confirmedClusters, setConfirmedClusters] = useState<any[]>([]);
 
   const fetchStream = async () => {
     try {
-      const res = await fetch("/api/citizen/telemetry-stream");
+      const [res, clpRes] = await Promise.all([
+        fetch("/api/citizen/telemetry-stream"),
+        fetch("/api/collapse/active-clusters"),
+      ]);
       if (res.ok) {
         const data = await res.json();
         if (data.breadcrumbs && Array.isArray(data.breadcrumbs)) {
           setBreadcrumbs(data.breadcrumbs);
           setLastSynced(new Date().toLocaleTimeString());
+        }
+      }
+      if (clpRes.ok) {
+        const clpData = await clpRes.json();
+        if (clpData.clusters && Array.isArray(clpData.clusters)) {
+          setConfirmedClusters(
+            clpData.clusters.filter(
+              (c: any) => c.status === "CONFIRMED_COLLAPSE" || (c.reporting_devices && c.reporting_devices.length >= 3)
+            )
+          );
         }
       }
     } catch (e) {
@@ -167,6 +181,50 @@ export default function DisasterLocationStream() {
           </button>
         </div>
       </div>
+
+      {/* CONFIRMED MULTI-PHONE DISASTER CLUSTERS (3+ PHONES DROPPED) */}
+      {confirmedClusters.length > 0 && (
+        <div className="bg-red-950/80 border-b-2 border-red-500/50 p-4 space-y-2.5 font-sans">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <span className="w-2.5 h-2.5 rounded-full bg-red-500 animate-ping" />
+              <span className="text-xs font-black uppercase tracking-wider text-red-200">
+                🚨 3+ PHONES DROPPED IN FIELD — DISASTER CONFIRMED
+              </span>
+            </div>
+            <span className="bg-red-600 text-white text-[10px] font-black px-2.5 py-0.5 rounded-full uppercase tracking-wider">
+              {confirmedClusters.length} Quorum Hazard Active
+            </span>
+          </div>
+
+          <div className="space-y-2">
+            {confirmedClusters.map((cl) => (
+              <div
+                key={cl.cluster_id}
+                className="p-3 rounded-xl bg-red-900/40 border border-red-500/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+              >
+                <div className="space-y-1">
+                  <div className="font-extrabold text-white flex items-center gap-2 flex-wrap">
+                    <span className="bg-red-600 text-white px-2 py-0.5 rounded text-[10px] font-black">COLLAPSE CONFIRMED</span>
+                    <span>📍 {cl.area_name || `Active Sector [${cl.centroid_lat.toFixed(4)}°N, ${cl.centroid_lng.toFixed(4)}°E]`}</span>
+                  </div>
+                  <div className="text-[11px] text-red-200">
+                    <strong>3+ Phones Dropped Simultaneously</strong> &bull; Peak Shock: {cl.max_peak_g.toFixed(1)}G &bull; Trapped Headcount: {cl.trapped_headcount || cl.reporting_devices.length} Devices &bull; USAR Dispatched
+                  </div>
+                </div>
+
+                <a
+                  href={`/radar?lat=${cl.centroid_lat}&lng=${cl.centroid_lng}`}
+                  className="px-3 py-1.5 rounded-lg bg-white text-red-700 hover:bg-red-50 font-black text-xs flex items-center gap-1 shrink-0 transition shadow-sm"
+                >
+                  <Navigation className="w-3.5 h-3.5 text-red-600" />
+                  <span>Locate on Map</span>
+                </a>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* NODE SWITCHER BAR (Allows operator to switch between multiple phone nodes) */}
       <div className="bg-[#0f172a] px-5 py-3 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">

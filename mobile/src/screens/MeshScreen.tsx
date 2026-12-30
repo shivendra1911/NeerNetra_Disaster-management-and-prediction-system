@@ -27,10 +27,23 @@ import {
   Mic,
   Wifi,
   Trash2,
+  Database,
+  RefreshCw,
 } from 'lucide-react-native';
 import { MeshPeer } from '../types';
 import { meshEngine, isMockOrFalsePeer } from '../services/bluetoothMesh';
 import { fetchNearbyCitizens, NearbyCitizen } from '../services/api';
+import {
+  DtnCacheStatus,
+  getBleOnlyMode,
+  setBleOnlyMode,
+  getDtnCacheStatus,
+  setDisasterCacheMode,
+  flushDtnCacheNow,
+  simulateFloodCache,
+  clearDtnCache,
+  subscribeToDtnCacheUpdates,
+} from '../services/gattServerBridge';
 
 interface MeshScreenProps {
   peers: MeshPeer[];
@@ -386,10 +399,12 @@ const BLECallModal: React.FC<{
 
   const handleWifiCall = (peer: MeshPeer) => {
     onClose();
+    // Single call dispatch path (prevents duplicate call packets!)
     if (onInitiateCall) {
       onInitiateCall(peer);
+    } else {
+      meshEngine.initiateWifiDirectCall(peer.id, peer.name).catch(() => {});
     }
-    meshEngine.initiateWifiDirectCall(peer.id, peer.name).catch(() => {});
   };
 
   const handleBLECall = (peer: MeshPeer) => {
@@ -513,10 +528,12 @@ const BLECallModal: React.FC<{
                     }}
                     onPress={() => {
                       onClose();
+                      // Single group call dispatch path (prevents duplicate ringing!)
                       if (onInitiateGroupCall) {
                         onInitiateGroupCall();
+                      } else {
+                        meshEngine.initiateWifiDirectCall('GROUP_CALL', 'ALL NEARBY CITIZENS').catch(() => {});
                       }
-                      meshEngine.initiateWifiDirectCall('GROUP_CALL', 'ALL NEARBY CITIZENS');
                     }}
                     activeOpacity={0.8}
                   >
@@ -787,9 +804,74 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
   const [showMessageModal, setShowMessageModal] = useState(false);
   const [showCallModal, setShowCallModal] = useState(false);
   const [selectedMessagePeer, setSelectedMessagePeer] = useState<MeshPeer | null>(null);
+  const [bleOnlyEnabled, setBleOnlyEnabled] = useState<boolean>(false);
+  const [dtnStatus, setDtnStatus] = useState<DtnCacheStatus | null>(null);
+  const [syncingDtn, setSyncingDtn] = useState<boolean>(false);
 
   useEffect(() => {
-    meshEngine.clearTestPeers().catch(() => {});
+    getBleOnlyMode().then(setBleOnlyEnabled).catch(() => {});
+    getDtnCacheStatus().then((st) => {
+      if (st) {
+        setDtnStatus(st);
+        setBleOnlyEnabled(Boolean(st.bleOnlyMode));
+      }
+    }).catch(() => {});
+    const unsubDtn = subscribeToDtnCacheUpdates((st) => {
+      setDtnStatus(st);
+      setBleOnlyEnabled(Boolean(st.bleOnlyMode));
+    });
+    return () => {
+      unsubDtn();
+    };
+  }, []);
+
+  const handleToggleBleOnly = async () => {
+    const next = !bleOnlyEnabled;
+    setBleOnlyEnabled(next);
+    await setBleOnlyMode(next);
+    const st = await getDtnCacheStatus();
+    if (st) setDtnStatus(st);
+  };
+
+  const handleToggleDisasterCache = async () => {
+    const next = !(dtnStatus?.manualDisasterMode);
+    const st = await setDisasterCacheMode(next, next ? 'MANUAL_DEMO' : '');
+    if (st) setDtnStatus(st);
+  };
+
+  const handleSyncDtnNow = async () => {
+    setSyncingDtn(true);
+    try {
+      await flushDtnCacheNow();
+      setTimeout(async () => {
+        const st = await getDtnCacheStatus();
+        if (st) setDtnStatus(st);
+        setSyncingDtn(false);
+      }, 900);
+    } catch {
+      setSyncingDtn(false);
+    }
+  };
+
+  const handleSimulateFloodCache = async () => {
+    try {
+      const st = await simulateFloodCache(true);
+      if (st) setDtnStatus(st);
+      Alert.alert(
+        '📦 Simulated Flood Cache Ready',
+        `Saved this phone's location (seq #${st?.entries?.[0]?.seq ?? '1'}) into offline DTN cache and broadcast digest over BLE.\n\nWhen Phone 4 with internet comes in range, all cached phones will auto-upload to /rescue.`
+      );
+    } catch {
+      Alert.alert('Cache Error', 'Could not trigger simulated cache on this device.');
+    }
+  };
+
+  const handleClearDtnCache = async () => {
+    const st = await clearDtnCache();
+    if (st) setDtnStatus(st);
+  };
+
+  useEffect(() => {
     const unsub = (meshEngine as any).subscribePeers
       ? (meshEngine as any).subscribePeers((newPeers: MeshPeer[]) => {
           setLocalPeers(newPeers.filter((p) => !isMockOrFalsePeer(p.id, p.name)));
@@ -846,22 +928,179 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
         contentContainerStyle={styles.container}
         showsVerticalScrollIndicator={false}
       >
-        {/* Dual-Radio Status Banner */}
+        {/* Radio Mode Status Banner */}
         <TouchableOpacity style={styles.radioBanner} onPress={handleChainReport} activeOpacity={0.8}>
           <View style={styles.radioBannerLeft}>
             <View style={styles.radioIconsRow}>
               <Bluetooth size={14} color="#3b82f6" />
-              <Wifi size={14} color="#10b981" />
+              {!bleOnlyEnabled && <Wifi size={14} color="#10b981" />}
             </View>
             <View>
-              <Text style={styles.radioBannerTitle}>Dual-Radio Long-Range Mesh Active</Text>
-              <Text style={styles.radioBannerSub}>BLE Discovery + Wi-Fi Direct / Aware P2P Socket</Text>
+              <Text style={styles.radioBannerTitle}>
+                {bleOnlyEnabled ? 'BLE-Only Multi-Hop Mode Active' : 'Dual-Radio Long-Range Mesh Active'}
+              </Text>
+              <Text style={styles.radioBannerSub}>
+                {bleOnlyEnabled
+                  ? `Wi-Fi disabled • Pure BT up to 32 hops • Managed Flood${dtnStatus?.leCodedPhySupported ? ' • LE Coded PHY' : ''}`
+                  : 'BLE Discovery + Wi-Fi Direct / Aware P2P Socket'}
+              </Text>
             </View>
           </View>
-          <View style={styles.radioBannerBadge}>
-            <Text style={styles.radioBannerBadgeText}>250m / hop</Text>
+          <View style={[styles.radioBannerBadge, bleOnlyEnabled && { backgroundColor: '#1d4ed8' }]}>
+            <Text style={styles.radioBannerBadgeText}>{bleOnlyEnabled ? 'Pure BLE' : '250m / hop'}</Text>
           </View>
         </TouchableOpacity>
+
+        {/* Compact Demo & DTN Emergency Cache Controls */}
+        <View style={styles.dtnCard}>
+          <View style={styles.dtnHeaderRow}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+              <Database size={14} color={dtnStatus?.state === 'ACTIVE_EMERGENCY_CACHE' ? '#dc2626' : '#0f766e'} />
+              <Text style={styles.dtnTitle}>DTN Flood Cache</Text>
+            </View>
+            <View
+              style={[
+                styles.dtnStatePill,
+                dtnStatus?.state === 'ACTIVE_EMERGENCY_CACHE'
+                  ? { backgroundColor: '#fef2f2', borderColor: '#fca5a5' }
+                  : dtnStatus?.state === 'UPLOADING_FLUSH'
+                  ? { backgroundColor: '#eff6ff', borderColor: '#93c5fd' }
+                  : dtnStatus?.state === 'DRAINED_COOLDOWN'
+                  ? { backgroundColor: '#ecfdf5', borderColor: '#6ee7b7' }
+                  : { backgroundColor: '#f8fafc', borderColor: '#cbd5e1' },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.dtnStateText,
+                  dtnStatus?.state === 'ACTIVE_EMERGENCY_CACHE'
+                    ? { color: '#b91c1c' }
+                    : dtnStatus?.state === 'UPLOADING_FLUSH'
+                    ? { color: '#1d4ed8' }
+                    : dtnStatus?.state === 'DRAINED_COOLDOWN'
+                    ? { color: '#047857' }
+                    : { color: '#475569' },
+                ]}
+              >
+                {dtnStatus?.state || 'NORMAL_OFF'}
+              </Text>
+            </View>
+          </View>
+
+          <Text style={styles.dtnMetaText}>
+            Cached: {dtnStatus?.cachedCount ?? 0}/{dtnStatus?.maxNodes ?? 1000}  •  Pending: {dtnStatus?.pendingCount ?? 0}  •  Synced: {dtnStatus?.syncedCount ?? 0}
+            {(dtnStatus?.batteryPct ?? 100) < 15 ? '  •  SOS-only (<15% bat)' : ''}
+            {(dtnStatus?.outboxCount ?? 0) > 0 ? `  •  Outbox: ${dtnStatus?.outboxCount}` : ''}
+          </Text>
+          {Boolean(dtnStatus?.bucketCount) && (
+            <Text style={styles.dtnSubMetaText}>
+              {dtnStatus?.bucketCount}-Bucket GZIP Sync • Trickle {Math.round((dtnStatus?.trickleIntervalMs ?? 6000) / 1000)}s • Suppressed {((dtnStatus?.managedSuppressedCount ?? 0) + (dtnStatus?.trickleSuppressedCount ?? 0))} storms
+            </Text>
+          )}
+          {Boolean(dtnStatus?.lastUploadAtMs && dtnStatus.lastUploadAtMs > 0) && (
+            <Text style={styles.dtnSubMetaText}>
+              Portal Synced ✓{dtnStatus?.lastGatewayId ? ` via GW [${dtnStatus.lastGatewayId.slice(-4)}]` : ''} ({dtnStatus?.lastUploadedCount ?? 0} entries) • {new Date(dtnStatus!.lastUploadAtMs).toLocaleTimeString()}
+            </Text>
+          )}
+          {Boolean(dtnStatus?.lastUploadError) && (dtnStatus?.pendingCount ?? 0) > 0 && (
+            <Text style={[styles.dtnSubMetaText, { color: '#b45309' }]} numberOfLines={1}>
+              Waiting for gateway net ({dtnStatus?.lastUploadError})
+            </Text>
+          )}
+
+          {/* Live Cached Devices List (Watch 3 Airplane Phones Sync -> Turn SYNCED ✓ on 4th Phone!) */}
+          {Boolean(dtnStatus?.entries && dtnStatus.entries.length > 0) && (
+            <View style={styles.dtnListBox}>
+              {dtnStatus!.entries.slice(0, 6).map((ent) => (
+                <View key={ent.id} style={styles.dtnListRow}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.dtnListName} numberOfLines={1}>
+                      {ent.st === 'SOS' ? '🆘 ' : '📍 '}
+                      {ent.nm || `Citizen [${ent.id.slice(-4)}]`} ({ent.hop}h)
+                    </Text>
+                    <Text style={styles.dtnListSub}>
+                      {ent.la.toFixed(4)}, {ent.ln.toFixed(4)} • seq#{ent.seq} • {ent.bat}%
+                    </Text>
+                  </View>
+                  <View
+                    style={[
+                      styles.dtnAckBadge,
+                      ent.ack
+                        ? { backgroundColor: '#dcfce7', borderColor: '#86efac' }
+                        : { backgroundColor: '#fef3c7', borderColor: '#fcd34d' },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.dtnAckBadgeText,
+                        { color: ent.ack ? '#166534' : '#92400e' },
+                      ]}
+                    >
+                      {ent.ack ? 'SYNCED ✓' : 'PENDING'}
+                    </Text>
+                  </View>
+                </View>
+              ))}
+              {dtnStatus!.entries.length > 6 && (
+                <Text style={[styles.dtnListSub, { textAlign: 'center', marginTop: 2 }]}>
+                  +{dtnStatus!.entries.length - 6} more cached nodes
+                </Text>
+              )}
+            </View>
+          )}
+
+          <View style={styles.dtnControlsRow}>
+            <TouchableOpacity
+              style={[styles.dtnToggleBtn, bleOnlyEnabled && styles.dtnToggleBtnBlue]}
+              onPress={handleToggleBleOnly}
+              activeOpacity={0.8}
+            >
+              <Bluetooth size={12} color={bleOnlyEnabled ? '#fff' : '#1d4ed8'} />
+              <Text style={[styles.dtnToggleText, bleOnlyEnabled && { color: '#fff' }]}>
+                {bleOnlyEnabled ? 'BLE-Only: ON' : 'BLE-Only Demo'}
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[styles.dtnToggleBtn, dtnStatus?.manualDisasterMode && styles.dtnToggleBtnRed]}
+              onPress={handleToggleDisasterCache}
+              activeOpacity={0.8}
+            >
+              <Database size={12} color={dtnStatus?.manualDisasterMode ? '#fff' : '#b91c1c'} />
+              <Text style={[styles.dtnToggleText, dtnStatus?.manualDisasterMode && { color: '#fff' }]}>
+                {dtnStatus?.manualDisasterMode ? 'Cache Mode: ON' : 'Disaster Cache'}
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={styles.dtnSyncBtn}
+              onPress={handleSyncDtnNow}
+              disabled={syncingDtn}
+              activeOpacity={0.8}
+            >
+              <RefreshCw size={12} color="#0f766e" />
+              <Text style={styles.dtnSyncText}>{syncingDtn ? '...' : 'Sync'}</Text>
+            </TouchableOpacity>
+          </View>
+
+          <View style={[styles.dtnControlsRow, { marginTop: 6 }]}>
+            <TouchableOpacity
+              style={styles.dtnSimBtn}
+              onPress={handleSimulateFloodCache}
+              activeOpacity={0.8}
+            >
+              <Database size={12} color="#ffffff" />
+              <Text style={styles.dtnSimText}>Simulate Flood Cache (This Phone)</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.dtnClearBtn}
+              onPress={handleClearDtnCache}
+              activeOpacity={0.8}
+            >
+              <Trash2 size={12} color="#64748b" />
+            </TouchableOpacity>
+          </View>
+        </View>
 
         {/* Clean Neutral Action Row with Explicit Group Call */}
         <View style={styles.actionRow}>
@@ -1045,6 +1284,165 @@ const styles = StyleSheet.create({
     fontSize: 10,
     fontWeight: '800',
     color: '#047857',
+  },
+  dtnCard: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 16,
+    marginHorizontal: 16,
+    marginTop: 6,
+    marginBottom: 4,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+  },
+  dtnHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 6,
+  },
+  dtnTitle: {
+    color: '#0F172A',
+    fontSize: 12,
+    fontWeight: '800',
+    letterSpacing: 0.2,
+  },
+  dtnStatePill: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  dtnStateText: {
+    fontSize: 9,
+    fontWeight: '800',
+    letterSpacing: 0.3,
+  },
+  dtnMetaText: {
+    color: '#334155',
+    fontSize: 11,
+    fontWeight: '600',
+    marginBottom: 3,
+  },
+  dtnSubMetaText: {
+    color: '#047857',
+    fontSize: 10,
+    fontWeight: '600',
+    marginBottom: 6,
+  },
+  dtnControlsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginTop: 6,
+  },
+  dtnToggleBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+    paddingVertical: 7,
+    paddingHorizontal: 8,
+    borderRadius: 10,
+    backgroundColor: '#F1F5F9',
+    borderWidth: 1,
+    borderColor: '#CBD5E1',
+  },
+  dtnToggleBtnBlue: {
+    backgroundColor: '#1D4ED8',
+    borderColor: '#1D4ED8',
+  },
+  dtnToggleBtnRed: {
+    backgroundColor: '#DC2626',
+    borderColor: '#DC2626',
+  },
+  dtnToggleText: {
+    color: '#1E293B',
+    fontSize: 10,
+    fontWeight: '800',
+  },
+  dtnSyncBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+    paddingVertical: 7,
+    paddingHorizontal: 10,
+    borderRadius: 10,
+    backgroundColor: '#CCFBF1',
+    borderWidth: 1,
+    borderColor: '#5EEAD4',
+  },
+  dtnSyncText: {
+    color: '#0F766E',
+    fontSize: 10,
+    fontWeight: '800',
+  },
+  dtnListBox: {
+    marginTop: 6,
+    marginBottom: 4,
+    backgroundColor: '#F8FAFC',
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    padding: 6,
+    gap: 4,
+  },
+  dtnListRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingVertical: 3,
+    borderBottomWidth: 0.5,
+    borderBottomColor: '#E2E8F0',
+  },
+  dtnListName: {
+    fontSize: 10,
+    fontWeight: '800',
+    color: '#0F172A',
+  },
+  dtnListSub: {
+    fontSize: 9,
+    fontWeight: '500',
+    color: '#64748B',
+  },
+  dtnAckBadge: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  dtnAckBadgeText: {
+    fontSize: 8,
+    fontWeight: '800',
+  },
+  dtnSimBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 8,
+    paddingHorizontal: 10,
+    borderRadius: 10,
+    backgroundColor: '#0F766E',
+  },
+  dtnSimText: {
+    color: '#FFFFFF',
+    fontSize: 10,
+    fontWeight: '800',
+  },
+  dtnClearBtn: {
+    paddingVertical: 8,
+    paddingHorizontal: 10,
+    borderRadius: 10,
+    backgroundColor: '#F1F5F9',
+    borderWidth: 1,
+    borderColor: '#CBD5E1',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   meshManageRow: {
     flexDirection: 'row',

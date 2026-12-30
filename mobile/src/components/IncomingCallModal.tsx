@@ -6,6 +6,7 @@ import {
   TouchableOpacity,
   StyleSheet,
   Vibration,
+  Platform,
 } from 'react-native';
 import { Phone, PhoneOff, Radio, ShieldAlert } from 'lucide-react-native';
 
@@ -31,15 +32,33 @@ export const IncomingCallModal: React.FC<IncomingCallModalProps> = ({
   const isGroup = Boolean(caller?.isGroupCall || caller?.name?.includes('GROUP') || caller?.id === 'GROUP_CALL');
 
   useEffect(() => {
+    let autoCancelTimer: ReturnType<typeof setTimeout> | null = null;
     if (visible) {
-      Vibration.vibrate([0, 600, 400, 600], true);
+      // Single-owner vibrator: on Android, NeerNetraMeshService owns ringing/vibration for native calls.
+      if (Platform.OS !== 'android') {
+        Vibration.vibrate([0, 600, 400, 600], true);
+      }
+      autoCancelTimer = setTimeout(() => {
+        try { Vibration.cancel(); } catch {}
+      }, 25000);
     } else {
-      Vibration.cancel();
+      try { Vibration.cancel(); } catch {}
     }
     return () => {
-      Vibration.cancel();
+      if (autoCancelTimer) clearTimeout(autoCancelTimer);
+      try { Vibration.cancel(); } catch {}
     };
   }, [visible]);
+
+  const handleDecline = () => {
+    try { Vibration.cancel(); } catch {}
+    onDecline();
+  };
+
+  const handleAccept = () => {
+    try { Vibration.cancel(); } catch {}
+    onAccept();
+  };
 
   if (!visible || !caller) return null;
 
@@ -48,7 +67,7 @@ export const IncomingCallModal: React.FC<IncomingCallModalProps> = ({
       transparent
       animationType="slide"
       visible={visible}
-      onRequestClose={onDecline}
+      onRequestClose={handleDecline}
     >
       <View style={styles.overlay}>
         <View style={[styles.container, isGroup && { borderColor: '#ef4444' }]}>
@@ -89,7 +108,7 @@ export const IncomingCallModal: React.FC<IncomingCallModalProps> = ({
           <View style={styles.buttonRow}>
             <TouchableOpacity
               style={[styles.btn, styles.declineBtn]}
-              onPress={onDecline}
+              onPress={handleDecline}
               activeOpacity={0.8}
             >
               <View style={styles.btnIconCircle}>
@@ -100,7 +119,7 @@ export const IncomingCallModal: React.FC<IncomingCallModalProps> = ({
 
             <TouchableOpacity
               style={[styles.btn, styles.acceptBtn]}
-              onPress={onAccept}
+              onPress={handleAccept}
               activeOpacity={0.8}
             >
               <View style={styles.btnIconCircle}>

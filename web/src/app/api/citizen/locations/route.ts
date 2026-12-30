@@ -6,11 +6,14 @@ import { proxyToBackend } from "@/lib/sentinelState";
 // Unified global in-memory store for citizen telemetry (0 demo data)
 declare global {
   var __NEERNETRA_CITIZENS__: CitizenLocation[] | undefined;
+  var __NEERNETRA_DTN_CACHE__: Map<string, any> | undefined;
 }
 
 if (!global.__NEERNETRA_CITIZENS__) {
   global.__NEERNETRA_CITIZENS__ = [];
 }
+
+const DTN_RETENTION_MINUTES = 24 * 60; // Keep DTN-cached offline victims visible for 24 hours
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -31,13 +34,59 @@ export async function GET(req: NextRequest) {
   const isLiveFilter = searchParams.get("is_live");
 
   // Prune legacy simulated siren beacons and mock devices from in-memory cache
+  // Keep DTN-cached offline victims for up to 24 hours (1440 mins), live telemetry for 30 mins
   if (global.__NEERNETRA_CITIZENS__) {
-    global.__NEERNETRA_CITIZENS__ = global.__NEERNETRA_CITIZENS__.filter(
-      (c) => isGenuineDevice(c.device_uuid, c.name) && (c.last_seen_minutes_ago ?? 0) < 30
-    );
+    global.__NEERNETRA_CITIZENS__ = global.__NEERNETRA_CITIZENS__.filter((c) => {
+      if (!isGenuineDevice(c.device_uuid, c.name)) return false;
+      const maxMins = c.is_cached_dtn || String(c.sos_type || "").startsWith("DTN_CACHED_") ? DTN_RETENTION_MINUTES : 30;
+      return (c.last_seen_minutes_ago ?? 0) < maxMins;
+    });
   }
 
   let result = [...(global.__NEERNETRA_CITIZENS__ || [])];
+
+  // 0. Always merge persisted in-memory DTN Cache entries (24h retention) with refreshed ages
+  if (global.__NEERNETRA_DTN_CACHE__) {
+    const nowMs = Date.now();
+    for (const rec of Array.from(global.__NEERNETRA_DTN_CACHE__.values())) {
+      if (!rec || !isGenuineDevice(rec.device_uuid, rec.name)) continue;
+      const minsAgo = Math.max(0, Math.round((nowMs - rec.captured_at_ms) / 60000));
+      if (minsAgo >= DTN_RETENTION_MINUTES) continue;
+      const existingIdx = result.findIndex((c) => c.device_uuid.toLowerCase() === rec.device_uuid.toLowerCase());
+      const dtnCit: CitizenLocation = {
+        id: `cit-${rec.device_uuid.replace(/[^a-zA-Z0-9_-]/g, "")}`,
+        device_uuid: rec.device_uuid,
+        name: rec.name,
+        phone: "Offline Mesh Node",
+        lat: rec.lat,
+        lng: rec.lng,
+        is_live: minsAgo < 3,
+        last_seen_minutes_ago: minsAgo,
+        accuracy_radius_m: rec.accuracy_radius_m,
+        drift_radius_m: rec.is_stale_gps ? Math.max(30, rec.accuracy_radius_m) : 0,
+        battery_pct: rec.battery_pct,
+        status: rec.status,
+        sos_type: rec.status === "SOS" ? `DTN_CACHED_SOS (${rec.sos_type})` : "DTN_CACHED_LOCATION",
+        mesh_hops: rec.mesh_hops,
+        mesh_relay_chain: [...(rec.relay_path || []), `GW:${String(rec.relayed_via_gateway || "").slice(-4)}`],
+        zone_id: "chamoli_01",
+        medical_distress: rec.status === "SOS" ? "WATER_RISING" : "NONE",
+        is_cached_dtn: true,
+        relayed_via_gateway: rec.relayed_via_gateway,
+        relayed_by_gateways: rec.relayed_by_gateways,
+        relay_path: rec.relay_path,
+        captured_at_iso: rec.captured_at_iso,
+        synced_at_iso: rec.synced_at_iso,
+        seq: rec.seq,
+        is_stale_gps: rec.is_stale_gps,
+      };
+      if (existingIdx >= 0) {
+        result[existingIdx] = { ...result[existingIdx], ...dtnCit };
+      } else {
+        result.push(dtnCit);
+      }
+    }
+  }
 
   // 1. Retrieve any connected devices from FastAPI backend (/api/location/live)
   try {
@@ -100,8 +149,9 @@ export async function GET(req: NextRequest) {
         }
 
         const lastSeenMins = Math.max(0, Math.round((Date.now() - new Date(alert.created_at).getTime()) / 60000));
-        // Reject stale history older than 30 mins so old test records do not appear as live
-        if (lastSeenMins > 30) {
+        const isDtnRow = String(alert.sos_type || "").startsWith("DTN_CACHED_");
+        // Retain DTN-cached offline victims up to 24h; live telemetry up to 30m
+        if (lastSeenMins > (isDtnRow ? DTN_RETENTION_MINUTES : 30)) {
           continue;
         }
 
@@ -210,10 +260,12 @@ export async function GET(req: NextRequest) {
     // Cloud sync fallback gracefully to in-memory
   }
 
-  // Strictly enforce only genuine devices that were active within the current window (< 30 mins)
-  result = result.filter(
-    (c) => isGenuineDevice(c.device_uuid, c.name) && (c.last_seen_minutes_ago ?? 0) < 30
-  );
+  // Enforce only genuine devices: 30m window for live pings, 24h retention for DTN-cached offline victims
+  result = result.filter((c) => {
+    if (!isGenuineDevice(c.device_uuid, c.name)) return false;
+    const maxMins = c.is_cached_dtn || String(c.sos_type || "").startsWith("DTN_CACHED_") ? DTN_RETENTION_MINUTES : 30;
+    return (c.last_seen_minutes_ago ?? 0) < maxMins;
+  });
 
   // Deduplicate multiple telemetry streams by device_uuid
   const uniqueCitizens: CitizenLocation[] = [];

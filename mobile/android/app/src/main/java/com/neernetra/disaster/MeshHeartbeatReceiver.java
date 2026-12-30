@@ -63,10 +63,9 @@ public class MeshHeartbeatReceiver extends BroadcastReceiver {
                 NeerNetraNativeMeshManager nativeMesh = NeerNetraNativeMeshManager.getInstance(context);
                 nativeMesh.pokeRadio();
 
-                // 3. Broadcast native heartbeat packet across BLE Centrals and Wi-Fi
-                SharedPreferences sp = context.getSharedPreferences("NeerNetraPrefs", Context.MODE_PRIVATE);
-                String nodeId = sp.getString("local_node_id", "dev_node_" + Build.MODEL.replaceAll("[^a-zA-Z0-9]", ""));
-                String nodeName = sp.getString("local_node_name", Build.MODEL);
+                // 3. Broadcast native heartbeat packet across BLE Centrals, Peripherals, and Wi-Fi
+                String nodeId = NeerNetraNativeMeshManager.getOrCreateLocalNodeId(context);
+                String nodeName = NeerNetraNativeMeshManager.getLocalNodeName(context, nodeId);
 
                 JSONObject helloPayload = new JSONObject();
                 helloPayload.put("id", nodeId);

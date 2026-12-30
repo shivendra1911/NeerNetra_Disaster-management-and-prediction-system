@@ -1,0 +1,448 @@
+import { NextRequest, NextResponse } from "next/server";
+import fs from "fs";
+import os from "os";
+import path from "path";
+import { CitizenLocation } from "@/lib/types";
+import { isGenuineDevice } from "@/lib/deviceFilter";
+import { supabase } from "@/lib/supabase";
+
+export interface DTNCacheRecord {
+  device_uuid: string;
+  name: string;
+  lat: number;
+  lng: number;
+  accuracy_radius_m: number;
+  captured_at_ms: number;
+  captured_at_iso: string;
+  synced_at_ms: number;
+  synced_at_iso: string;
+  seq: number;
+  status: "SOS" | "SAFE" | "HELPING";
+  sos_type: string;
+  battery_pct: number;
+  mesh_hops: number;
+  relay_path: string[];
+  relayed_via_gateway: string;
+  relayed_by_gateways: string[];
+  is_stale_gps: boolean;
+}
+
+export interface GatewayUploadEvent {
+  batch_id: string;
+  gateway_device_id: string;
+  gateway_name: string;
+  uploaded_at_ms: number;
+  uploaded_at_iso: string;
+  accepted_count: number;
+  sos_count: number;
+  sample_ids: string[];
+}
+
+declare global {
+  var __NEERNETRA_CITIZENS__: CitizenLocation[] | undefined;
+  var __NEERNETRA_DTN_CACHE__: Map<string, any> | undefined;
+  var __NEERNETRA_DTN_UPLOADS__: any[] | undefined;
+  var __NEERNETRA_DTN_LOADED_DISK__: boolean | undefined;
+}
+
+if (!global.__NEERNETRA_CITIZENS__) {
+  global.__NEERNETRA_CITIZENS__ = [];
+}
+if (!global.__NEERNETRA_DTN_CACHE__) {
+  global.__NEERNETRA_DTN_CACHE__ = new Map<string, any>();
+}
+if (!global.__NEERNETRA_DTN_UPLOADS__) {
+  global.__NEERNETRA_DTN_UPLOADS__ = [];
+}
+
+const MAX_AGE_MS = 24 * 60 * 60 * 1000; // 24 hours
+const MAX_FUTURE_SKEW_MS = 600 * 1000; // +10 min Airplane-mode clock skew tolerance
+const DISK_CACHE_FILE = path.join(os.tmpdir(), "neernetra_dtn_cache_v1.json");
+
+const corsHeaders = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization",
+};
+
+function loadDiskCacheOnce() {
+  if (global.__NEERNETRA_DTN_LOADED_DISK__) return;
+  global.__NEERNETRA_DTN_LOADED_DISK__ = true;
+  try {
+    if (!fs.existsSync(DISK_CACHE_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(DISK_CACHE_FILE, "utf-8"));
+    const cutoff = Date.now() - MAX_AGE_MS;
+    if (Array.isArray(raw?.entries)) {
+      for (const rec of raw.entries) {
+        if (rec?.device_uuid && rec.captured_at_ms >= cutoff && isGenuineDevice(rec.device_uuid, rec.name)) {
+          global.__NEERNETRA_DTN_CACHE__!.set(rec.device_uuid, rec);
+        }
+      }
+    }
+    if (Array.isArray(raw?.uploads)) {
+      global.__NEERNETRA_DTN_UPLOADS__ = raw.uploads.slice(0, 50);
+    }
+  } catch {}
+}
+
+function saveDiskCacheSafe() {
+  try {
+    const tmp = `${DISK_CACHE_FILE}.tmp`;
+    const data = JSON.stringify({
+      updated_at: Date.now(),
+      entries: Array.from(global.__NEERNETRA_DTN_CACHE__?.values() || []),
+      uploads: (global.__NEERNETRA_DTN_UPLOADS__ || []).slice(0, 50),
+    });
+    fs.writeFileSync(tmp, data, "utf-8");
+    fs.renameSync(tmp, DISK_CACHE_FILE);
+  } catch {}
+}
+
+function parseDtnNotes(notes?: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!notes) return out;
+  const parts = String(notes).split("|");
+  if (parts[0]?.trim()) out.NAME = parts[0].trim();
+  for (let i = 1; i < parts.length; i++) {
+    const seg = parts[i].trim();
+    const colon = seg.indexOf(":");
+    if (colon > 0) {
+      out[seg.slice(0, colon).trim().toUpperCase()] = seg.slice(colon + 1).trim();
+    }
+  }
+  return out;
+}
+
+async function mergeSupabaseDtnRows() {
+  // Fast bounded read-back so Vercel serverless instances share uploaded DTN data cleanly!
+  try {
+    const cutoffIso = new Date(Date.now() - MAX_AGE_MS).toISOString();
+    const queryPromise = supabase
+      .from("sos_alerts")
+      .select("device_id,lat,lng,status,sos_type,battery_level,notes,created_at")
+      .in("sos_type", ["DTN_CACHED_SOS", "DTN_CACHED_LOCATION"])
+      .gte("created_at", cutoffIso)
+      .order("created_at", { ascending: false })
+      .limit(500);
+    const timeoutPromise = new Promise<{ data: null }>((resolve) =>
+      setTimeout(() => resolve({ data: null }), 1800)
+    );
+    const { data } = (await Promise.race([queryPromise, timeoutPromise])) as any;
+    if (!Array.isArray(data)) return;
+
+    const store = global.__NEERNETRA_DTN_CACHE__! as Map<string, DTNCacheRecord>;
+    for (const row of data) {
+      const id = String(row.device_id || "").trim();
+      const meta = parseDtnNotes(row.notes);
+      const name = meta.NAME || `Citizen [${id.slice(-4)}]`;
+      if (!id || !isGenuineDevice(id, name)) continue;
+      const seq = Math.max(1, parseInt(meta.DTN_SEQ || meta.SEQ || "1", 10) || 1);
+      const existing = store.get(id);
+      if (existing && existing.seq >= seq) continue;
+
+      const capMs = meta.CAPTURED ? Date.parse(meta.CAPTURED) : Date.parse(row.created_at);
+      const syncMs = Date.parse(row.created_at) || Date.now();
+      const pathArr = meta.PATH ? meta.PATH.split("->").filter(Boolean) : [id.slice(-4)];
+      const gw = meta.GW || "cloud_gateway";
+      const hops = Math.max(0, parseInt(meta.HOPS || String(Math.max(0, pathArr.length - 1)), 10) || 0);
+      const acc = Math.max(1, parseFloat(meta.ACC || "25") || 25);
+      const status: "SOS" | "SAFE" | "HELPING" =
+        String(row.status || "").toUpperCase() === "SOS" || row.sos_type === "DTN_CACHED_SOS"
+          ? "SOS"
+          : String(row.status || "").toUpperCase() === "HELPING"
+          ? "HELPING"
+          : "SAFE";
+
+      store.set(id, {
+        device_uuid: id,
+        name,
+        lat: Number(row.lat) || 0,
+        lng: Number(row.lng) || 0,
+        accuracy_radius_m: acc,
+        captured_at_ms: Number.isFinite(capMs) ? capMs : syncMs,
+        captured_at_iso: new Date(Number.isFinite(capMs) ? capMs : syncMs).toISOString(),
+        synced_at_ms: syncMs,
+        synced_at_iso: new Date(syncMs).toISOString(),
+        seq,
+        status,
+        sos_type: meta.REASON || String(row.sos_type || "DTN_CACHED_LOCATION"),
+        battery_pct: Number(row.battery_level) || parseInt(meta.BAT || "80", 10) || 80,
+        mesh_hops: hops,
+        relay_path: pathArr,
+        relayed_via_gateway: gw,
+        relayed_by_gateways: [gw],
+        is_stale_gps: meta.STALE === "1",
+      });
+    }
+  } catch {}
+}
+
+function pruneDtnStore() {
+  const store = global.__NEERNETRA_DTN_CACHE__;
+  if (!store) return;
+  const cutoff = Date.now() - MAX_AGE_MS;
+  for (const [key, rec] of Array.from(store.entries())) {
+    if (!rec || rec.captured_at_ms < cutoff || !isGenuineDevice(rec.device_uuid, rec.name)) {
+      store.delete(key);
+    }
+  }
+}
+
+export async function OPTIONS() {
+  return NextResponse.json({}, { headers: corsHeaders });
+}
+
+export async function GET() {
+  loadDiskCacheOnce();
+  await mergeSupabaseDtnRows();
+  pruneDtnStore();
+
+  const entries = Array.from(global.__NEERNETRA_DTN_CACHE__?.values() || []).sort((a, b) => {
+    if (a.status === "SOS" && b.status !== "SOS") return -1;
+    if (b.status === "SOS" && a.status !== "SOS") return 1;
+    return b.captured_at_ms - a.captured_at_ms;
+  });
+
+  const recentUploads = (global.__NEERNETRA_DTN_UPLOADS__ || []).slice(0, 20);
+  const sosCount = entries.filter((e) => e.status === "SOS").length;
+
+  return NextResponse.json(
+    {
+      success: true,
+      total_cached: entries.length,
+      sos_count: sosCount,
+      entries,
+      recent_uploads: recentUploads,
+    },
+    { headers: corsHeaders }
+  );
+}
+
+export async function DELETE() {
+  global.__NEERNETRA_DTN_CACHE__ = new Map<string, any>();
+  global.__NEERNETRA_DTN_UPLOADS__ = [];
+  if (global.__NEERNETRA_CITIZENS__) {
+    global.__NEERNETRA_CITIZENS__ = global.__NEERNETRA_CITIZENS__.filter((c) => !c.is_cached_dtn);
+  }
+  saveDiskCacheSafe();
+  return NextResponse.json({ success: true, cleared: true }, { headers: corsHeaders });
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    loadDiskCacheOnce();
+    const body = await req.json();
+    const gatewayId = String(body.gateway_device_id || "").trim() || "unknown_gateway";
+    const gatewayName = String(body.gateway_name || `Gateway [${gatewayId.slice(-4)}]`).trim();
+    const batchId = String(body.batch_id || `batch_${Date.now()}_${gatewayId.slice(-4)}`).trim();
+    const rawEntries = Array.isArray(body.entries) ? body.entries.slice(0, 1500) : [];
+    const nowMs = Date.now();
+    const syncedAtIso = new Date(nowMs).toISOString();
+
+    pruneDtnStore();
+    const store = global.__NEERNETRA_DTN_CACHE__! as Map<string, DTNCacheRecord>;
+    const acceptedAcks: Array<{ id: string; seq: number }> = [];
+    const rejected: Array<{ id: string; reason: string }> = [];
+    const updatedRecords: DTNCacheRecord[] = [];
+    let batchSosCount = 0;
+
+    for (const raw of rawEntries) {
+      if (!raw || typeof raw !== "object") continue;
+      const id = String(raw.id || raw.device_uuid || "").trim();
+      const name = String(raw.nm || raw.name || `Citizen [${id.slice(-4)}]`).trim();
+
+      if (!id || !isGenuineDevice(id, name)) {
+        rejected.push({ id: id || "empty", reason: "invalid_or_mock_device" });
+        continue;
+      }
+
+      const la = Number(raw.la ?? raw.lat);
+      const ln = Number(raw.ln ?? raw.lng);
+      if (Number.isNaN(la) || Number.isNaN(ln) || Math.abs(la) > 90 || Math.abs(ln) > 180) {
+        rejected.push({ id, reason: "invalid_coordinates" });
+        continue;
+      }
+
+      const rawTs = Number(raw.ts ?? 0);
+      if (!Number.isFinite(rawTs) || rawTs <= 0) {
+        rejected.push({ id, reason: "missing_timestamp" });
+        continue;
+      }
+      const capturedMs = rawTs > 10_000_000_000 ? rawTs : rawTs * 1000;
+      if (capturedMs > nowMs + MAX_FUTURE_SKEW_MS) {
+        rejected.push({ id, reason: "future_timestamp" });
+        continue;
+      }
+      if (capturedMs < nowMs - MAX_AGE_MS) {
+        rejected.push({ id, reason: "expired_older_than_24h" });
+        continue;
+      }
+
+      const seq = Math.max(1, Math.floor(Number(raw.seq) || 1));
+      const acc = Math.max(1, Number(raw.acc ?? raw.accuracy_radius_m ?? 25));
+      const bat = Math.max(1, Math.min(100, Math.round(Number(raw.bat ?? raw.battery_pct ?? 80))));
+      const stRaw = String(raw.st || raw.status || "SAFE").toUpperCase();
+      const status: "SOS" | "SAFE" | "HELPING" =
+        stRaw === "SOS" ? "SOS" : stRaw === "HELPING" ? "HELPING" : "SAFE";
+      const sosType = String(
+        raw.sos || raw.sos_type || (status === "SOS" ? "DTN_CACHED_SOS" : "DTN_CACHED_LOCATION")
+      ).trim();
+      const hops = Math.max(0, Math.floor(Number(raw.hop ?? raw.mesh_hops ?? 0)));
+      const rawPath = Array.isArray(raw.path) ? raw.path.map((p: any) => String(p).trim()).filter(Boolean) : [];
+      const isStaleGps = Boolean(raw.is_stale_gps);
+
+      const existing = store.get(id);
+      const gwList = new Set<string>(existing?.relayed_by_gateways || []);
+      gwList.add(gatewayId);
+
+      const isDuplicateOrOlder =
+        existing &&
+        (seq < existing.seq ||
+          (seq === existing.seq && capturedMs < existing.captured_at_ms) ||
+          (seq === existing.seq && capturedMs === existing.captured_at_ms && !(status === "SOS" && existing.status !== "SOS")));
+
+      if (isDuplicateOrOlder && existing) {
+        existing.relayed_by_gateways = Array.from(gwList);
+        store.set(id, existing);
+        acceptedAcks.push({ id, seq });
+        continue;
+      }
+
+      let finalLat = la;
+      let finalLng = ln;
+      let finalAcc = acc;
+      let finalStale = isStaleGps;
+      const incomingHasGps = Math.abs(la) > 0.001 || Math.abs(ln) > 0.001;
+      const existingHasGps = existing && (Math.abs(existing.lat) > 0.001 || Math.abs(existing.lng) > 0.001);
+      if (existingHasGps && existing && (!incomingHasGps || (acc > 250 && existing.accuracy_radius_m <= 250))) {
+        finalLat = existing.lat;
+        finalLng = existing.lng;
+        finalAcc = existing.accuracy_radius_m;
+        finalStale = true;
+      }
+
+      const rec: DTNCacheRecord = {
+        device_uuid: id,
+        name,
+        lat: finalLat,
+        lng: finalLng,
+        accuracy_radius_m: finalAcc,
+        captured_at_ms: capturedMs,
+        captured_at_iso: new Date(capturedMs).toISOString(),
+        synced_at_ms: nowMs,
+        synced_at_iso: syncedAtIso,
+        seq,
+        status,
+        sos_type: sosType,
+        battery_pct: bat,
+        mesh_hops: hops,
+        relay_path: rawPath.length > 0 ? rawPath : [id.slice(-4)],
+        relayed_via_gateway: gatewayId,
+        relayed_by_gateways: Array.from(gwList),
+        is_stale_gps: finalStale,
+      };
+      store.set(id, rec);
+      updatedRecords.push(rec);
+      acceptedAcks.push({ id, seq });
+      if (status === "SOS") batchSosCount++;
+
+      const minsAgo = Math.max(0, Math.round((nowMs - capturedMs) / 60000));
+      const citizenObj: CitizenLocation = {
+        id: `cit-${id.replace(/[^a-zA-Z0-9_-]/g, "")}`,
+        device_uuid: id,
+        name,
+        phone: "Offline Mesh Node",
+        lat: finalLat,
+        lng: finalLng,
+        is_live: minsAgo < 3,
+        last_seen_minutes_ago: minsAgo,
+        accuracy_radius_m: finalAcc,
+        drift_radius_m: finalStale ? Math.max(30, finalAcc) : 0,
+        battery_pct: bat,
+        status,
+        sos_type: status === "SOS" ? `DTN_CACHED_SOS (${sosType})` : "DTN_CACHED_LOCATION",
+        mesh_hops: hops,
+        mesh_relay_chain: [...rec.relay_path, `GW:${gatewayId.slice(-4)}`],
+        zone_id: "chamoli_01",
+        medical_distress: status === "SOS" ? "WATER_RISING" : "NONE",
+        is_cached_dtn: true,
+        relayed_via_gateway: gatewayId,
+        relayed_by_gateways: rec.relayed_by_gateways,
+        relay_path: rec.relay_path,
+        captured_at_iso: rec.captured_at_iso,
+        synced_at_iso: rec.synced_at_iso,
+        seq,
+        is_stale_gps: finalStale,
+      };
+
+      const citizens = global.__NEERNETRA_CITIZENS__!;
+      const idx = citizens.findIndex((c) => c.device_uuid.toLowerCase() === id.toLowerCase());
+      if (idx >= 0) {
+        citizens[idx] = {
+          ...citizens[idx],
+          ...citizenObj,
+          status: citizenObj.status === "SOS" || citizens[idx].status === "SOS" ? "SOS" : citizenObj.status,
+        };
+      } else {
+        citizens.unshift(citizenObj);
+      }
+    }
+
+    if (acceptedAcks.length > 0) {
+      const event: GatewayUploadEvent = {
+        batch_id: batchId,
+        gateway_device_id: gatewayId,
+        gateway_name: gatewayName,
+        uploaded_at_ms: nowMs,
+        uploaded_at_iso: syncedAtIso,
+        accepted_count: acceptedAcks.length,
+        sos_count: batchSosCount,
+        sample_ids: acceptedAcks.slice(0, 6).map((a) => a.id),
+      };
+      const uploads = global.__NEERNETRA_DTN_UPLOADS__!;
+      if (!uploads.some((u) => u.batch_id === batchId)) {
+        uploads.unshift(event);
+        if (uploads.length > 50) uploads.length = 50;
+      }
+      saveDiskCacheSafe();
+    }
+
+    // Schema-safe Supabase sos_alerts persistence (no unverified mesh_hops column!) in 100-row chunks
+    if (updatedRecords.length > 0) {
+      try {
+        const rows = updatedRecords.map((r) => ({
+          device_id: r.device_uuid,
+          lat: r.lat,
+          lng: r.lng,
+          status: r.status,
+          sos_type: r.status === "SOS" ? "DTN_CACHED_SOS" : "DTN_CACHED_LOCATION",
+          battery_level: r.battery_pct,
+          notes: `${r.name} | DTN_SEQ:${r.seq} | GW:${r.relayed_via_gateway} | HOPS:${r.mesh_hops} | ACC:${Math.round(r.accuracy_radius_m)} | BAT:${r.battery_pct} | REASON:${r.sos_type} | STALE:${r.is_stale_gps ? 1 : 0} | PATH:${r.relay_path.join("->")} | CAPTURED:${r.captured_at_iso}`,
+        }));
+        for (let i = 0; i < rows.length; i += 100) {
+          const chunk = rows.slice(i, i + 100);
+          Promise.resolve(supabase.from("sos_alerts").insert(chunk)).catch(() => {});
+        }
+      } catch {}
+    }
+
+    return NextResponse.json(
+      {
+        success: true,
+        batch_id: batchId,
+        gateway_device_id: gatewayId,
+        accepted_acks: acceptedAcks,
+        rejected_count: rejected.length,
+        rejected,
+        total_synced: acceptedAcks.length,
+        total_cached: store.size,
+      },
+      { headers: corsHeaders }
+    );
+  } catch (err: any) {
+    return NextResponse.json(
+      { success: false, error: "Invalid DTN sync payload", details: err?.message || "parse_error" },
+      { status: 400, headers: corsHeaders }
+    );
+  }
+}

@@ -103,7 +103,12 @@ public class NeerNetraGattModule extends ReactContextBaseJavaModule {
     @ReactMethod
     public void clearPendingEmergencyIntent(Promise promise) {
         pendingEmergencyIntent = null;
-        NeerNetraMeshService.stopEmergencyAlarm();
+        try {
+            Context ctx = getReactApplicationContext();
+            NeerNetraMeshService.stopEmergencyAlarm(ctx);
+            NeerNetraMeshService.stopIncomingCallRingtone(ctx);
+            NeerNetraMeshService.cancelAllVibrations(ctx);
+        } catch (Exception ignored) {}
         promise.resolve(true);
     }
 
@@ -184,12 +189,27 @@ public class NeerNetraGattModule extends ReactContextBaseJavaModule {
             ctx.sendBroadcast(dismissIntent);
             // Disconnect Telecom connection
             NeerNetraConnectionService.disconnectCall();
-            // Also silence any alarm that's playing
-            NeerNetraMeshService.stopEmergencyAlarm();
+            // Also silence any alarm and ringtone that is playing
+            NeerNetraMeshService.stopEmergencyAlarm(ctx);
+            NeerNetraMeshService.stopIncomingCallRingtone(ctx);
+            NeerNetraMeshService.cancelAllVibrations(ctx);
             // Cancel emergency notification
             android.app.NotificationManager nm =
                 (android.app.NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm != null) nm.cancel(NeerNetraMeshService.EMERGENCY_NOTIFICATION_ID);
+            promise.resolve(true);
+        } catch (Exception e) {
+            promise.resolve(false);
+        }
+    }
+
+    @ReactMethod
+    public void cancelAllVibrations(Promise promise) {
+        try {
+            Context ctx = getReactApplicationContext();
+            NeerNetraMeshService.cancelAllVibrations(ctx);
+            NeerNetraMeshService.stopIncomingCallRingtone(ctx);
+            NeerNetraMeshService.stopEmergencyAlarm(ctx);
             promise.resolve(true);
         } catch (Exception e) {
             promise.resolve(false);
@@ -213,11 +233,96 @@ public class NeerNetraGattModule extends ReactContextBaseJavaModule {
     }
 
     @ReactMethod
+    public void getLocalNodeId(Promise promise) {
+        try {
+            promise.resolve(NeerNetraNativeMeshManager.getOrCreateLocalNodeId(getReactApplicationContext()));
+        } catch (Exception e) {
+            promise.resolve("");
+        }
+    }
+
+    @ReactMethod
     public void setLocalNodeId(String nodeId, Promise promise) {
         try {
+            if (nodeId == null || nodeId.trim().length() < 8) {
+                promise.resolve(false);
+                return;
+            }
             android.content.SharedPreferences sp = getReactApplicationContext().getSharedPreferences("NeerNetraPrefs", Context.MODE_PRIVATE);
-            sp.edit().putString("local_node_id", nodeId).commit();
+            sp.edit().putString("local_node_id", nodeId.trim()).commit();
             NeerNetraNativeMeshManager.getInstance(getReactApplicationContext()).refreshAdvertising();
+            promise.resolve(true);
+        } catch (Exception e) {
+            promise.resolve(false);
+        }
+    }
+
+    @ReactMethod
+    public void markCallAnswered(Promise promise) {
+        try {
+            NeerNetraMeshService.markCallAnswered(getReactApplicationContext());
+            promise.resolve(true);
+        } catch (Exception e) {
+            promise.resolve(false);
+        }
+    }
+
+    @ReactMethod
+    public void isNativeMeshActive(Promise promise) {
+        try {
+            promise.resolve(NeerNetraNativeMeshManager.getInstance(getReactApplicationContext()).isNativeDualRoleActive());
+        } catch (Exception e) {
+            promise.resolve(false);
+        }
+    }
+
+    @ReactMethod
+    public void setLocalLocation(double lat, double lng, Promise promise) {
+        try {
+            NeerNetraNativeMeshManager.getInstance(getReactApplicationContext()).setLocalLocation(lat, lng);
+            promise.resolve(true);
+        } catch (Exception e) {
+            promise.resolve(false);
+        }
+    }
+
+    @ReactMethod
+    public void setBackendGatewayUrl(String url, Promise promise) {
+        try {
+            NeerNetraNativeMeshManager.getInstance(getReactApplicationContext()).setBackendGatewayUrl(url);
+            promise.resolve(true);
+        } catch (Exception e) {
+            promise.resolve(false);
+        }
+    }
+
+    @ReactMethod
+    public void reportLocalTremor(double deltaG, double durationMs, String sectorId, int activeNodes, boolean simulate, boolean forceQuorum, Promise promise) {
+        try {
+            String status = NeerNetraNativeMeshManager.getInstance(getReactApplicationContext())
+                .reportLocalTremor(deltaG, (long) durationMs, sectorId, activeNodes, simulate, forceQuorum);
+            promise.resolve(status);
+        } catch (Exception e) {
+            promise.resolve("ERROR");
+        }
+    }
+
+    @ReactMethod
+    public void reportLocalCollapse(double peakG, double freeFallMs, String sectorId, int activeNodes, boolean simulate, boolean forceQuorum, Promise promise) {
+        try {
+            String status = NeerNetraNativeMeshManager.getInstance(getReactApplicationContext())
+                .reportLocalCollapse(peakG, (long) freeFallMs, sectorId, activeNodes, simulate, forceQuorum);
+            promise.resolve(status);
+        } catch (Exception e) {
+            promise.resolve("ERROR");
+        }
+    }
+
+    @ReactMethod
+    public void broadcastQuorumAlert(String alertType, double lat, double lng, double radiusM, String sectorId, int affectedCount, int totalNodes, int threshold, String title, String message, Promise promise) {
+        try {
+            NeerNetraNativeMeshManager.getInstance(getReactApplicationContext())
+                .broadcastQuorumAlert(alertType, lat, lng, radiusM, sectorId, affectedCount, totalNodes, threshold, title, message);
             promise.resolve(true);
         } catch (Exception e) {
             promise.resolve(false);
@@ -235,14 +340,98 @@ public class NeerNetraGattModule extends ReactContextBaseJavaModule {
     }
 
     @ReactMethod
+    public void setBleOnlyMode(boolean enabled, Promise promise) {
+        try {
+            NeerNetraNativeMeshManager.getInstance(getReactApplicationContext()).setBleOnlyMode(enabled);
+            promise.resolve(true);
+        } catch (Exception e) {
+            promise.resolve(false);
+        }
+    }
+
+    @ReactMethod
+    public void getBleOnlyMode(Promise promise) {
+        try {
+            promise.resolve(NeerNetraNativeMeshManager.getInstance(getReactApplicationContext()).isBleOnlyMode());
+        } catch (Exception e) {
+            promise.resolve(false);
+        }
+    }
+
+    @ReactMethod
+    public void setDisasterCacheMode(boolean enabled, String reason, Promise promise) {
+        try {
+            NeerNetraNativeMeshManager.getInstance(getReactApplicationContext()).setDisasterCacheMode(enabled, reason);
+            promise.resolve(NeerNetraNativeMeshManager.getInstance(getReactApplicationContext()).getDtnCacheStatusMap());
+        } catch (Exception e) {
+            promise.reject("DTN_ERROR", e.getMessage());
+        }
+    }
+
+    @ReactMethod
+    public void setZoneDisasterActive(boolean active, String reason, Promise promise) {
+        try {
+            NeerNetraNativeMeshManager.getInstance(getReactApplicationContext()).setZoneDisasterActive(active, reason);
+            promise.resolve(true);
+        } catch (Exception e) {
+            promise.resolve(false);
+        }
+    }
+
+    @ReactMethod
+    public void getDtnCacheStatus(Promise promise) {
+        try {
+            promise.resolve(NeerNetraNativeMeshManager.getInstance(getReactApplicationContext()).getDtnCacheStatusMap());
+        } catch (Exception e) {
+            promise.reject("DTN_STATUS_ERROR", e.getMessage());
+        }
+    }
+
+    @ReactMethod
+    public void flushDtnCacheNow(Promise promise) {
+        try {
+            NeerNetraNativeMeshManager.getInstance(getReactApplicationContext()).flushDtnCacheNow();
+            promise.resolve(true);
+        } catch (Exception e) {
+            promise.resolve(false);
+        }
+    }
+
+    @ReactMethod
+    public void simulateFloodCache(boolean includeSos, Promise promise) {
+        try {
+            promise.resolve(NeerNetraNativeMeshManager.getInstance(getReactApplicationContext()).simulateFloodCache(includeSos));
+        } catch (Exception e) {
+            promise.reject("DTN_SIM_ERROR", e.getMessage());
+        }
+    }
+
+    @ReactMethod
+    public void clearDtnCache(Promise promise) {
+        try {
+            promise.resolve(NeerNetraNativeMeshManager.getInstance(getReactApplicationContext()).clearDtnCache());
+        } catch (Exception e) {
+            promise.reject("DTN_CLEAR_ERROR", e.getMessage());
+        }
+    }
+
+    @ReactMethod
+    public void recordLocalDtnSnapshot(boolean isSos, String reason, double lat, double lng, double acc, Promise promise) {
+        try {
+            boolean ok = NeerNetraNativeMeshManager.getInstance(getReactApplicationContext())
+                .recordLocalDtnSnapshot(isSos, reason, lat, lng, acc);
+            promise.resolve(ok);
+        } catch (Exception e) {
+            promise.resolve(false);
+        }
+    }
+
+    @ReactMethod
     public void startGattServer(String deviceName, Promise promise) {
         try {
             android.content.SharedPreferences sp = getReactApplicationContext().getSharedPreferences("NeerNetraPrefs", Context.MODE_PRIVATE);
             android.content.SharedPreferences.Editor editor = sp.edit();
             editor.putString("local_node_name", deviceName);
-            if (!sp.contains("local_node_id") || sp.getString("local_node_id", "").isEmpty()) {
-                editor.putString("local_node_id", deviceName);
-            }
             editor.apply();
 
             // Ensure 24/7 service is active
@@ -266,19 +455,17 @@ public class NeerNetraGattModule extends ReactContextBaseJavaModule {
         try {
             WritableArray array = Arguments.createArray();
             android.content.SharedPreferences sp = getReactApplicationContext().getSharedPreferences("NeerNetraPrefs", Context.MODE_PRIVATE);
-            String myNodeId = sp.getString("local_node_id", "");
-            String myNodeName = sp.getString("local_node_name", "");
+            String myNodeId = NeerNetraNativeMeshManager.getOrCreateLocalNodeId(getReactApplicationContext());
 
             java.util.Map<String, NeerNetraNativeMeshManager.MeshRoute> routes =
                 NeerNetraNativeMeshManager.getInstance(getReactApplicationContext()).getRoutingTable();
             long now = System.currentTimeMillis();
             for (NeerNetraNativeMeshManager.MeshRoute r : routes.values()) {
                 if (r == null || r.peerId == null) continue;
-                if (!myNodeId.isEmpty() && (r.peerId.equalsIgnoreCase(myNodeId) || r.peerId.contains(myNodeId) || myNodeId.contains(r.peerId))) continue;
-                if (!myNodeName.isEmpty() && r.name != null && (r.name.equalsIgnoreCase(myNodeName) || r.name.contains(myNodeName) || myNodeName.contains(r.name))) continue;
+                if (r.peerId.equalsIgnoreCase(myNodeId)) continue;
                 if (NeerNetraNativeMeshManager.isTestOrSimulatedPeer(r.peerId, r.name)) continue;
                 if (r.hopCount > NeerNetraNativeMeshManager.MAX_HOP_COUNT) continue;
-                if (now - r.lastSeen > 120000) continue; // Do not return stale peers older than 2 minutes
+                if (now - r.lastSeen > 600000) continue; // Do not return stale peers older than 10 minutes
 
                 WritableMap map = Arguments.createMap();
                 map.putString("id", r.peerId);
@@ -340,30 +527,37 @@ public class NeerNetraGattModule extends ReactContextBaseJavaModule {
     @ReactMethod
     public void triggerWifiDirectCall(String targetNodeId, String callerName, Promise promise) {
         try {
-            android.content.SharedPreferences sp = getReactApplicationContext().getSharedPreferences("NeerNetraPrefs", Context.MODE_PRIVATE);
-            String myNodeId = sp.getString("local_node_id", "dev_node_" + Build.MODEL.replaceAll("[^a-zA-Z0-9]", ""));
-            String myNodeName = sp.getString("local_node_name", Build.MODEL);
+            Context ctx = getReactApplicationContext();
+            String myNodeId = NeerNetraNativeMeshManager.getOrCreateLocalNodeId(ctx);
+            String myNodeName = NeerNetraNativeMeshManager.getLocalNodeName(ctx, myNodeId);
+            String effectiveCaller = (callerName != null && !callerName.isEmpty()) ? callerName : myNodeName;
+            String callId = "call_" + System.currentTimeMillis() + "_" + myNodeId.substring(Math.max(0, myNodeId.length() - 4));
+            boolean isGroup = (targetNodeId == null || targetNodeId.isEmpty() || "GROUP_CALL".equalsIgnoreCase(targetNodeId) || "BROADCAST".equalsIgnoreCase(targetNodeId));
 
             org.json.JSONObject payload = new org.json.JSONObject();
+            payload.put("callId", callId);
             payload.put("callerId", myNodeId);
-            payload.put("callerName", (callerName != null && !callerName.isEmpty()) ? callerName : myNodeName);
-            payload.put("targetId", targetNodeId);
+            payload.put("callerNodeId", myNodeId);
+            payload.put("callerName", effectiveCaller);
+            payload.put("targetId", targetNodeId != null ? targetNodeId : "GROUP_CALL");
+            payload.put("isGroupCall", isGroup);
             payload.put("transport", "wifi_direct");
-            payload.put("isWifiDirectCall", true);
             payload.put("timestamp", System.currentTimeMillis());
 
             org.json.JSONObject envelope = new org.json.JSONObject();
             envelope.put("t", 7); // CALL_REQUEST
-            envelope.put("m", "wcall_" + System.currentTimeMillis() + "_" + (myNodeId.length() > 6 ? myNodeId.substring(0, 6) : myNodeId));
+            envelope.put("m", callId);
+            envelope.put("call_id", callId);
             envelope.put("s", myNodeId);
-            envelope.put("name", myNodeName);
-            envelope.put("d", targetNodeId != null ? targetNodeId : "BROADCAST");
-            envelope.put("ttl", 10);
+            envelope.put("sn", effectiveCaller);
+            envelope.put("name", effectiveCaller);
+            envelope.put("d", targetNodeId != null ? targetNodeId : "GROUP_CALL");
+            envelope.put("ttl", NeerNetraNativeMeshManager.CALL_TTL);
             envelope.put("p", payload.toString());
 
             byte[] packetBytes = envelope.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
             String b64 = android.util.Base64.encodeToString(packetBytes, android.util.Base64.NO_WRAP);
-            NeerNetraNativeMeshManager.getInstance(getReactApplicationContext()).notifyAllClients(b64);
+            NeerNetraNativeMeshManager.getInstance(ctx).notifyAllClients(b64);
             promise.resolve(true);
         } catch (Exception e) {
             promise.reject("WIFI_CALL_ERROR", e.getMessage());
@@ -383,9 +577,9 @@ public class NeerNetraGattModule extends ReactContextBaseJavaModule {
     @ReactMethod
     public void triggerWifiDirectMessage(String targetNodeId, String messageText, Promise promise) {
         try {
-            android.content.SharedPreferences sp = getReactApplicationContext().getSharedPreferences("NeerNetraPrefs", Context.MODE_PRIVATE);
-            String myNodeId = sp.getString("local_node_id", "dev_node_" + Build.MODEL.replaceAll("[^a-zA-Z0-9]", ""));
-            String myNodeName = sp.getString("local_node_name", Build.MODEL);
+            Context ctx = getReactApplicationContext();
+            String myNodeId = NeerNetraNativeMeshManager.getOrCreateLocalNodeId(ctx);
+            String myNodeName = NeerNetraNativeMeshManager.getLocalNodeName(ctx, myNodeId);
 
             org.json.JSONObject payload = new org.json.JSONObject();
             payload.put("senderId", myNodeId);
@@ -397,16 +591,17 @@ public class NeerNetraGattModule extends ReactContextBaseJavaModule {
 
             org.json.JSONObject envelope = new org.json.JSONObject();
             envelope.put("t", 2); // BLEMsgType.CHAT
-            envelope.put("m", "wmsg_" + System.currentTimeMillis() + "_" + (myNodeId.length() > 6 ? myNodeId.substring(0, 6) : myNodeId));
+            envelope.put("m", "wmsg_" + System.currentTimeMillis() + "_" + myNodeId.substring(Math.max(0, myNodeId.length() - 4)));
             envelope.put("s", myNodeId);
+            envelope.put("sn", myNodeName);
             envelope.put("name", myNodeName);
             envelope.put("d", targetNodeId != null ? targetNodeId : "BROADCAST");
-            envelope.put("ttl", 10);
+            envelope.put("ttl", NeerNetraNativeMeshManager.CALL_TTL);
             envelope.put("p", payload.toString());
 
             byte[] packetBytes = envelope.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
             String b64 = android.util.Base64.encodeToString(packetBytes, android.util.Base64.NO_WRAP);
-            NeerNetraNativeMeshManager.getInstance(getReactApplicationContext()).notifyAllClients(b64);
+            NeerNetraNativeMeshManager.getInstance(ctx).notifyAllClients(b64);
             promise.resolve(true);
         } catch (Exception e) {
             promise.reject("WIFI_MSG_ERROR", e.getMessage());
@@ -421,9 +616,9 @@ public class NeerNetraGattModule extends ReactContextBaseJavaModule {
                 return;
             }
 
-            android.content.SharedPreferences sp = getReactApplicationContext().getSharedPreferences("NeerNetraPrefs", Context.MODE_PRIVATE);
-            String myNodeId = sp.getString("local_node_id", "dev_node_" + Build.MODEL.replaceAll("[^a-zA-Z0-9]", ""));
-            String myNodeName = sp.getString("local_node_name", Build.MODEL);
+            Context ctx = getReactApplicationContext();
+            String myNodeId = NeerNetraNativeMeshManager.getOrCreateLocalNodeId(ctx);
+            String myNodeName = NeerNetraNativeMeshManager.getLocalNodeName(ctx, myNodeId);
 
             String dest = (isGroupCall || targetNodeId == null || targetNodeId.isEmpty() || "GROUP_CALL".equals(targetNodeId)) ? "BROADCAST" : targetNodeId;
 
@@ -432,26 +627,26 @@ public class NeerNetraGattModule extends ReactContextBaseJavaModule {
             payload.put("senderId", myNodeId);
             payload.put("senderName", myNodeName);
             payload.put("targetId", dest);
-            payload.put("targetNodeId", dest);
             payload.put("isGroupCall", isGroupCall);
             payload.put("transport", "wifi_direct");
             payload.put("timestamp", System.currentTimeMillis());
 
+            // Single copy of audio inside payload (prevents doubling packet size!)
             org.json.JSONObject envelope = new org.json.JSONObject();
             envelope.put("t", 11); // VOICE_BURST
             envelope.put("type", "VOICE_BURST");
-            envelope.put("m", "wvoice_" + System.currentTimeMillis() + "_" + (myNodeId.length() > 6 ? myNodeId.substring(0, 6) : myNodeId));
+            envelope.put("m", "wvoice_" + System.currentTimeMillis() + "_" + myNodeId.substring(Math.max(0, myNodeId.length() - 4)));
             envelope.put("s", myNodeId);
+            envelope.put("sn", myNodeName);
             envelope.put("name", myNodeName);
             envelope.put("d", dest);
-            envelope.put("ttl", 10);
-            envelope.put("audio", base64Audio.trim());
+            envelope.put("ttl", NeerNetraNativeMeshManager.VOICE_TTL);
             envelope.put("p", payload.toString());
 
             byte[] packetBytes = envelope.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
             String b64 = android.util.Base64.encodeToString(packetBytes, android.util.Base64.NO_WRAP);
-            NeerNetraNativeMeshManager.getInstance(getReactApplicationContext()).notifyAllClients(b64);
-            Log.i(TAG, "🎙️ Native Wi-Fi voice burst dispatched (" + base64Audio.length() + " chars) to " + dest);
+            NeerNetraNativeMeshManager.getInstance(ctx).notifyAllClients(b64);
+            Log.i(TAG, "🎙️ Native voice burst dispatched (" + base64Audio.length() + " chars) to " + dest);
             promise.resolve(true);
         } catch (Exception e) {
             Log.e(TAG, "triggerWifiDirectVoiceBurst error: " + e.getMessage(), e);

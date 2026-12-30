@@ -63,6 +63,12 @@ class MainActivity : ReactActivity() {
     }
   }
 
+  override fun onResume() {
+    super.onResume()
+    NeerNetraMeshService.stopIncomingCallRingtone(this)
+    NeerNetraMeshService.cancelAllVibrations(this)
+  }
+
   override fun onNewIntent(intent: Intent?) {
     super.onNewIntent(intent)
     setIntent(intent)
@@ -73,7 +79,9 @@ class MainActivity : ReactActivity() {
     val emergencyType = intent.getStringExtra("emergency_type")
     if (emergencyType != null) {
       NeerNetraGattModule.setPendingEmergencyIntent(intent)
-      NeerNetraMeshService.stopEmergencyAlarm()
+      NeerNetraMeshService.stopEmergencyAlarm(this)
+      NeerNetraMeshService.stopIncomingCallRingtone(this)
+      NeerNetraMeshService.cancelAllVibrations(this)
     }
   }
 

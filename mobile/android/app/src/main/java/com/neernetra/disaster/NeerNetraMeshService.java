@@ -1,5 +1,6 @@
 package com.neernetra.disaster;
 
+import android.app.ActivityOptions;
 import android.app.AlarmManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -14,9 +15,13 @@ import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
 import android.graphics.Color;
 import android.media.AudioAttributes;
+import android.media.AudioManager;
 import android.media.MediaPlayer;
 import android.media.Ringtone;
 import android.media.RingtoneManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.net.wifi.WifiManager;
 import android.hardware.Sensor;
@@ -32,6 +37,7 @@ import android.os.PowerManager;
 import android.os.SystemClock;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
+import android.os.VibratorManager;
 import android.provider.Settings;
 import android.util.Log;
 
@@ -72,6 +78,7 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
 
     public static final String CHANNEL_MESH_ID = "neernetra_mesh_foreground_channel";
     public static final String CHANNEL_EMERGENCY_ID = "neernetra_emergency_wake_channel";
+    public static final String CHANNEL_CALL_ID = "neernetra_call_channel_v5";
     public static final String CHANNEL_CHAT_ID = "neernetra_chat_channel";
     public static final int SERVICE_NOTIFICATION_ID = 4001;
     public static final int EMERGENCY_NOTIFICATION_ID = 4002;
@@ -89,14 +96,79 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
     private static PowerManager.WakeLock activeScreenLock;
     private static MediaPlayer emergencyPlayer;
     private static Ringtone emergencyRingtone;
+    private static MediaPlayer callRingtonePlayer;
+    private static Ringtone callRingtone;
+    private static AudioManager callAudioManager;
+    private static Vibrator callVibrator;
+    private static Vibrator emergencyVibrator;
+    private static Context globalAppContext;
+    private static final Handler ringtoneTimeoutHandler = new Handler(Looper.getMainLooper());
+    private static Runnable ringtoneTimeoutRunnable = null;
+    private static final Handler emergencyTimeoutHandler = new Handler(Looper.getMainLooper());
+    private static Runnable emergencyTimeoutRunnable = null;
     private long lastSensorTelemetryEmitTime = 0;
+
+    // ── Single-Owner Incoming Call State Tracking (Dedup & Scoped End) ───────
+    private static volatile String activeIncomingCallId = "";
+    private static volatile String activeIncomingCallerId = "";
+    private static volatile boolean activeIncomingGroupCall = false;
+    private static volatile long activeIncomingCallTimestamp = 0L;
+    private static volatile boolean activeIncomingCallAnswered = false;
+    private static volatile boolean isCallRingingNow = false;
+
+    public static String getActiveIncomingCallId() { return activeIncomingCallId != null ? activeIncomingCallId : ""; }
+    public static String getActiveIncomingCallerId() { return activeIncomingCallerId != null ? activeIncomingCallerId : ""; }
+    public static boolean isActiveIncomingGroupCall() { return activeIncomingGroupCall; }
+    public static boolean isCallRinging() { return isCallRingingNow; }
+
+    public static synchronized void markCallAnswered(Context context) {
+        activeIncomingCallAnswered = true;
+        Context ctx = context != null ? context : globalAppContext;
+        stopIncomingCallRingtone(ctx);
+        cancelAllVibrations(ctx);
+        if (ctx != null) {
+            try {
+                NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm != null) nm.cancel(EMERGENCY_NOTIFICATION_ID);
+            } catch (Exception ignored) {}
+        }
+    }
+
+    public static synchronized void clearActiveCallUIAndAudio(Context context) {
+        Context ctx = context != null ? context : globalAppContext;
+        activeIncomingCallId = "";
+        activeIncomingCallerId = "";
+        activeIncomingGroupCall = false;
+        activeIncomingCallTimestamp = 0L;
+        activeIncomingCallAnswered = false;
+        if (ctx != null) {
+            try {
+                Intent dismissIntent = new Intent(IncomingCallActivity.ACTION_DISMISS_INCOMING_CALL);
+                ctx.sendBroadcast(dismissIntent);
+            } catch (Exception ignored) {}
+        }
+        NeerNetraConnectionService.disconnectCall();
+        stopEmergencyAlarm(ctx);
+        stopIncomingCallRingtone(ctx);
+        cancelAllVibrations(ctx);
+        if (ctx != null) {
+            try {
+                NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm != null) nm.cancel(EMERGENCY_NOTIFICATION_ID);
+            } catch (Exception ignored) {}
+        }
+    }
 
     // ── 24/7 Native Background Siren Polling Subsystem ───────────────────────
     private volatile boolean isSirenPollerRunning = false;
     private Thread sirenPollerThread = null;
     private static volatile String lastHandledSirenTimestamp = "";
     private static volatile String lastSilencedSirenTimestamp = "";
+    private static final java.util.Set<String> silencedSirenIds = java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
     private static volatile boolean isNativeSirenSounding = false;
+    private static final java.util.concurrent.ExecutorService backgroundHttpExecutor = java.util.concurrent.Executors.newSingleThreadExecutor();
+    private ConnectivityManager connectivityManager;
+    private ConnectivityManager.NetworkCallback dtnNetworkCallback;
 
     private static final String SUPABASE_REST_URL = "https://nratutjgjodkbysxyxem.supabase.co/rest/v1";
     private static final String SUPABASE_ANON_KEY = "sb_publishable_sqCaR-QnTPSE2PVW3FmCtg_AKwBWJpN";
@@ -144,6 +216,7 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
     private static final float LANDSLIDE_MAX_TREMOR_G = 0.45f;
     private static final long LANDSLIDE_DURATION_MS = 30000;
     private long landslideTremorStartTime = 0;
+    private long lastLandslideSampleTime = 0;
     private long lastLandslideTriggerTime = 0;
     private long lastStormTriggerTime = 0;
 
@@ -193,26 +266,19 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
     @Override
     public void onCreate() {
         super.onCreate();
+        globalAppContext = getApplicationContext();
         Log.i(TAG, "[MeshService] Initializing 24/7 NeerNetra Mesh Foreground Service");
 
         createNotificationChannels();
         acquirePartialWakeLock();
         acquireWifiLock();
 
-        // Check and log battery optimization exemption status (Doze proofing)
+        // Log battery optimization exemption status (prompted safely from MainActivity UI, never from Service)
         try {
             PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
             if (pm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 boolean isIgnoring = pm.isIgnoringBatteryOptimizations(getPackageName());
                 Log.i(TAG, "[MeshService] Battery optimization exemption status: " + (isIgnoring ? "EXEMPT (Unrestricted 24/7)" : "NOT EXEMPT (Doze restrictions active)"));
-                if (!isIgnoring) {
-                    try {
-                        Intent intent = new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
-                        intent.setData(android.net.Uri.parse("package:" + getPackageName()));
-                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                        startActivity(intent);
-                    } catch (Exception ignored) {}
-                }
             }
         } catch (Exception ignored) {}
 
@@ -249,13 +315,22 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
             Log.e(TAG, "[MeshService] Failed to start native mesh engine: " + e.getMessage());
         }
 
-        // Boot 24/7 Long-Range Wi-Fi Mesh Subsystem (Wi-Fi Aware NAN & Socket Mesh)
+        // Boot 24/7 Long-Range Wi-Fi Mesh Subsystem (unless BLE-Only Demo Mode is enabled)
         try {
-            NeerNetraWifiMeshManager.getInstance(this).startWifiMesh();
-            Log.i(TAG, "[MeshService] Long-Range Wi-Fi Mesh Subsystem initialized in 24/7 background service");
+            boolean bleOnly = NeerNetraNativeMeshManager.getInstance(this).isBleOnlyMode();
+            NeerNetraWifiMeshManager.getInstance(this).setWifiMeshEnabled(!bleOnly);
+            if (!bleOnly) {
+                NeerNetraWifiMeshManager.getInstance(this).startWifiMesh();
+                Log.i(TAG, "[MeshService] Long-Range Wi-Fi Mesh Subsystem initialized in 24/7 background service");
+            } else {
+                Log.i(TAG, "[MeshService] BLE-Only Demo Mode active — skipping Wi-Fi mesh startup");
+            }
         } catch (Exception e) {
             Log.e(TAG, "[MeshService] Failed to start Wi-Fi mesh: " + e.getMessage());
         }
+
+        // Register 24/7 NetworkCallback so Gateway nodes automatically flush DTN cache the instant internet validates
+        registerDtnNetworkCallback();
 
         // Schedule periodic 15-minute exact heartbeat alarm (Doze & Battery Proofing)
         schedulePeriodicMeshHeartbeatAlarm(this);
@@ -287,21 +362,31 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        // Guarantee FGS contract is fulfilled on Android 14+/16+ for every startCommand dispatch
+        try {
+            Notification notification = buildForegroundNotification();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(SERVICE_NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+            } else {
+                startForeground(SERVICE_NOTIFICATION_ID, notification);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "onStartCommand startForeground caught: " + t.getMessage());
+        }
+
         if (intent != null) {
             String action = intent.getAction();
             if (ACTION_STOP_SERVICE.equals(action)) {
                 stopSelf();
                 return START_NOT_STICKY;
             } else if (ACTION_DECLINE_CALL.equals(action)) {
-                Log.i(TAG, "[MeshService] ACTION_DECLINE_CALL received, stopping alarm and cancelling notification");
-                stopEmergencyAlarm();
-                lastSilencedSirenTimestamp = lastHandledSirenTimestamp;
-                isNativeSirenSounding = false;
-                NeerNetraConnectionService.rejectCall();
-                NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-                if (nm != null) {
-                    nm.cancel(EMERGENCY_NOTIFICATION_ID);
+                Log.i(TAG, "[MeshService] ACTION_DECLINE_CALL received — clearing alarm, ringtone, vibrations, and call UI");
+                if (!lastHandledSirenTimestamp.isEmpty()) {
+                    silencedSirenIds.add(lastHandledSirenTimestamp);
+                    lastSilencedSirenTimestamp = lastHandledSirenTimestamp;
                 }
+                isNativeSirenSounding = false;
+                clearActiveCallUIAndAudio(this);
                 return START_STICKY;
             } else if (ACTION_TRIGGER_INCOMING_CALL.equals(action)) {
                 String callerName = intent.getStringExtra("caller_name");
@@ -406,7 +491,13 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
             AlarmManager alarmService = (AlarmManager) getApplicationContext().getSystemService(Context.ALARM_SERVICE);
             if (alarmService != null) {
                 long triggerAt = SystemClock.elapsedRealtime() + 1000;
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    if (alarmService.canScheduleExactAlarms()) {
+                        alarmService.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, restartServicePendingIntent);
+                    } else {
+                        alarmService.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, restartServicePendingIntent);
+                    }
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     alarmService.setExactAndAllowWhileIdle(
                         AlarmManager.ELAPSED_REALTIME_WAKEUP,
                         triggerAt,
@@ -437,6 +528,12 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
         try {
             unregisterReceiver(bluetoothStateReceiver);
         } catch (Exception ignored) {}
+        if (connectivityManager != null && dtnNetworkCallback != null) {
+            try {
+                connectivityManager.unregisterNetworkCallback(dtnNetworkCallback);
+            } catch (Exception ignored) {}
+            dtnNetworkCallback = null;
+        }
         if (sensorManager != null && isSensorsRegistered) {
             try {
                 sensorManager.unregisterListener(this);
@@ -449,7 +546,9 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
         try {
             NeerNetraWifiMeshManager.getInstance(this).stopWifiMesh();
         } catch (Exception ignored) {}
-        stopEmergencyAlarm();
+        stopEmergencyAlarm(this);
+        stopIncomingCallRingtone(this);
+        cancelAllVibrations(this);
         super.onDestroy();
     }
 
@@ -495,13 +594,30 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
 
         String callerName = extras != null ? extras.getString("caller_name", "Nearby Citizen") : "Nearby Citizen";
         String callerId = extras != null ? extras.getString("caller_id", "unknown") : "unknown";
+        String callId = extras != null ? extras.getString("call_id", callerId + "_" + emergencyType) : (callerId + "_" + emergencyType);
         boolean isGroup = extras != null && extras.getBoolean("is_group_call", false);
 
         boolean isVoiceCall = "CALL_REQ".equalsIgnoreCase(emergencyType) || "GROUP_CALL".equalsIgnoreCase(emergencyType);
-        boolean isSiren = "SIREN".equalsIgnoreCase(emergencyType) || "EVACUATION".equalsIgnoreCase(emergencyType) || "LANDSLIDE".equalsIgnoreCase(emergencyType);
+        boolean isSiren = "SIREN".equalsIgnoreCase(emergencyType) || "EVACUATION".equalsIgnoreCase(emergencyType)
+                || "LANDSLIDE".equalsIgnoreCase(emergencyType) || "COLLAPSE".equalsIgnoreCase(emergencyType);
+
+        // Deduplicate repeated wake calls for the same callId within 20s (prevents double launch & ring restart)
+        long nowMs = System.currentTimeMillis();
+        if (isVoiceCall) {
+            if (!callId.isEmpty() && callId.equals(activeIncomingCallId) && (nowMs - activeIncomingCallTimestamp < 20_000L)) {
+                Log.i(TAG, "[MeshService] Suppressing duplicate incoming call wake for callId=" + callId);
+                return;
+            }
+            activeIncomingCallId = callId;
+            activeIncomingCallerId = callerId;
+            activeIncomingGroupCall = isGroup;
+            activeIncomingCallTimestamp = nowMs;
+            activeIncomingCallAnswered = false;
+        }
 
         boolean telecomHandled = false;
         if (isVoiceCall) {
+            playIncomingCallRingtone(context);
             telecomHandled = NeerNetraConnectionService.triggerIncomingCall(context, callerName, callerId, isGroup, emergencyType);
         }
 
@@ -583,54 +699,75 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
             NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm != null) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    NotificationChannel emergencyChan = new NotificationChannel(
-                        CHANNEL_EMERGENCY_ID,
-                        "NeerNetra Emergency Calls & Alerts",
-                        NotificationManager.IMPORTANCE_HIGH
+                    // Single-owner ringer: silence channel sound/vibe because callRingtonePlayer + callVibrator owns ringing exclusively
+                    NotificationChannel callChan = new NotificationChannel(
+                        CHANNEL_CALL_ID,
+                        "NeerNetra Emergency Calls & Intercom",
+                        NotificationManager.IMPORTANCE_MAX
                     );
-                    emergencyChan.setDescription("High priority lock-screen incoming calls and SOS alerts");
-                    emergencyChan.enableLights(true);
-                    emergencyChan.setLightColor(Color.RED);
-                    emergencyChan.enableVibration(true);
-                    emergencyChan.setVibrationPattern(new long[]{0, 1000, 1000, 1000});
-                    emergencyChan.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
-                    emergencyChan.setBypassDnd(true);
-                    nm.createNotificationChannel(emergencyChan);
+                    callChan.setDescription("Full-screen lock-screen incoming calls and priority voice alerts");
+                    callChan.enableLights(true);
+                    callChan.setLightColor(Color.RED);
+                    callChan.enableVibration(false);
+                    callChan.setSound(null, null);
+                    callChan.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                    callChan.setBypassDnd(true);
+                    nm.createNotificationChannel(callChan);
+
+                    NotificationChannel emergChan = new NotificationChannel(
+                        CHANNEL_EMERGENCY_ID,
+                        "NeerNetra Emergency Sirens & Alerts",
+                        NotificationManager.IMPORTANCE_MAX
+                    );
+                    emergChan.setDescription("Critical life-safety disaster sirens and alerts");
+                    emergChan.enableLights(true);
+                    emergChan.setLightColor(Color.RED);
+                    emergChan.enableVibration(false);
+                    emergChan.setSound(null, null);
+                    emergChan.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                    emergChan.setBypassDnd(true);
+                    nm.createNotificationChannel(emergChan);
                 }
 
-                NotificationCompat.Builder builder = new NotificationCompat.Builder(context, CHANNEL_EMERGENCY_ID)
+                NotificationCompat.Builder builder = new NotificationCompat.Builder(context, isVoiceCall ? CHANNEL_CALL_ID : CHANNEL_EMERGENCY_ID)
                     .setSmallIcon(R.mipmap.ic_launcher)
                     .setContentTitle(title)
                     .setContentText(message)
                     .setPriority(NotificationCompat.PRIORITY_MAX)
-                    .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-                    .setAutoCancel(true);
+                    .setVisibility(NotificationCompat.VISIBILITY_PUBLIC);
 
                 if (isVoiceCall) {
-                    builder.setCategory(NotificationCompat.CATEGORY_CALL)
+                    builder.setChannelId(CHANNEL_CALL_ID)
+                        .setCategory(NotificationCompat.CATEGORY_CALL)
                         .setFullScreenIntent(fullScreenPendingIntent, true)
                         .setContentIntent(fullScreenPendingIntent)
                         .addAction(R.mipmap.ic_launcher, "DECLINE", declinePendingIntent)
                         .addAction(R.mipmap.ic_launcher, "ANSWER", answerPendingIntent)
-                        .setVibrate(new long[]{0, 1000, 1000, 1000})
-                        .setColor(Color.parseColor("#0EA5E9"));
+                        .setSilent(true)
+                        .setColor(Color.parseColor("#0EA5E9"))
+                        .setOngoing(true)
+                        .setAutoCancel(false);
                 } else if (isSiren) {
                     builder.setCategory(NotificationCompat.CATEGORY_ALARM)
                         .setFullScreenIntent(fullScreenPendingIntent, true)
                         .setContentIntent(fullScreenPendingIntent)
+                        .setDeleteIntent(declinePendingIntent)
                         .addAction(R.mipmap.ic_launcher, "SILENCE ALARM", declinePendingIntent)
                         .addAction(R.mipmap.ic_launcher, "EVACUATE", answerPendingIntent)
                         .setVibrate(new long[]{0, 1000, 500, 1000})
                         .setColor(Color.RED)
-                        .setOngoing(true);
+                        .setOngoing(false)
+                        .setAutoCancel(true);
                 } else {
                     builder.setCategory(NotificationCompat.CATEGORY_ALARM)
                         .setFullScreenIntent(fullScreenPendingIntent, true)
                         .setContentIntent(fullScreenPendingIntent)
+                        .setDeleteIntent(declinePendingIntent)
                         .addAction(R.mipmap.ic_launcher, "DISMISS", declinePendingIntent)
                         .addAction(R.mipmap.ic_launcher, "VIEW ALERT", answerPendingIntent)
                         .setVibrate(new long[]{0, 800, 400, 800})
-                        .setColor(Color.parseColor("#DC2626"));
+                        .setColor(Color.parseColor("#DC2626"))
+                        .setAutoCancel(true);
                 }
 
                 nm.notify(EMERGENCY_NOTIFICATION_ID, builder.build());
@@ -639,7 +776,13 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
             // 6. Direct activity start fallback if Telecom did not present UI
             if (!telecomHandled) {
                 try {
-                    context.startActivity(callActivityIntent);
+                    if (Build.VERSION.SDK_INT >= 34) {
+                        ActivityOptions options = ActivityOptions.makeBasic();
+                        options.setPendingIntentBackgroundActivityStartMode(ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED);
+                        context.startActivity(callActivityIntent, options.toBundle());
+                    } else {
+                        context.startActivity(callActivityIntent);
+                    }
                 } catch (Exception balErr) {
                     Log.d(TAG, "Direct startActivity blocked by BAL, FullScreenIntent handles lockscreen: " + balErr.getMessage());
                 }
@@ -657,16 +800,30 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
 
     public static void playEmergencyAlarm(Context context) {
         try {
-            stopEmergencyAlarm(context);
+            if (context != null && globalAppContext == null) {
+                globalAppContext = context.getApplicationContext();
+            }
+            final Context safeCtx = (context != null) ? context : globalAppContext;
+            stopEmergencyAlarm(safeCtx);
+
+            if (emergencyTimeoutRunnable != null) {
+                emergencyTimeoutHandler.removeCallbacks(emergencyTimeoutRunnable);
+            }
+            emergencyTimeoutRunnable = () -> {
+                Log.i(TAG, "🚨 [MeshService] Emergency alarm 25s safety timeout — auto-silencing");
+                stopEmergencyAlarm(safeCtx);
+            };
+            emergencyTimeoutHandler.postDelayed(emergencyTimeoutRunnable, 25000);
+
             Uri alertUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM);
             if (alertUri == null) alertUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
             if (alertUri == null) alertUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
 
             boolean played = false;
             try {
-                if (alertUri != null) {
+                if (alertUri != null && safeCtx != null) {
                     emergencyPlayer = new MediaPlayer();
-                    emergencyPlayer.setDataSource(context, alertUri);
+                    emergencyPlayer.setDataSource(safeCtx, alertUri);
                     emergencyPlayer.setAudioAttributes(
                         new AudioAttributes.Builder()
                             .setUsage(AudioAttributes.USAGE_ALARM)
@@ -682,9 +839,9 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
                 Log.w(TAG, "[MeshService] MediaPlayer fallback to Ringtone: " + me.getMessage());
             }
 
-            if (!played) {
+            if (!played && safeCtx != null) {
                 try {
-                    Ringtone rt = RingtoneManager.getRingtone(context, alertUri != null ? alertUri : Settings.System.DEFAULT_ALARM_ALERT_URI);
+                    Ringtone rt = RingtoneManager.getRingtone(safeCtx, alertUri != null ? alertUri : Settings.System.DEFAULT_ALARM_ALERT_URI);
                     if (rt != null) {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                             rt.setLooping(true);
@@ -701,13 +858,21 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
 
             // Visceral hardware vibration for emergency alerts
             try {
-                Vibrator vib = (Vibrator) context.getSystemService(Context.VIBRATOR_SERVICE);
-                if (vib != null) {
-                    long[] pattern = new long[]{0, 800, 300, 800, 300, 1000};
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        vib.vibrate(VibrationEffect.createWaveform(pattern, 0));
-                    } else {
-                        vib.vibrate(pattern, 0);
+                if (safeCtx != null) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        VibratorManager vm = (VibratorManager) safeCtx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+                        if (vm != null) emergencyVibrator = vm.getDefaultVibrator();
+                    }
+                    if (emergencyVibrator == null) {
+                        emergencyVibrator = (Vibrator) safeCtx.getSystemService(Context.VIBRATOR_SERVICE);
+                    }
+                    if (emergencyVibrator != null && emergencyVibrator.hasVibrator()) {
+                        long[] pattern = new long[]{0, 800, 300, 800, 300, 1000};
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            emergencyVibrator.vibrate(VibrationEffect.createWaveform(pattern, 0));
+                        } else {
+                            emergencyVibrator.vibrate(pattern, 0);
+                        }
                     }
                 }
             } catch (Exception ignored) {}
@@ -717,6 +882,11 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
     }
 
     public static void stopEmergencyAlarm(Context context) {
+        if (context == null) context = globalAppContext;
+        if (emergencyTimeoutRunnable != null) {
+            emergencyTimeoutHandler.removeCallbacks(emergencyTimeoutRunnable);
+            emergencyTimeoutRunnable = null;
+        }
         if (activeScreenLock != null && activeScreenLock.isHeld()) {
             try {
                 activeScreenLock.release();
@@ -736,16 +906,171 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
             } catch (Exception ignored) {}
             emergencyRingtone = null;
         }
-        if (context != null) {
-            try {
-                Vibrator vib = (Vibrator) context.getSystemService(Context.VIBRATOR_SERVICE);
-                if (vib != null) vib.cancel();
-            } catch (Exception ignored) {}
-        }
+        cancelAllVibrations(context);
     }
 
     public static void stopEmergencyAlarm() {
-        stopEmergencyAlarm(null);
+        stopEmergencyAlarm(globalAppContext);
+    }
+
+    public static synchronized void playIncomingCallRingtone(Context context) {
+        if (context != null && globalAppContext == null) {
+            globalAppContext = context.getApplicationContext();
+        }
+        final Context safeCtx = (context != null) ? context : globalAppContext;
+        if (safeCtx == null) return;
+
+        try {
+            stopIncomingCallRingtone(safeCtx);
+            isCallRingingNow = true;
+
+            if (ringtoneTimeoutRunnable != null) {
+                ringtoneTimeoutHandler.removeCallbacks(ringtoneTimeoutRunnable);
+            }
+            ringtoneTimeoutRunnable = () -> {
+                Log.i(TAG, "Incoming call unanswered after 25s — auto-stopping ringtone and vibration");
+                stopIncomingCallRingtone(safeCtx);
+            };
+            ringtoneTimeoutHandler.postDelayed(ringtoneTimeoutRunnable, 25000);
+
+            try {
+                callAudioManager = (AudioManager) safeCtx.getSystemService(Context.AUDIO_SERVICE);
+                if (callAudioManager != null) {
+                    callAudioManager.requestAudioFocus(
+                        null,
+                        AudioManager.STREAM_RING,
+                        AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+                    );
+                }
+            } catch (Exception ignored) {}
+
+            Uri ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+            if (ringtoneUri == null) ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM);
+            if (ringtoneUri == null) ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+
+            boolean played = false;
+            try {
+                if (ringtoneUri != null) {
+                    callRingtonePlayer = new MediaPlayer();
+                    callRingtonePlayer.setDataSource(safeCtx, ringtoneUri);
+                    callRingtonePlayer.setAudioAttributes(
+                        new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build()
+                    );
+                    callRingtonePlayer.setLooping(true);
+                    callRingtonePlayer.prepare();
+                    callRingtonePlayer.start();
+                    played = true;
+                    Log.i(TAG, "📞 [MeshService] Service-level MediaPlayer incoming call ringtone active");
+                }
+            } catch (Exception me) {
+                Log.w(TAG, "[MeshService] MediaPlayer ringtone error: " + me.getMessage());
+            }
+
+            if (!played && ringtoneUri != null) {
+                try {
+                    Ringtone rt = RingtoneManager.getRingtone(safeCtx, ringtoneUri);
+                    if (rt != null) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            rt.setLooping(true);
+                        }
+                        rt.play();
+                        callRingtone = rt;
+                        played = true;
+                        Log.i(TAG, "📞 [MeshService] Service-level RingtoneManager incoming call ringtone active");
+                    }
+                } catch (Exception re) {
+                    Log.w(TAG, "[MeshService] Ringtone fallback error: " + re.getMessage());
+                }
+            }
+
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    VibratorManager vm = (VibratorManager) safeCtx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+                    if (vm != null) callVibrator = vm.getDefaultVibrator();
+                }
+                if (callVibrator == null) {
+                    callVibrator = (Vibrator) safeCtx.getSystemService(Context.VIBRATOR_SERVICE);
+                }
+                if (callVibrator != null && callVibrator.hasVibrator()) {
+                    long[] pattern = new long[]{0, 1000, 1000, 1000};
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        callVibrator.vibrate(VibrationEffect.createWaveform(pattern, 0));
+                    } else {
+                        callVibrator.vibrate(pattern, 0);
+                    }
+                }
+            } catch (Exception ignored) {}
+        } catch (Exception e) {
+            Log.w(TAG, "[MeshService] playIncomingCallRingtone failed: " + e.getMessage());
+        }
+    }
+
+    public static synchronized void stopIncomingCallRingtone(Context context) {
+        if (context == null) context = globalAppContext;
+        isCallRingingNow = false;
+        if (ringtoneTimeoutRunnable != null) {
+            ringtoneTimeoutHandler.removeCallbacks(ringtoneTimeoutRunnable);
+            ringtoneTimeoutRunnable = null;
+        }
+        if (callAudioManager != null) {
+            try {
+                callAudioManager.abandonAudioFocus(null);
+            } catch (Exception ignored) {}
+            callAudioManager = null;
+        }
+        if (callRingtonePlayer != null) {
+            try {
+                if (callRingtonePlayer.isPlaying()) callRingtonePlayer.stop();
+                callRingtonePlayer.release();
+            } catch (Exception ignored) {}
+            callRingtonePlayer = null;
+        }
+        if (callRingtone != null) {
+            try {
+                if (callRingtone.isPlaying()) callRingtone.stop();
+            } catch (Exception ignored) {}
+            callRingtone = null;
+        }
+        cancelAllVibrations(context);
+    }
+
+    public static void stopIncomingCallRingtone() {
+        stopIncomingCallRingtone(globalAppContext);
+    }
+
+    public static synchronized void cancelAllVibrations(Context context) {
+        if (context == null) context = globalAppContext;
+        if (callVibrator != null) {
+            try {
+                callVibrator.cancel();
+            } catch (Exception ignored) {}
+            callVibrator = null;
+        }
+        if (emergencyVibrator != null) {
+            try {
+                emergencyVibrator.cancel();
+            } catch (Exception ignored) {}
+            emergencyVibrator = null;
+        }
+        if (context != null) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    VibratorManager vm = (VibratorManager) context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+                    if (vm != null) {
+                        vm.cancel();
+                        Vibrator defVib = vm.getDefaultVibrator();
+                        if (defVib != null) defVib.cancel();
+                    }
+                }
+                Vibrator vib = (Vibrator) context.getSystemService(Context.VIBRATOR_SERVICE);
+                if (vib != null) {
+                    vib.cancel();
+                }
+            } catch (Exception ignored) {}
+        }
     }
 
     private void createNotificationChannels() {
@@ -762,18 +1087,33 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
             meshChan.setShowBadge(false);
             nm.createNotificationChannel(meshChan);
 
-            NotificationChannel alertChan = new NotificationChannel(
+            NotificationChannel emergChan = new NotificationChannel(
                 CHANNEL_EMERGENCY_ID,
-                "NeerNetra Emergency Calls & Alerts",
-                NotificationManager.IMPORTANCE_HIGH
+                "NeerNetra Emergency Sirens & Alerts",
+                NotificationManager.IMPORTANCE_MAX
             );
-            alertChan.setDescription("High priority lock-screen incoming calls and SOS alerts");
-            alertChan.enableLights(true);
-            alertChan.setLightColor(Color.RED);
-            alertChan.enableVibration(true);
-            alertChan.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
-            alertChan.setBypassDnd(true);
-            nm.createNotificationChannel(alertChan);
+            emergChan.setDescription("Critical life-safety disaster sirens, building collapse, and evacuation alerts");
+            emergChan.enableLights(true);
+            emergChan.setLightColor(Color.RED);
+            emergChan.enableVibration(false);
+            emergChan.setSound(null, null);
+            emergChan.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+            emergChan.setBypassDnd(true);
+            nm.createNotificationChannel(emergChan);
+
+            NotificationChannel callChan = new NotificationChannel(
+                CHANNEL_CALL_ID,
+                "NeerNetra Emergency Calls & Intercom",
+                NotificationManager.IMPORTANCE_MAX
+            );
+            callChan.setDescription("Full-screen lock-screen incoming calls and priority voice alerts");
+            callChan.enableLights(true);
+            callChan.setLightColor(Color.RED);
+            callChan.enableVibration(false);
+            callChan.setSound(null, null);
+            callChan.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+            callChan.setBypassDnd(true);
+            nm.createNotificationChannel(callChan);
 
             NotificationChannel chatChan = new NotificationChannel(
                 CHANNEL_CHAT_ID,
@@ -910,6 +1250,7 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
                 PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
                 if (pm != null) {
                     partialWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "neernetra:MeshForegroundLock");
+                    partialWakeLock.setReferenceCounted(false);
                     partialWakeLock.acquire();
                     Log.i(TAG, "[MeshService] Acquired PARTIAL_WAKE_LOCK for 24/7 mesh monitoring");
                 }
@@ -1151,7 +1492,7 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
     }
 
     private void triggerNativeCollapseAlarm(float peakG, long freeFallMs) {
-        Log.w(TAG, "🚨🚨🚨 [Native Collapse Sentinel] 3-PHASE BUILDING COLLAPSE CONFIRMED! Peak: " + peakG + "g, Freefall: " + freeFallMs + "ms");
+        Log.w(TAG, "🚨 [Native Collapse Sentinel] 3-PHASE COLLAPSE DETECTED! Peak: " + peakG + "g, Freefall: " + freeFallMs + "ms");
 
         Bundle extras = new Bundle();
         extras.putString("title", "🚨 STRUCTURAL COLLAPSE DETECTED");
@@ -1160,7 +1501,7 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
         extras.putFloat("peak_g", peakG);
         extras.putLong("free_fall_ms", freeFallMs);
 
-        // 1. Wake physical phone screen & present incoming emergency alert
+        // 1. Wake screen & notify local user (wakeScreenAndShowNotification owns playEmergencyAlarm — no duplicate call!)
         wakeScreenAndShowNotification(
             this,
             "🚨 STRUCTURAL COLLAPSE DETECTED",
@@ -1169,23 +1510,12 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
             extras
         );
 
-        // 2. Play continuous emergency siren
-        playEmergencyAlarm(this);
+        // 2. Broadcast valid t=13 COLLAPSE_REPORT over dual-role BLE + Wi-Fi mesh & evaluate 3+ / 1/3rd quorum locally
+        NeerNetraNativeMeshManager mesh = NeerNetraNativeMeshManager.getInstance(this);
+        mesh.reportLocalCollapse(peakG, freeFallMs, "", 0, false, false);
 
-        // 3. Immediately broadcast raw BLE collapse packet to all neighboring mesh nodes
-        try {
-            JSONObject obj = new JSONObject();
-            obj.put("type", "SOS");
-            obj.put("sos_type", "COLLAPSE");
-            obj.put("notes", "NATIVE SENSOR AUTONOMOUS COLLAPSE: Peak " + String.format(Locale.US, "%.1f", peakG) + "g, 8s rubble stillness.");
-            obj.put("timestamp", System.currentTimeMillis());
-            String jsonStr = obj.toString();
-            String b64 = android.util.Base64.encodeToString(jsonStr.getBytes(StandardCharsets.UTF_8), android.util.Base64.NO_WRAP);
-            NeerNetraNativeMeshManager.getInstance(this).notifyAllClients(b64);
-            Log.i(TAG, "[Native Collapse Sentinel] Broadcasted BLE collapse SOS packet to mesh");
-        } catch (Exception e) {
-            Log.e(TAG, "[Native Collapse Sentinel] Failed to broadcast BLE SOS: " + e.getMessage());
-        }
+        // 3. Direct background HTTP POST to web backend so admin portal receives event even when RN app is closed
+        postNativeSensorEventToBackend("/api/collapse/report", true, peakG, freeFallMs);
 
         // 4. Notify React Native if context is alive
         NeerNetraGattModule.notifyNativeCollapseEvent(peakG, freeFallMs);
@@ -1195,31 +1525,124 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
         // Cooldown: prevent duplicate triggers within 180s (3 minutes)
         if (now - lastLandslideTriggerTime < 180000) return;
 
-        // If phone is experiencing rotational angular velocity (gyro omega >= 0.20 rad/s),
-        // it means a human is actively handling, rotating, or walking with the phone.
-        // True sub-surface seismic harmonic tremors only occur when the phone is stationary on ground/furniture.
-        if (isGyroscopeAvailable && lastGyroOmega >= 0.20f) {
+        // Relax gyro cutoff to 0.80 rad/s so subtle ground seismic vibrations do not reset the timer
+        if (isGyroscopeAvailable && lastGyroOmega >= 0.80f) {
             landslideTremorStartTime = 0;
+            lastLandslideSampleTime = 0;
             return;
         }
 
         float delta = Math.abs(vm - 1.0f);
         if (delta >= LANDSLIDE_MIN_TREMOR_G && delta <= LANDSLIDE_MAX_TREMOR_G) {
-            if (landslideTremorStartTime == 0) {
+            if (landslideTremorStartTime == 0 || (lastLandslideSampleTime > 0 && now - lastLandslideSampleTime > 2500)) {
                 landslideTremorStartTime = now;
-            } else if (now - landslideTremorStartTime >= LANDSLIDE_DURATION_MS) {
+            }
+            lastLandslideSampleTime = now;
+            if (now - landslideTremorStartTime >= LANDSLIDE_DURATION_MS) {
                 landslideTremorStartTime = 0;
+                lastLandslideSampleTime = 0;
                 lastLandslideTriggerTime = now;
-                Log.i(TAG, "📡 [Native Landslide Sentinel] Single-device tremor detected (delta=" + delta + "g, duration=30s). Dispatching telemetry to 1/3rd quorum consensus pipeline without sounding local alarm.");
-                // Dispatch telemetry to the 1/3rd sector quorum pipeline (never trigger local alarm/siren on 1 phone!)
+                Log.i(TAG, "📡 [Native Landslide Sentinel] 30s sustained tremor detected (delta=" + delta + "g). Broadcasting t=12 & posting to 1/3rd quorum pipeline!");
+                // Broadcast t=12 TREMOR_REPORT over mesh & evaluate offline 1/3rd quorum
+                NeerNetraNativeMeshManager.getInstance(this).reportLocalTremor(delta, LANDSLIDE_DURATION_MS, "", 0, false, false);
+                // Direct background HTTP POST so admin portal + online quorum count even when RN app is closed
+                postNativeSensorEventToBackend("/api/landslide/report", false, delta, LANDSLIDE_DURATION_MS);
                 NeerNetraGattModule.notifyNativeLandslideEvent(delta, LANDSLIDE_DURATION_MS);
             }
-        } else {
-            if (delta > 0.45f) {
-                // Large movement (human walking/handling phone), reset tremor timer
-                landslideTremorStartTime = 0;
-            }
+        } else if (delta > 0.55f) {
+            // Large human handling / walking resets tremor accumulation
+            landslideTremorStartTime = 0;
+            lastLandslideSampleTime = 0;
+        } else if (landslideTremorStartTime > 0 && lastLandslideSampleTime > 0 && (now - lastLandslideSampleTime > 2500)) {
+            // True quiet period exceeded 2.5s
+            landslideTremorStartTime = 0;
+            lastLandslideSampleTime = 0;
         }
+    }
+
+    private void postNativeSensorEventToBackend(String path, boolean isCollapse, double metricValue, long durationMs) {
+        backgroundHttpExecutor.execute(() -> {
+            try {
+                NeerNetraNativeMeshManager mesh = NeerNetraNativeMeshManager.getInstance(this);
+                String nodeId = NeerNetraNativeMeshManager.getOrCreateLocalNodeId(this);
+                double[] loc = mesh.getLocalLocation();
+                double lat = loc[2] > 0.5 ? loc[0] : 27.6015;
+                double lng = loc[2] > 0.5 ? loc[1] : 77.5975;
+                String sectorId = NeerNetraNativeMeshManager.deriveSectorId(lat, lng, "");
+                int activeNodes = mesh.countNearbyActiveNodes(lat, lng, isCollapse ? 1500.0 : 2500.0);
+
+                JSONObject body = new JSONObject();
+                body.put("device_id", nodeId);
+                body.put("lat", lat);
+                body.put("lng", lng);
+                body.put("sector_id", sectorId);
+                body.put("active_sector_nodes", activeNodes);
+                body.put("total_active_phones", activeNodes);
+                body.put("timestamp", System.currentTimeMillis());
+                if (isCollapse) {
+                    body.put("peak_g", metricValue);
+                    body.put("free_fall_ms", durationMs);
+                    body.put("source", "native_background_service");
+                } else {
+                    body.put("tremor_g", metricValue);
+                    body.put("duration_ms", durationMs);
+                    body.put("source", "native_background_service");
+                }
+                String payload = body.toString();
+
+                List<String> bases = new ArrayList<>();
+                String custom = mesh.getBackendGatewayUrl();
+                if (custom != null && !custom.isEmpty()) bases.add(custom.replaceAll("/+$", ""));
+                bases.add("http://192.168.31.205:3000");
+                bases.add("http://127.0.0.1:3000");
+                bases.add("https://data-sih.vercel.app");
+                bases.add("https://data-sih-three.vercel.app");
+
+                for (String base : bases) {
+                    HttpURLConnection conn = null;
+                    try {
+                        URL url = new URL(base + path);
+                        conn = (HttpURLConnection) url.openConnection();
+                        conn.setRequestMethod("POST");
+                        conn.setConnectTimeout(2500);
+                        conn.setReadTimeout(3500);
+                        conn.setDoOutput(true);
+                        conn.setRequestProperty("Content-Type", "application/json");
+                        try (java.io.OutputStream os = conn.getOutputStream()) {
+                            os.write(payload.getBytes(StandardCharsets.UTF_8));
+                            os.flush();
+                        }
+                        int code = conn.getResponseCode();
+                        if (code >= 200 && code < 300) {
+                            BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream()));
+                            StringBuilder sb = new StringBuilder();
+                            String line;
+                            while ((line = br.readLine()) != null) sb.append(line);
+                            br.close();
+                            JSONObject resp = new JSONObject(sb.toString());
+                            if (resp.optBoolean("quorum_reached", false) || resp.optBoolean("is_confirmed", false)) {
+                                String alertType = isCollapse ? "COLLAPSE" : "LANDSLIDE";
+                                int affected = resp.optInt("affected_count", resp.optInt("tremor_device_count", 3));
+                                int total = resp.optInt("total_active_phones", activeNodes);
+                                int thr = resp.optInt("quorum_threshold", isCollapse ? 3 : 2);
+                                mesh.broadcastQuorumAlert(
+                                    alertType, lat, lng, isCollapse ? 1500.0 : 2500.0, sectorId, affected, total, thr,
+                                    "🚨 " + alertType + " CONFIRMED (" + affected + "/" + total + " NODES)",
+                                    "Backend quorum reached in " + sectorId + " — EVACUATE IMMEDIATELY!"
+                                );
+                            }
+                            Log.i(TAG, "[NativeSensorHTTP] Posted " + path + " to " + base + " HTTP " + code);
+                            break;
+                        }
+                    } catch (Exception ignored) {
+                    } finally {
+                        if (conn != null) conn.disconnect();
+                    }
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "[NativeSensorHTTP] error: " + e.getMessage());
+            }
+        });
     }
 
     private void triggerNativeLandslideAlarm() {
@@ -1301,12 +1724,15 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
     private void pollSirenEndpoints() {
         boolean activeSirenFound = false;
 
-        // 1. Try local Wi-Fi / ADB Reverse endpoints (port 3000)
-        String[] localUrls = new String[]{
-            "http://127.0.0.1:3000/api/mobile/siren-dispatch",
-            "http://localhost:3000/api/mobile/siren-dispatch",
-            "http://192.168.0.185:3000/api/mobile/siren-dispatch"
-        };
+        // 1. Try custom gateway + local Wi-Fi / ADB Reverse endpoints (port 3000)
+        List<String> localUrls = new ArrayList<>();
+        String customGw = NeerNetraNativeMeshManager.getInstance(this).getBackendGatewayUrl();
+        if (customGw != null && !customGw.isEmpty()) {
+            localUrls.add(customGw.replaceAll("/+$", "") + "/api/mobile/siren-dispatch");
+        }
+        localUrls.add("http://127.0.0.1:3000/api/mobile/siren-dispatch");
+        localUrls.add("http://localhost:3000/api/mobile/siren-dispatch");
+        localUrls.add("http://192.168.31.205:3000/api/mobile/siren-dispatch");
 
         for (String localUrl : localUrls) {
             HttpURLConnection conn = null;
@@ -1346,7 +1772,7 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
                             String msg = latest.optString("emergency_message", "EMERGENCY CIVIL DEFENSE ALARM ACTIVATED! Evacuate immediately uphill!");
 
                             if (!dispatchedAt.isEmpty() && isTimestampRecent(dispatchedAt, 10 * 60 * 1000L)) {
-                                if (!dispatchedAt.equals(lastSilencedSirenTimestamp)) {
+                                if (!dispatchedAt.equals(lastSilencedSirenTimestamp) && !silencedSirenIds.contains(dispatchedAt)) {
                                     activeSirenFound = true;
                                     if (!dispatchedAt.equals(lastHandledSirenTimestamp) || !isNativeSirenSounding) {
                                         lastHandledSirenTimestamp = dispatchedAt;
@@ -1368,10 +1794,10 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
 
         if (activeSirenFound) return;
 
-        // 2. Online Cellular / Internet Supabase Cloud REST API
+        // 2. Online Cellular / Internet Supabase Cloud REST API (limit=10 so one sector's HALTED_SIREN never masks another sector's ACTIVE_SIREN!)
         HttpURLConnection supaConn = null;
         try {
-            URL url = new URL(SUPABASE_REST_URL + "/sos_alerts?device_id=eq.ADMIN_SIREN_DISPATCH&order=created_at.desc&limit=1");
+            URL url = new URL(SUPABASE_REST_URL + "/sos_alerts?device_id=eq.ADMIN_SIREN_DISPATCH&order=created_at.desc&limit=10");
             supaConn = (HttpURLConnection) url.openConnection();
             supaConn.setRequestMethod("GET");
             supaConn.setConnectTimeout(2500);
@@ -1391,42 +1817,40 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
                 br.close();
 
                 JSONArray arr = new JSONArray(sb.toString());
-                if (arr.length() > 0) {
-                    JSONObject latest = arr.getJSONObject(0);
-                    String status = latest.optString("status", "");
-                    String createdAt = latest.optString("created_at", "");
+                java.util.Set<String> resolvedZones = new java.util.HashSet<>();
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject row = arr.getJSONObject(i);
+                    String status = row.optString("status", "");
+                    String createdAt = row.optString("created_at", "");
+                    if (createdAt.isEmpty() || !isTimestampRecent(createdAt, 10 * 60 * 1000L)) continue;
+
+                    String zoneName = "Emergency Zone";
+                    String zoneId = "universal";
+                    String msg = "EMERGENCY CIVIL DEFENSE ALARM ACTIVATED! Evacuate immediately uphill!";
+                    String notesStr = row.optString("notes", "");
+                    if (!notesStr.isEmpty()) {
+                        try {
+                            JSONObject nObj = new JSONObject(notesStr);
+                            zoneName = nObj.optString("zone_name", zoneName);
+                            zoneId = nObj.optString("zone_id", zoneId);
+                            msg = nObj.optString("message", msg);
+                        } catch (Exception ignored) {}
+                    }
+
+                    // Only inspect the newest record per zone_id
+                    if (resolvedZones.contains(zoneId)) continue;
+                    resolvedZones.add(zoneId);
 
                     if ("ACTIVE_SIREN".equalsIgnoreCase(status) || "ACTIVE".equalsIgnoreCase(status)) {
-                        if (!createdAt.isEmpty() && isTimestampRecent(createdAt, 10 * 60 * 1000L)) {
-                            if (!createdAt.equals(lastSilencedSirenTimestamp)) {
-                                activeSirenFound = true;
-                                if (!createdAt.equals(lastHandledSirenTimestamp) || !isNativeSirenSounding) {
-                                    String zoneName = "Emergency Zone";
-                                    String zoneId = "universal";
-                                    String msg = "EMERGENCY CIVIL DEFENSE ALARM ACTIVATED! Evacuate immediately uphill!";
-
-                                    String notesStr = latest.optString("notes", "");
-                                    if (!notesStr.isEmpty()) {
-                                        try {
-                                            JSONObject nObj = new JSONObject(notesStr);
-                                            zoneName = nObj.optString("zone_name", zoneName);
-                                            zoneId = nObj.optString("zone_id", zoneId);
-                                            msg = nObj.optString("message", msg);
-                                        } catch (Exception ignored) {}
-                                    }
-
-                                    lastHandledSirenTimestamp = createdAt;
-                                    isNativeSirenSounding = true;
-                                    Log.i(TAG, "🚨 [Native Siren Poller] Triggering alert from Supabase Cloud: " + zoneName);
-                                    triggerNativeEmergencySiren(zoneName, msg, zoneId, createdAt);
-                                }
+                        if (!createdAt.equals(lastSilencedSirenTimestamp) && !silencedSirenIds.contains(createdAt)) {
+                            activeSirenFound = true;
+                            if (!createdAt.equals(lastHandledSirenTimestamp) || !isNativeSirenSounding) {
+                                lastHandledSirenTimestamp = createdAt;
+                                isNativeSirenSounding = true;
+                                Log.i(TAG, "🚨 [Native Siren Poller] Triggering alert from Supabase Cloud zone=" + zoneId + " (" + zoneName + ")");
+                                triggerNativeEmergencySiren(zoneName, msg, zoneId, createdAt);
                             }
-                        }
-                    } else if ("HALTED_SIREN".equalsIgnoreCase(status) || "SILENCED".equalsIgnoreCase(status)) {
-                        if (isNativeSirenSounding) {
-                            Log.i(TAG, "🚨 [Native Siren Poller] Siren halted via Supabase status=" + status);
-                            isNativeSirenSounding = false;
-                            stopEmergencyAlarm();
+                            break;
                         }
                     }
                 }
@@ -1439,15 +1863,57 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
             if (supaConn != null) supaConn.disconnect();
         }
 
-        // 3. If neither local nor Supabase reports an active siren, cease alarm if sounding
+        // 3. If neither local nor Supabase reports any active siren, cease alarm if sounding
         if (!activeSirenFound && isNativeSirenSounding) {
             isNativeSirenSounding = false;
-            stopEmergencyAlarm();
+            try {
+                NeerNetraNativeMeshManager.getInstance(this).setZoneDisasterActive(false, "");
+            } catch (Exception ignored) {}
+            stopEmergencyAlarm(this);
+            stopIncomingCallRingtone(this);
+            cancelAllVibrations(this);
+        }
+    }
+
+    private void registerDtnNetworkCallback() {
+        try {
+            connectivityManager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (connectivityManager == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return;
+            dtnNetworkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    NetworkCapabilities caps = connectivityManager.getNetworkCapabilities(network);
+                    boolean validated = caps != null
+                            && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                            && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                    NeerNetraNativeMeshManager.getInstance(NeerNetraMeshService.this).setInternetValidated(validated);
+                }
+
+                @Override
+                public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                    boolean validated = caps != null
+                            && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                            && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                    NeerNetraNativeMeshManager.getInstance(NeerNetraMeshService.this).setInternetValidated(validated);
+                }
+
+                @Override
+                public void onLost(Network network) {
+                    NeerNetraNativeMeshManager.getInstance(NeerNetraMeshService.this).setInternetValidated(false);
+                }
+            };
+            connectivityManager.registerDefaultNetworkCallback(dtnNetworkCallback);
+            Log.i(TAG, "[MeshService] Registered 24/7 DTN ConnectivityManager.NetworkCallback");
+        } catch (Exception e) {
+            Log.w(TAG, "[MeshService] registerDtnNetworkCallback error: " + e.getMessage());
         }
     }
 
     private void triggerNativeEmergencySiren(String zoneName, String message, String zoneId, String timestamp) {
         Log.w(TAG, "🚨🚨🚨 [MeshService Native Siren] ACTIVATED! Zone=" + zoneName + " | Msg=" + message);
+        try {
+            NeerNetraNativeMeshManager.getInstance(this).setZoneDisasterActive(true, "ACTIVE_SIREN_" + (zoneId != null ? zoneId : "ZONE"));
+        } catch (Exception ignored) {}
         Bundle extras = new Bundle();
         extras.putString("title", "🚨 CIVIL DEFENSE EMERGENCY SIREN");
         extras.putString("message", zoneName + ": " + message);
@@ -1455,6 +1921,7 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
         extras.putString("zone_id", zoneId);
         extras.putString("dispatched_at", timestamp);
 
+        // wakeScreenAndShowNotification already triggers playEmergencyAlarm(this) for SIREN
         wakeScreenAndShowNotification(
             this,
             "🚨 CIVIL DEFENSE EMERGENCY SIREN",
@@ -1462,7 +1929,6 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
             "SIREN",
             extras
         );
-        playEmergencyAlarm(this);
     }
 
     private static boolean isTimestampRecent(String isoTimestamp, long maxAgeMs) {

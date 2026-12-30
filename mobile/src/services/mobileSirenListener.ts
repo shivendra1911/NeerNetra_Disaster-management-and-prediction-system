@@ -3,6 +3,7 @@ import * as Speech from 'expo-speech';
 import * as Notifications from 'expo-notifications';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { getLastKnownLocation } from './locationTracker';
+import { cancelAllVibrations } from './gattServerBridge';
 
 const SUPABASE_REST_URL = 'https://nratutjgjodkbysxyxem.supabase.co/rest/v1';
 const SUPABASE_ANON_KEY = 'sb_publishable_sqCaR-QnTPSE2PVW3FmCtg_AKwBWJpN';
@@ -250,11 +251,12 @@ class MobileSirenListener {
     try {
       // 1. Check Web Portal Command Siren Dispatches directly (/api/mobile/siren-dispatch)
       const webPortalUrls = [
-        'http://192.168.0.185:3000',
+        'http://192.168.31.205:3000',
         'http://127.0.0.1:3000',
         'http://localhost:3000',
         'http://10.0.2.2:3000',
         'https://data-sih.vercel.app',
+        'https://data-sih-three.vercel.app',
       ];
       for (const base of webPortalUrls) {
         try {
@@ -302,8 +304,8 @@ class MobileSirenListener {
 
       // 2. Check local/portal Landslide 1/3rd Quorum Broadcast Directives
       const landslideUrls = [
-        'http://192.168.0.185:3000',
-        'http://192.168.0.185:8000',
+        'http://192.168.31.205:3000',
+        'http://192.168.31.205:8000',
         'http://127.0.0.1:3000',
         'http://127.0.0.1:8000',
         'http://localhost:3000',
@@ -311,6 +313,7 @@ class MobileSirenListener {
         'http://10.0.2.2:3000',
         'http://10.0.2.2:8000',
         'https://data-sih.vercel.app',
+        'https://data-sih-three.vercel.app',
       ];
       for (const base of landslideUrls) {
         try {
@@ -342,8 +345,8 @@ class MobileSirenListener {
 
       // 3. Check local/portal Structural Collapse Quorum Directives
       const collapseUrls = [
-        'http://192.168.0.185:3000',
-        'http://192.168.0.185:8000',
+        'http://192.168.31.205:3000',
+        'http://192.168.31.205:8000',
         'http://127.0.0.1:3000',
         'http://127.0.0.1:8000',
         'http://localhost:3000',
@@ -351,6 +354,7 @@ class MobileSirenListener {
         'http://10.0.2.2:3000',
         'http://10.0.2.2:8000',
         'https://data-sih.vercel.app',
+        'https://data-sih-three.vercel.app',
       ];
       for (const base of collapseUrls) {
         try {
@@ -495,6 +499,9 @@ class MobileSirenListener {
 
     try {
       Vibration.vibrate([0, 1000, 400, 1000, 400, 1500], true);
+      setTimeout(() => {
+        try { Vibration.cancel(); } catch {}
+      }, 15000);
     } catch {}
 
     const speakAlert = () => {
@@ -557,6 +564,7 @@ class MobileSirenListener {
 
     try {
       Vibration.cancel();
+      cancelAllVibrations().catch(() => {});
     } catch {}
 
     if (this.speechInterval) {

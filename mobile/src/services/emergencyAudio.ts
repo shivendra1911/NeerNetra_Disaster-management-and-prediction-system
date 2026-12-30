@@ -14,6 +14,7 @@
  */
 
 import { Vibration, Platform, Alert } from 'react-native';
+import { cancelAllVibrations } from './gattServerBridge';
 
 // SOS vibration pattern: 3 short, 3 long, 3 short (morse SOS)
 // Format: [wait, vibrate, wait, vibrate, ...]
@@ -47,9 +48,9 @@ export const playEmergencyAlert = async (): Promise<void> => {
     // Start repeating SOS vibration pattern
     Vibration.vibrate(SOS_PATTERN, true); // true = repeat
 
-    // Auto-stop after 30 seconds
+    // Auto-stop after 15 seconds
     if (_stopTimer) clearTimeout(_stopTimer);
-    _stopTimer = setTimeout(() => stopEmergencyAlert(), 30000);
+    _stopTimer = setTimeout(() => stopEmergencyAlert(), 15000);
 
     console.log('[EmergencyAudio] 🚨 SOS vibration + alarm notification active');
   } catch (err) {
@@ -64,7 +65,10 @@ export const playEmergencyAlert = async (): Promise<void> => {
 export const stopEmergencyAlert = (): void => {
   _isPlaying = false;
 
-  Vibration.cancel();
+  try {
+    Vibration.cancel();
+    cancelAllVibrations().catch(() => {});
+  } catch {}
 
   if (_vibrationInterval) {
     clearInterval(_vibrationInterval);

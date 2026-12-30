@@ -1,5 +1,7 @@
 import { Barometer } from 'expo-sensors';
 import { getHardwareSensorStatus, subscribeToNativeStorm } from './gattServerBridge';
+import { meshManager } from './bluetoothMesh';
+import { getCurrentDeviceLocation } from './locationService';
 
 export type StormAlertSeverity = 'NORMAL' | 'SQUALL_WARNING' | 'CLOUDBURST_CRITICAL';
 
@@ -179,6 +181,44 @@ class BarometerStormDetector {
       if (this.callbacks.onStormAlert) {
         this.callbacks.onStormAlert(alert);
       }
+
+      // Transmit squall/cloudburst alert to Central Cloud Admin Portal and BLE Mesh
+      getCurrentDeviceLocation().then((loc) => {
+        const payload = {
+          device_uuid: meshManager.getMyDeviceId(),
+          lat: loc.lat,
+          lng: loc.lng,
+          severity,
+          pressure_delta_hpa: deltaP,
+          current_pressure_hpa: currentHpa,
+          baseline_pressure_hpa: maxHistoric,
+          timestamp: new Date().toISOString(),
+          notes: alert.message,
+        };
+        for (const cloudUrl of ['https://data-sih-three.vercel.app', 'https://data-sih.vercel.app']) {
+          try {
+            const controller = new AbortController();
+            const tId = setTimeout(() => controller.abort(), 5000);
+            fetch(`${cloudUrl}/api/storm/report`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload),
+              signal: controller.signal,
+            }).then(() => clearTimeout(tId)).catch(() => {});
+          } catch {}
+        }
+
+        meshManager.broadcastMultiHopSOS({
+          device_uuid: meshManager.getMyDeviceId(),
+          lat: loc.lat,
+          lng: loc.lng,
+          status: 'SOS',
+          sos_type: 'SURGE_FLOOD' as any,
+          notes: alert.message,
+          is_mesh_relayed: true,
+          timestamp: new Date().toISOString(),
+        }).catch(() => {});
+      }).catch(() => {});
     }
   }
 

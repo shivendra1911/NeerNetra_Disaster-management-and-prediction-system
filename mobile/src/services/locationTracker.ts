@@ -2,9 +2,10 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Location from 'expo-location';
 import { LocationSyncPayload } from '../types';
 import { getDeviceModelName, sendHighFrequencyTelemetry } from './api';
+import { setNativeLocalLocation } from './gattServerBridge';
 
 const LAST_KNOWN_LOCATION_KEY = '@neernetra_last_known_location_v1';
-const BASE_URL = process.env.EXPO_PUBLIC_API_URL || 'http://localhost:8000';
+const BASE_URL = process.env.EXPO_PUBLIC_API_URL || 'https://data-sih.vercel.app';
 
 let locationIntervalTimer: any = null;
 
@@ -59,19 +60,21 @@ export const syncCurrentLocationToBackend = async (deviceUuid: string, zoneId: s
       zone_id: zoneId,
     };
 
-    // Save locally as last known location
+    // Save locally as last known location + keep native 24/7 DTN & quorum engine GPS fresh!
     await saveLastKnownLocation(payload);
+    setNativeLocalLocation(lat, lng).catch(() => {});
 
     // Parallel push to Supabase Cloud and local/cloud web endpoints
     const SUPABASE_REST_URL = 'https://nratutjgjodkbysxyxem.supabase.co/rest/v1';
     const SUPABASE_ANON_KEY = 'sb_publishable_sqCaR-QnTPSE2PVW3FmCtg_AKwBWJpN';
 
     const syncEndpoints = [
-      'http://192.168.0.185:3000/api/location/sync',
+      'http://192.168.31.205:3000/api/location/sync',
       'http://127.0.0.1:3000/api/location/sync',
       'http://localhost:3000/api/location/sync',
       'http://10.0.2.2:3000/api/location/sync',
       'https://data-sih.vercel.app/api/location/sync',
+      'https://data-sih-three.vercel.app/api/location/sync',
       `${BASE_URL}/api/location/sync`,
     ];
 
@@ -111,7 +114,8 @@ export const syncCurrentLocationToBackend = async (deviceUuid: string, zoneId: s
         for (const url of syncEndpoints) {
           try {
             const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), 1200);
+            const isCloud = url.startsWith('https://');
+            const timeoutId = setTimeout(() => controller.abort(), isCloud ? 3500 : 1200);
             const response = await fetch(url, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },

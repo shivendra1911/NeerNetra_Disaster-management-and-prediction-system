@@ -10,7 +10,9 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.media.AudioAttributes;
+import android.media.AudioManager;
 import android.media.MediaPlayer;
+import android.media.Ringtone;
 import android.media.RingtoneManager;
 import android.net.Uri;
 import android.os.Build;
@@ -24,6 +26,7 @@ import android.os.VibratorManager;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
@@ -47,6 +50,9 @@ public class IncomingCallActivity extends Activity {
 
 
     private MediaPlayer ringtonePlayer;
+    private Ringtone ringtoneFallback;
+    private AudioManager audioManager;
+    private PowerManager.WakeLock callWakeLock;
     private Vibrator vibrator;
     private Handler autoTimeoutHandler;
     private Runnable autoTimeoutRunnable;
@@ -56,12 +62,23 @@ public class IncomingCallActivity extends Activity {
     private String callerId = "";
     private boolean isGroupCall = false;
     private String emergencyType = "CALL_REQ";
+    private boolean isAnswered = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
         setupWindowFlags();
+
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                callWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "neernetra:IncomingCallLock");
+                callWakeLock.acquire(45000);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Could not acquire callWakeLock: " + e.getMessage());
+        }
 
         Intent intent = getIntent();
         if (intent != null) {
@@ -94,30 +111,32 @@ public class IncomingCallActivity extends Activity {
         View callView = buildCallInterface();
         setContentView(callView);
 
-        startRinging();
+        // Single-owner ringer: only start local ringtone if NeerNetraMeshService isn't already ringing
+        if (!NeerNetraMeshService.isCallRinging()) {
+            startRinging();
+        }
 
         autoTimeoutHandler = new Handler(Looper.getMainLooper());
         autoTimeoutRunnable = () -> {
-            Log.i(TAG, "Incoming call unanswered after 45s, auto-dismissing");
+            Log.i(TAG, "Incoming call unanswered after 25s, auto-dismissing");
             dismissCall();
         };
-        autoTimeoutHandler.postDelayed(autoTimeoutRunnable, 45000);
+        autoTimeoutHandler.postDelayed(autoTimeoutRunnable, 25000);
     }
 
     private void setupWindowFlags() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true);
             setTurnScreenOn(true);
-        } else {
-            //noinspection deprecation
-            getWindow().addFlags(
-                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
-                WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD |
-                WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
-            );
         }
-
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        //noinspection deprecation
+        getWindow().addFlags(
+            WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
+            WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD |
+            WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON |
+            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON |
+            WindowManager.LayoutParams.FLAG_ALLOW_LOCK_WHILE_SCREEN_ON
+        );
 
         View decorView = getWindow().getDecorView();
         decorView.setSystemUiVisibility(
@@ -372,7 +391,20 @@ public class IncomingCallActivity extends Activity {
 
     private void startRinging() {
         try {
-            Uri ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+            audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            if (audioManager != null) {
+                audioManager.requestAudioFocus(
+                    null,
+                    AudioManager.STREAM_RING,
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+                );
+            }
+        } catch (Exception ignored) {}
+
+        boolean playerStarted = false;
+        Uri ringtoneUri = null;
+        try {
+            ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
             if (ringtoneUri == null) {
                 ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM);
             }
@@ -380,19 +412,36 @@ public class IncomingCallActivity extends Activity {
                 ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
             }
 
-            ringtonePlayer = new MediaPlayer();
-            ringtonePlayer.setDataSource(this, ringtoneUri);
-            ringtonePlayer.setAudioAttributes(
-                new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                    .build()
-            );
-            ringtonePlayer.setLooping(true);
-            ringtonePlayer.prepare();
-            ringtonePlayer.start();
+            if (ringtoneUri != null) {
+                ringtonePlayer = new MediaPlayer();
+                ringtonePlayer.setDataSource(this, ringtoneUri);
+                ringtonePlayer.setAudioAttributes(
+                    new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                );
+                ringtonePlayer.setLooping(true);
+                ringtonePlayer.prepare();
+                ringtonePlayer.start();
+                playerStarted = true;
+            }
         } catch (Exception e) {
-            Log.w(TAG, "Could not start looping ringtone: " + e.getMessage());
+            Log.w(TAG, "MediaPlayer failed for ringtone: " + e.getMessage());
+        }
+
+        if (!playerStarted && ringtoneUri != null) {
+            try {
+                ringtoneFallback = RingtoneManager.getRingtone(this, ringtoneUri);
+                if (ringtoneFallback != null) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        ringtoneFallback.setLooping(true);
+                    }
+                    ringtoneFallback.play();
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "Ringtone fallback failed: " + e.getMessage());
+            }
         }
 
         try {
@@ -423,6 +472,20 @@ public class IncomingCallActivity extends Activity {
             autoTimeoutHandler.removeCallbacks(autoTimeoutRunnable);
         }
 
+        if (callWakeLock != null && callWakeLock.isHeld()) {
+            try {
+                callWakeLock.release();
+            } catch (Exception ignored) {}
+            callWakeLock = null;
+        }
+
+        if (audioManager != null) {
+            try {
+                audioManager.abandonAudioFocus(null);
+            } catch (Exception ignored) {}
+            audioManager = null;
+        }
+
         if (ringtonePlayer != null) {
             try {
                 if (ringtonePlayer.isPlaying()) {
@@ -433,16 +496,33 @@ public class IncomingCallActivity extends Activity {
             ringtonePlayer = null;
         }
 
+        if (ringtoneFallback != null) {
+            try {
+                if (ringtoneFallback.isPlaying()) {
+                    ringtoneFallback.stop();
+                }
+            } catch (Exception ignored) {}
+            ringtoneFallback = null;
+        }
+
         if (vibrator != null) {
             try {
                 vibrator.cancel();
             } catch (Exception ignored) {}
             vibrator = null;
         }
+
+        NeerNetraMeshService.stopIncomingCallRingtone(this);
+        NeerNetraMeshService.cancelAllVibrations(this);
     }
 
     private void answerCall() {
+        isAnswered = true;
+        if (autoTimeoutHandler != null && autoTimeoutRunnable != null) {
+            autoTimeoutHandler.removeCallbacks(autoTimeoutRunnable);
+        }
         stopRinging();
+        NeerNetraMeshService.markCallAnswered(this);
         if ("CALL_REQ".equalsIgnoreCase(emergencyType) || "GROUP_CALL".equalsIgnoreCase(emergencyType)) {
             NeerNetraConnectionService.answerCall();
         }
@@ -473,23 +553,54 @@ public class IncomingCallActivity extends Activity {
     }
 
     private void dismissCall() {
-        stopRinging();
-        if ("CALL_REQ".equalsIgnoreCase(emergencyType) || "GROUP_CALL".equalsIgnoreCase(emergencyType)) {
-            NeerNetraConnectionService.rejectCall();
+        if (isAnswered) return;
+        if (autoTimeoutHandler != null && autoTimeoutRunnable != null) {
+            autoTimeoutHandler.removeCallbacks(autoTimeoutRunnable);
         }
-        NeerNetraMeshService.stopEmergencyAlarm();
-        try {
-            android.app.NotificationManager nm = (android.app.NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-            if (nm != null) nm.cancel(NeerNetraMeshService.EMERGENCY_NOTIFICATION_ID);
-        } catch (Exception ignored) {}
+        stopRinging();
+        NeerNetraMeshService.clearActiveCallUIAndAudio(this);
         finish();
+    }
+
+    @Override
+    public void onBackPressed() {
+        Log.i(TAG, "Back pressed on incoming call — dismissing call and cancelling vibrations");
+        dismissCall();
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN ||
+            keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
+            keyCode == KeyEvent.KEYCODE_POWER) {
+            Log.i(TAG, "Hardware volume/power key pressed — immediately silencing call and vibrations");
+            stopRinging();
+            return true;
+        }
+        return super.onKeyDown(keyCode, event);
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        if (isFinishing()) {
+            stopRinging();
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        if (isFinishing() || isAnswered) {
+            stopRinging();
+        }
     }
 
     @Override
     protected void onDestroy() {
         stopRinging();
-        if ("CALL_REQ".equalsIgnoreCase(emergencyType) || "GROUP_CALL".equalsIgnoreCase(emergencyType)) {
-            NeerNetraConnectionService.disconnectCall();
+        if (!isAnswered && ("CALL_REQ".equalsIgnoreCase(emergencyType) || "GROUP_CALL".equalsIgnoreCase(emergencyType))) {
+            NeerNetraConnectionService.rejectCall();
         }
         if (dismissReceiver != null) {
             try {

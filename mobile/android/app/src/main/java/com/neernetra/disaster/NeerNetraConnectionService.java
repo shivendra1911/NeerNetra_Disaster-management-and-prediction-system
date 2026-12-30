@@ -30,6 +30,8 @@ public class NeerNetraConnectionService extends ConnectionService {
     private static volatile NeerNetraConnection activeConnection = null;
 
     public static void answerCall() {
+        NeerNetraMeshService.stopIncomingCallRingtone();
+        NeerNetraMeshService.cancelAllVibrations(null);
         if (activeConnection != null) {
             try {
                 activeConnection.setActive();
@@ -41,6 +43,9 @@ public class NeerNetraConnectionService extends ConnectionService {
     }
 
     public static void rejectCall() {
+        NeerNetraMeshService.stopIncomingCallRingtone();
+        NeerNetraMeshService.stopEmergencyAlarm();
+        NeerNetraMeshService.cancelAllVibrations(null);
         if (activeConnection != null) {
             try {
                 activeConnection.setDisconnected(new DisconnectCause(DisconnectCause.REJECTED));
@@ -55,6 +60,9 @@ public class NeerNetraConnectionService extends ConnectionService {
     }
 
     public static void disconnectCall() {
+        NeerNetraMeshService.stopIncomingCallRingtone();
+        NeerNetraMeshService.stopEmergencyAlarm();
+        NeerNetraMeshService.cancelAllVibrations(null);
         if (activeConnection != null) {
             try {
                 activeConnection.setDisconnected(new DisconnectCause(DisconnectCause.LOCAL));
@@ -154,6 +162,14 @@ public class NeerNetraConnectionService extends ConnectionService {
             }
         }
 
+        // Clean up any stale previous connection before registering the new incoming call
+        if (activeConnection != null) {
+            try {
+                activeConnection.setDisconnected(new DisconnectCause(DisconnectCause.CANCELED));
+                activeConnection.destroy();
+            } catch (Exception ignored) {}
+            activeConnection = null;
+        }
         connection.setCallerDisplayName(callerName, TelecomManager.PRESENTATION_ALLOWED);
         connection.setRinging();
         activeConnection = connection;
@@ -186,7 +202,14 @@ public class NeerNetraConnectionService extends ConnectionService {
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK |
                                 Intent.FLAG_ACTIVITY_CLEAR_TOP |
                                 Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS);
-                context.startActivity(intent);
+                if (Build.VERSION.SDK_INT >= 34) {
+                    android.app.ActivityOptions options = android.app.ActivityOptions.makeBasic();
+                    options.setPendingIntentBackgroundActivityStartMode(
+                        android.app.ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED);
+                    context.startActivity(intent, options.toBundle());
+                } else {
+                    context.startActivity(intent);
+                }
             } catch (Exception e) {
                 Log.e(TAG, "Failed to launch IncomingCallActivity from connection: " + e.getMessage(), e);
             }
@@ -196,17 +219,44 @@ public class NeerNetraConnectionService extends ConnectionService {
         public void onShowIncomingCallUi() {
             super.onShowIncomingCallUi();
             Log.i(TAG, "onShowIncomingCallUi triggered by Android OS");
+            try {
+                Bundle extras = request != null ? request.getExtras() : null;
+                Bundle callExtras = extras != null ? extras.getBundle(TelecomManager.EXTRA_INCOMING_CALL_EXTRAS) : null;
+                Bundle src = callExtras != null ? callExtras : extras;
+                String callerName = src != null ? src.getString("caller_name", "Citizen Node") : "Citizen Node";
+                String callerId = src != null ? src.getString("caller_id", "UNKNOWN") : "UNKNOWN";
+                boolean isGroup = src != null && src.getBoolean("is_group_call", false);
+                String emergencyType = src != null ? src.getString("emergency_type", "CALL_REQ") : "CALL_REQ";
+                showIncomingCallUi(callerName, callerId, isGroup, emergencyType);
+            } catch (Exception e) {
+                Log.w(TAG, "Error in onShowIncomingCallUi fallback: " + e.getMessage());
+            }
         }
 
         @Override
         public void onAnswer() {
             Log.i(TAG, "Call answered via Telecom framework");
+            NeerNetraMeshService.stopIncomingCallRingtone(context);
+            NeerNetraMeshService.cancelAllVibrations(context);
             setActive();
         }
 
         @Override
         public void onReject() {
             Log.i(TAG, "Call rejected via Telecom framework");
+            NeerNetraMeshService.stopIncomingCallRingtone(context);
+            NeerNetraMeshService.stopEmergencyAlarm(context);
+            NeerNetraMeshService.cancelAllVibrations(context);
+            if (context != null) {
+                try {
+                    android.app.NotificationManager nm = (android.app.NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+                    if (nm != null) nm.cancel(NeerNetraMeshService.EMERGENCY_NOTIFICATION_ID);
+                } catch (Exception ignored) {}
+                try {
+                    Intent dismissIntent = new Intent(IncomingCallActivity.ACTION_DISMISS_INCOMING_CALL);
+                    context.sendBroadcast(dismissIntent);
+                } catch (Exception ignored) {}
+            }
             setDisconnected(new DisconnectCause(DisconnectCause.REJECTED));
             destroy();
             if (activeConnection == this) {
@@ -217,7 +267,32 @@ public class NeerNetraConnectionService extends ConnectionService {
         @Override
         public void onDisconnect() {
             Log.i(TAG, "Call disconnected via Telecom framework");
+            NeerNetraMeshService.stopIncomingCallRingtone(context);
+            NeerNetraMeshService.stopEmergencyAlarm(context);
+            NeerNetraMeshService.cancelAllVibrations(context);
+            if (context != null) {
+                try {
+                    android.app.NotificationManager nm = (android.app.NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+                    if (nm != null) nm.cancel(NeerNetraMeshService.EMERGENCY_NOTIFICATION_ID);
+                } catch (Exception ignored) {}
+                try {
+                    Intent dismissIntent = new Intent(IncomingCallActivity.ACTION_DISMISS_INCOMING_CALL);
+                    context.sendBroadcast(dismissIntent);
+                } catch (Exception ignored) {}
+            }
             setDisconnected(new DisconnectCause(DisconnectCause.LOCAL));
+            destroy();
+            if (activeConnection == this) {
+                activeConnection = null;
+            }
+        }
+
+        @Override
+        public void onAbort() {
+            Log.i(TAG, "Call aborted via Telecom framework");
+            NeerNetraMeshService.stopIncomingCallRingtone(context);
+            NeerNetraMeshService.cancelAllVibrations(context);
+            setDisconnected(new DisconnectCause(DisconnectCause.CANCELED));
             destroy();
             if (activeConnection == this) {
                 activeConnection = null;

@@ -81,8 +81,11 @@ export async function POST(req: NextRequest) {
   const state = getGlobalState();
   const affectedClusters: string[] = [];
 
-  if (body.reset || body.cluster_id) {
-    const cid = body.cluster_id || "clp_cluster_chm01";
+  if (body.reset) {
+    state.collapseClusters = {};
+    affectedClusters.push("ALL_RESET");
+  } else if (body.cluster_id) {
+    const cid = body.cluster_id;
     delete state.collapseClusters[cid];
     affectedClusters.push(cid);
   }

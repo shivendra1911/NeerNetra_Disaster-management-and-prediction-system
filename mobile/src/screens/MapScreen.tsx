@@ -77,6 +77,28 @@ export const MapScreen: React.FC<MapScreenProps> = ({
     return () => unsubscribe();
   }, []);
 
+  // Live GPS tracking state
+  const [liveCoords, setLiveCoords] = useState<{
+    latitude: number;
+    longitude: number;
+    heading: number | null;
+    accuracy: number | null;
+    speed: number | null;
+  } | null>(null);
+  const liveCoordsRef = useRef<{
+    latitude: number;
+    longitude: number;
+    heading: number | null;
+    accuracy: number | null;
+    speed: number | null;
+  } | null>(null);
+  const [gpsStatus, setGpsStatus] = useState<'ACQUIRING' | 'LOCKED' | 'PERMISSION_DENIED'>('ACQUIRING');
+  const [mapLoaded, setMapLoaded] = useState<boolean>(false);
+
+  // Active coordinates
+  const currentLat = liveCoords?.latitude ?? lastLocation?.lat ?? 27.6015;
+  const currentLng = liveCoords?.longitude ?? lastLocation?.lng ?? 77.5975;
+
   const isOffline = !isCellularConnected || networkMode === 'BLE_MESH' || networkMode === 'OFFLINE_QUEUED';
 
   // Network mode auto-takeover: automatically switch to offline cached tiles when connection drops
@@ -117,28 +139,6 @@ export const MapScreen: React.FC<MapScreenProps> = ({
       s.includes('node_l_2400m')
     );
   };
-
-  // Live GPS tracking state
-  const [liveCoords, setLiveCoords] = useState<{
-    latitude: number;
-    longitude: number;
-    heading: number | null;
-    accuracy: number | null;
-    speed: number | null;
-  } | null>(null);
-  const liveCoordsRef = useRef<{
-    latitude: number;
-    longitude: number;
-    heading: number | null;
-    accuracy: number | null;
-    speed: number | null;
-  } | null>(null);
-  const [gpsStatus, setGpsStatus] = useState<'ACQUIRING' | 'LOCKED' | 'PERMISSION_DENIED'>('ACQUIRING');
-  const [mapLoaded, setMapLoaded] = useState<boolean>(false);
-
-  // Active coordinates
-  const currentLat = liveCoords?.latitude ?? lastLocation?.lat ?? 27.6015;
-  const currentLng = liveCoords?.longitude ?? lastLocation?.lng ?? 77.5975;
 
   // Synchronize mesh peers (including multi-hop relays) onto the offline Leaflet radar
   useEffect(() => {

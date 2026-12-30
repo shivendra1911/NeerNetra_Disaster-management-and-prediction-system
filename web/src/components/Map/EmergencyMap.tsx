@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useState, useRef } from "react";
 import {
   MapContainer,
   TileLayer,
@@ -23,6 +23,7 @@ import {
   EmergencyResponder,
   CollapseCluster,
 } from "@/lib/types";
+import { resolveAreaName } from "@/lib/areaResolver";
 import {
   getSafeRoutesForZone,
   getRespondersForZone,
@@ -51,6 +52,7 @@ import {
   Navigation,
   ShieldCheck,
   Zap,
+  CloudLightning,
   ChevronDown,
   ChevronUp,
 } from "lucide-react";
@@ -453,11 +455,11 @@ const createResponderIcon = (type: string, eta: number) => {
 };
 
 const createCollapseClusterIcon = (cluster: CollapseCluster) => {
-  const isConfirmed = cluster.status === "CONFIRMED_COLLAPSE";
   const count = cluster.trapped_headcount || cluster.reporting_devices?.length || 1;
+  const isConfirmed = cluster.status === "CONFIRMED_COLLAPSE" || count >= 3;
   const badgeBg = isConfirmed ? "#dc2626" : "#d97706";
-  const ringColor = isConfirmed ? "rgba(220, 38, 38, 0.5)" : "rgba(217, 119, 6, 0.4)";
-  const label = isConfirmed ? "QUORUM USAR" : "1 PHONE SHOCK";
+  const ringColor = isConfirmed ? "rgba(220, 38, 38, 0.55)" : "rgba(217, 119, 6, 0.4)";
+  const label = isConfirmed ? "🚨 3+ PHONES DROPPED" : "⚠️ PHONE SHOCK";
 
   return L.divIcon({
     className: "custom-collapse-icon",
@@ -468,52 +470,52 @@ const createCollapseClusterIcon = (cluster: CollapseCluster) => {
           top: 50%;
           left: 50%;
           transform: translate(-50%, -50%);
-          width: 54px;
-          height: 54px;
+          width: ${isConfirmed ? "72px" : "54px"};
+          height: ${isConfirmed ? "72px" : "54px"};
           border-radius: 9999px;
           background: ${ringColor};
-          animation: ping 1.8s cubic-bezier(0, 0, 0.2, 1) infinite;
+          animation: ping 1.5s cubic-bezier(0, 0, 0.2, 1) infinite;
         "></div>
         <div style="
           background: ${badgeBg};
           color: #ffffff;
-          padding: 2px 7px;
+          padding: 3px 8px;
           border-radius: 9999px;
           font-size: 9px;
-          font-weight: 800;
-          box-shadow: 0 4px 10px rgba(0,0,0,0.5);
+          font-weight: 900;
+          box-shadow: 0 4px 14px rgba(0,0,0,0.6);
           border: 1.5px solid #ffffff;
           white-space: nowrap;
           z-index: 2;
           margin-bottom: 2px;
           display: flex;
           align-items: center;
-          gap: 3px;
+          gap: 4px;
         ">
           <span>${isConfirmed ? "🚨" : "⚠️"}</span>
           <span>${label}</span>
-          <span style="background: rgba(0,0,0,0.3); padding: 0 4px; border-radius: 3px; font-family: monospace;">${count}📱</span>
+          <span style="background: rgba(0,0,0,0.35); padding: 1px 5px; border-radius: 4px; font-family: monospace;">${count}📱</span>
         </div>
         <div style="
-          width: 34px;
-          height: 34px;
+          width: 36px;
+          height: 36px;
           background: #111827;
           border: 2px solid #ffffff;
           border-radius: 9999px;
-          box-shadow: 0 0 14px ${badgeBg};
+          box-shadow: 0 0 16px ${badgeBg};
           display: flex;
           align-items: center;
           justify-content: center;
-          font-size: 15px;
+          font-size: 16px;
           z-index: 2;
         ">
           ${isConfirmed ? "🏢" : "⚡"}
         </div>
       </div>
     `,
-    iconSize: [120, 60],
-    iconAnchor: [60, 42],
-    popupAnchor: [0, -40],
+    iconSize: [160, 64],
+    iconAnchor: [80, 44],
+    popupAnchor: [0, -42],
   });
 };
 
@@ -626,6 +628,8 @@ export default function EmergencyMap({
   const [showLandslideSectors, setShowLandslideSectors] = useState<boolean>(true);
   const [landslideSectors, setLandslideSectors] = useState<MapLandslideSector[]>([]);
   const [focusTarget, setFocusTarget] = useState<[number, number] | null>(null);
+  const lastFocusedClusterIdRef = useRef<string | null>(null);
+  const [stormAlerts, setStormAlerts] = useState<any[]>([]);
   const [selectedRouteId, setSelectedRouteId] = useState<string>("");
   const [showTurnGuidance, setShowTurnGuidance] = useState<boolean>(false);
   const [showResponders, setShowResponders] = useState<boolean>(true);
@@ -647,15 +651,43 @@ export default function EmergencyMap({
           const data = await res.json();
           if (isMounted && data?.clusters && Array.isArray(data.clusters)) {
             setLiveCollapseClusters(data.clusters);
+            if (data.clusters.length > 0) {
+              const active = data.clusters.find((c: any) => c.status === "CONFIRMED_COLLAPSE") || data.clusters[0];
+              if (active && lastFocusedClusterIdRef.current !== active.cluster_id) {
+                lastFocusedClusterIdRef.current = active.cluster_id;
+                setFocusTarget([active.centroid_lat, active.centroid_lng]);
+              }
+            }
           }
         }
       } catch {}
     };
     fetchCollapse();
-    const pollInterval = setInterval(fetchCollapse, 3000);
+    const pollInterval = setInterval(fetchCollapse, 2000);
     return () => {
       isMounted = false;
       clearInterval(pollInterval);
+    };
+  }, []);
+
+  useEffect(() => {
+    let isMounted = true;
+    const fetchStorms = async () => {
+      try {
+        const res = await fetch("/api/storm/active-alerts");
+        if (res.ok) {
+          const data = await res.json();
+          if (isMounted && data?.alerts && Array.isArray(data.alerts)) {
+            setStormAlerts(data.alerts);
+          }
+        }
+      } catch {}
+    };
+    fetchStorms();
+    const interval = setInterval(fetchStorms, 3000);
+    return () => {
+      isMounted = false;
+      clearInterval(interval);
     };
   }, []);
 
@@ -781,17 +813,58 @@ export default function EmergencyMap({
           <span>Google Maps Engine • Live PostGIS Telemetry</span>
         </div>
 
-        {liveCollapseClusters.length > 0 && (
+        {liveCollapseClusters.length > 0 && (() => {
+          const confirmed = liveCollapseClusters.find(c => c.status === "CONFIRMED_COLLAPSE" || (c.reporting_devices && c.reporting_devices.length >= 3));
+          const target = confirmed || liveCollapseClusters[0];
+          const targetArea = target.area_name || resolveAreaName(target.centroid_lat, target.centroid_lng);
+          const count = target.trapped_headcount || target.reporting_devices?.length || 1;
+          const isTargetConfirmed = target.status === "CONFIRMED_COLLAPSE" || count >= 3;
+
+          return (
+            <button
+              onClick={() => {
+                setFocusTarget([target.centroid_lat, target.centroid_lng]);
+              }}
+              className={`${
+                isTargetConfirmed ? "bg-red-650 hover:bg-red-500 animate-pulse border-red-300" : "bg-amber-600 hover:bg-amber-500 border-amber-400/50"
+              } backdrop-blur-md border px-3.5 py-1.5 rounded-xl text-[11px] font-black text-white shadow-xl flex items-center gap-1.5 transition cursor-pointer`}
+              title="Focus camera on detected collapse area"
+            >
+              <ShieldAlert className="w-3.5 h-3.5" />
+              <span>
+                {isTargetConfirmed
+                  ? `🚨 3+ PHONES DROPPED IN ${targetArea.toUpperCase()}: DISASTER CONFIRMED • FOCUS`
+                  : `⚠️ ${count}/3 Phones Shock in ${targetArea} • Focus`}
+              </span>
+            </button>
+          );
+        })()}
+
+        {landslideSectors.filter(s => s.status === "CONFIRMED_LANDSLIDE" || s.status === "PENDING_QUORUM").length > 0 && (
           <button
             onClick={() => {
-              const first = liveCollapseClusters[0];
-              setFocusTarget([first.centroid_lat, first.centroid_lng]);
+              const first = landslideSectors.find(s => s.status === "CONFIRMED_LANDSLIDE") || landslideSectors.find(s => s.status === "PENDING_QUORUM")!;
+              setFocusTarget([first.lat, first.lng]);
             }}
-            className="bg-red-600 hover:bg-red-500 backdrop-blur-md border border-red-400/50 px-3 py-1.5 rounded-xl text-[11px] font-extrabold text-white shadow-xl flex items-center gap-1.5 transition cursor-pointer"
-            title="Focus camera on detected collapse sector"
+            className="bg-amber-600 hover:bg-amber-500 backdrop-blur-md border border-amber-400/50 px-3 py-1.5 rounded-xl text-[11px] font-extrabold text-white shadow-xl flex items-center gap-1.5 transition cursor-pointer"
+            title="Focus camera on detected landslide sector"
           >
-            <ShieldAlert className="w-3.5 h-3.5" />
-            <span>{liveCollapseClusters.length} Collapse Cluster(s) Active • Focus Sector</span>
+            <Mountain className="w-3.5 h-3.5" />
+            <span>Landslide Tremor / Quorum Active • Focus Sector</span>
+          </button>
+        )}
+
+        {stormAlerts.length > 0 && (
+          <button
+            onClick={() => {
+              const first = stormAlerts[0];
+              setFocusTarget([first.lat, first.lng]);
+            }}
+            className="bg-sky-600 hover:bg-sky-500 backdrop-blur-md border border-sky-400/50 px-3 py-1.5 rounded-xl text-[11px] font-extrabold text-white shadow-xl flex items-center gap-1.5 transition cursor-pointer"
+            title="Focus camera on detected squall / storm area"
+          >
+            <CloudLightning className="w-3.5 h-3.5" />
+            <span>⛈️ Pressure Squall Alert Active • Focus</span>
           </button>
         )}
       </div>
@@ -1282,51 +1355,65 @@ export default function EmergencyMap({
                   icon={createCollapseClusterIcon(cCluster)}
                 >
                   <Popup>
-                    <div className="p-2 space-y-2 text-white min-w-[240px] bg-[#1b2027]">
+                    <div className="p-3 space-y-2.5 text-white min-w-[280px] max-w-[340px] bg-[#1b2027] rounded-xl font-sans">
                       <div className="flex items-center justify-between border-b border-white/10 pb-1.5">
                         <span className="text-xs font-mono font-bold text-white flex items-center gap-1.5">
-                          {isConfirmed ? "🚨 STRUCTURAL COLLAPSE" : "⚠️ PHONE FALL SHOCK"}
+                          {isConfirmed ? "🚨 DISASTER CONFIRMED" : "⚠️ PHONE FALL SHOCK"}
                         </span>
                         <span
-                          className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold uppercase ${
-                            isConfirmed ? "bg-red-500 text-white" : "bg-amber-500 text-slate-950"
+                          className={`px-2 py-0.5 rounded text-[9px] font-extrabold uppercase ${
+                            isConfirmed ? "bg-red-600 text-white animate-pulse" : "bg-amber-500 text-slate-950"
                           }`}
                         >
-                          {cCluster.priority || (isConfirmed ? "CRITICAL" : "ELEVATED")}
+                          {cCluster.priority || (isConfirmed ? "P1-CRITICAL" : "ELEVATED")}
                         </span>
                       </div>
 
-                      <div className="text-xs font-bold text-white">
-                        Cluster #{cCluster.cluster_id} • 100m Consensus Perimeter
+                      {isConfirmed && (
+                        <div className="bg-red-600/25 border border-red-500/50 p-2 rounded-lg text-xs font-black text-red-200">
+                          🚨 3+ PHONES DROPPED IN THIS AREA: DISASTER CONFIRMED!
+                        </div>
+                      )}
+
+                      <div className="space-y-1 text-xs">
+                        <div className="font-bold text-white flex items-center gap-1 flex-wrap">
+                          <span className="text-white/60">📍 Exact Area:</span>
+                          <span className="text-amber-300 font-extrabold">
+                            {cCluster.area_name || resolveAreaName(cCluster.centroid_lat, cCluster.centroid_lng)}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-white/50 font-mono">
+                          {cCluster.centroid_lat.toFixed(5)}°N, {cCluster.centroid_lng.toFixed(5)}°E &bull; 100m Impact Radius
+                        </div>
                       </div>
 
-                      <div className="text-xs text-white/80 space-y-1 bg-[#161a20] p-2 rounded border border-white/10 font-mono text-[11px]">
+                      <div className="text-xs text-white/90 space-y-1.5 bg-[#161a20] p-2.5 rounded-lg border border-white/10 font-mono text-[11px]">
                         <div className="flex justify-between">
-                          <span className="text-white/50">Fallen Devices:</span>
-                          <strong className="text-white">{deviceCount} Phone(s)</strong>
+                          <span className="text-white/60">Fallen Phones:</span>
+                          <strong className="text-white font-black">{deviceCount} Phones Dropped</strong>
                         </div>
                         <div className="flex justify-between">
-                          <span className="text-white/50">Peak Shock:</span>
-                          <strong className="text-amber-400">{cCluster.max_peak_g ? `${cCluster.max_peak_g.toFixed(1)}G` : "3.4G"}</strong>
+                          <span className="text-white/60">Impact Shock:</span>
+                          <strong className="text-amber-400">{cCluster.max_peak_g ? `${cCluster.max_peak_g.toFixed(1)}G` : "4.8G"}</strong>
                         </div>
                         <div className="flex justify-between">
-                          <span className="text-white/50">Status:</span>
+                          <span className="text-white/60">Confirmed Disaster:</span>
                           <span className={isConfirmed ? "text-red-400 font-bold" : "text-amber-400 font-bold"}>
-                            {cCluster.status}
+                            {isConfirmed ? "Structural Building Collapse" : "Kinetic Shock / Awaiting Quorum"}
                           </span>
                         </div>
                         <div className="flex justify-between">
-                          <span className="text-white/50">GPS Centroid:</span>
-                          <span className="text-white/80 text-[10px]">
-                            {cCluster.centroid_lat.toFixed(5)}, {cCluster.centroid_lng.toFixed(5)}
+                          <span className="text-white/60">Rescue Response:</span>
+                          <span className="text-emerald-400 font-bold">
+                            {isConfirmed ? "USAR Brigade Dispatched" : "Standby"}
                           </span>
                         </div>
                       </div>
 
                       {isConfirmed ? (
-                        <div className="text-[10px] font-bold text-red-300 bg-red-950/60 p-2 rounded border border-red-500/40 flex items-center gap-1.5">
+                        <div className="text-[10px] font-bold text-red-300 bg-red-950/70 p-2 rounded-lg border border-red-500/40 flex items-center gap-1.5">
                           <ShieldAlert className="w-4 h-4 text-red-400 shrink-0" />
-                          <span>Quorum Consensus Met (≥3 Phones) • Civil Defense Siren Active &amp; USAR Readiness Dispatched</span>
+                          <span>3+ Phones Dropped Simultaneously • Quorum Reached • Civil Defense Siren &amp; USAR Active</span>
                         </div>
                       ) : (
                         <div className="text-[10px] font-medium text-amber-300 bg-amber-950/40 p-1.5 rounded border border-amber-500/30">

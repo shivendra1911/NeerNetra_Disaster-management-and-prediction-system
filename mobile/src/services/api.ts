@@ -20,11 +20,12 @@ export const getDeviceModelName = (): string => {
 // Candidate URLs for local debugging via Wi-Fi, USB (adb reverse), or Vercel cloud
 const CANDIDATE_URLS = [
   'https://data-sih.vercel.app',
-  'http://192.168.0.185:3000',
+  'https://data-sih-three.vercel.app',
+  'http://192.168.31.205:3000',
   'http://127.0.0.1:3000',
   'http://localhost:3000',
   'http://10.0.2.2:3000',
-  'http://192.168.0.185:8000',
+  'http://192.168.31.205:8000',
   'http://127.0.0.1:8000',
   'http://localhost:8000',
 ];
@@ -45,17 +46,17 @@ const requestWithTimeout = async (url: string, options: RequestInit = {}, timeou
 };
 
 const apiFetch = async (endpoint: string, options: RequestInit = {}): Promise<Response> => {
-  // First try the last known working URL with fast failover (600ms)
+  // Cloud (Vercel HTTPS) needs 3500ms for TLS + cold start on 4G/5G; LAN uses fast 1000ms failover
+  const timeoutFor = (u: string) => (u.includes('vercel.app') || u.startsWith('https://') ? 3500 : 1000);
   try {
-    const res = await requestWithTimeout(`${workingBaseUrl}${endpoint}`, options, 600);
+    const res = await requestWithTimeout(`${workingBaseUrl}${endpoint}`, options, timeoutFor(workingBaseUrl));
     if (res.ok) return res;
   } catch {/* continue */}
 
-  // Try remaining candidate URLs quickly
   for (const candidate of CANDIDATE_URLS) {
     if (candidate === workingBaseUrl) continue;
     try {
-      const res = await requestWithTimeout(`${candidate}${endpoint}`, options, 500);
+      const res = await requestWithTimeout(`${candidate}${endpoint}`, options, timeoutFor(candidate));
       if (res.ok) {
         workingBaseUrl = candidate;
         return res;
@@ -63,7 +64,7 @@ const apiFetch = async (endpoint: string, options: RequestInit = {}): Promise<Re
     } catch {/* try next */}
   }
 
-  throw new Error(`Local backend unreachable for ${endpoint}`);
+  throw new Error(`Backend unreachable for ${endpoint}`);
 };
 
 const SUPABASE_REST_URL = 'https://nratutjgjodkbysxyxem.supabase.co/rest/v1';
@@ -189,7 +190,7 @@ export const syncSOSToSupabaseCloud = async (payload: SOSPayload): Promise<boole
           },
         ]),
       },
-      1500
+      3000
     );
     return res.ok;
   } catch (err) {
@@ -667,11 +668,12 @@ export const sendHighFrequencyTelemetry = async (payload: TelemetryStreamPayload
 
     // 2. Also forward to local web dashboard & active gateways
     const candidateBases = [
-      'http://192.168.0.185:3000',
+      'http://192.168.31.205:3000',
       'http://127.0.0.1:3000',
       'http://localhost:3000',
       'http://10.0.2.2:3000',
       'https://data-sih.vercel.app',
+      'https://data-sih-three.vercel.app',
       workingBaseUrl,
     ];
     for (const base of candidateBases) {

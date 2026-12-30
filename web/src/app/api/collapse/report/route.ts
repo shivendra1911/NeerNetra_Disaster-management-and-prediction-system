@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getGlobalState, proxyToBackend } from "@/lib/sentinelState";
 import { supabase } from "@/lib/supabase";
 import { CitizenLocation } from "@/lib/types";
+import { resolveAreaName } from "@/lib/areaResolver";
 import type { MobileSirenRecord } from "@/app/api/mobile/siren-dispatch/route";
 
 declare global {
@@ -186,10 +187,72 @@ export async function POST(req: NextRequest) {
   }
 
   const cl = state.collapseClusters[clusterId];
+
+  // Merge recent Supabase COLLAPSE_REPORT rows so Vercel serverless lambdas share quorum state!
+  try {
+    const cutoffIso = new Date(Date.now() - 120_000).toISOString();
+    const { data: recentRows } = await supabase
+      .from("sos_alerts")
+      .select("device_id, lat, lng, created_at")
+      .eq("sos_type", "COLLAPSE_REPORT")
+      .gte("created_at", cutoffIso)
+      .limit(50);
+    if (Array.isArray(recentRows)) {
+      for (const row of recentRows) {
+        const rid = String(row.device_id || "");
+        const rLat = Number(row.lat || 0);
+        const rLng = Number(row.lng || 0);
+        if (rid && haversineMeters(cl.centroid_lat, cl.centroid_lng, rLat, rLng) <= 500) {
+          if (!cl.reporting_devices.includes(rid)) {
+            cl.reporting_devices.push(rid);
+          }
+        }
+      }
+      cl.trapped_headcount = cl.reporting_devices.length;
+    }
+  } catch {}
+
+  // Persist pending report to Supabase for cross-lambda durability
+  try {
+    await supabase.from("sos_alerts").insert([
+      {
+        device_id: deviceUuid,
+        lat,
+        lng,
+        sos_type: "COLLAPSE_REPORT",
+        status: "COLLAPSE_PENDING",
+        battery_level: 85,
+        notes: JSON.stringify({ cluster_id: clusterId, peak_g: peakG, free_fall_ms: freeFallMs, confidence }),
+      },
+    ]);
+  } catch {}
+
+  // Dynamic sector active node count -> 1/3rd threshold with minimum 3 phones
+  const liveNearby = (global.__NEERNETRA_CITIZENS__ || []).filter(
+    (c) => haversineMeters(cl.centroid_lat, cl.centroid_lng, Number(c.lat || 0), Number(c.lng || 0)) <= 1500
+  ).length;
+  const suppliedActive = Number(body.active_sector_nodes || body.total_active_phones || 0);
+  const activeSectorNodes = Math.max(3, cl.reporting_devices.length, suppliedActive, liveNearby);
+  const quorumThreshold = Math.max(3, Math.ceil(activeSectorNodes / 3));
+
   const quorumCount = cl.reporting_devices.length;
-  const isConfirmed = quorumCount >= 3;
+  const isConfirmed = quorumCount >= quorumThreshold;
+  const areaName = body.area_name || body.zone_name || resolveAreaName(cl.centroid_lat, cl.centroid_lng);
+
+  (cl as any).total_active_phones = activeSectorNodes;
+  (cl as any).quorum_threshold = quorumThreshold;
   cl.status = isConfirmed ? "CONFIRMED_COLLAPSE" : "PENDING_QUORUM";
   cl.priority = isConfirmed ? "P1-CRITICAL" : "P2-HIGH";
+  cl.area_name = areaName;
+  cl.disaster_type = "STRUCTURAL_COLLAPSE";
+  cl.disaster_title = isConfirmed
+    ? `🚨 DISASTER CONFIRMED IN THIS AREA: ${quorumCount}/${activeSectorNodes} PHONES DROPPED!`
+    : `Analyzing Phone Shockwave (${quorumCount}/${quorumThreshold} Phones Dropped)`;
+  cl.disaster_description = isConfirmed
+    ? `In ${areaName}, ${quorumCount} of ${activeSectorNodes} active phones dropped simultaneously (>3.5G kinetic shockwave + freefall), meeting the ${quorumThreshold}-phone quorum and confirming a Structural Building Collapse. USAR rescue brigade is dispatched.`
+    : `Kinetic shock registered from ${quorumCount} phone(s) in ${areaName}. Awaiting ${quorumThreshold}-phone quorum.`;
+  cl.confirmation_evidence = `${quorumCount} phone(s) dropped simultaneously within 100m impact radius (Peak shock: ${cl.max_peak_g.toFixed(1)}G)`;
+  cl.is_confirmed = isConfirmed;
 
   // Mirror into active citizen radar
   if (!global.__NEERNETRA_CITIZENS__) {
@@ -221,13 +284,13 @@ export async function POST(req: NextRequest) {
   }
 
   if (isConfirmed) {
-    const emergencyMessage = `🏛️ STRUCTURAL COLLAPSE CONFIRMED BY ${quorumCount}+ PHONES WITHIN 100M — USAR RESCUE DISPATCHED — EVACUATE VICINITY`;
+    const emergencyMessage = `🚨 DISASTER CONFIRMED IN ${areaName.toUpperCase()}: 3+ PHONES DROPPED SIMULTANEOUSLY — STRUCTURAL COLLAPSE CONFIRMED — USAR RESCUE DISPATCHED — EVACUATE 100M VICINITY`;
     if (!global.__NEERNETRA_MOBILE_SIREN_DISPATCHES__) {
       global.__NEERNETRA_MOBILE_SIREN_DISPATCHES__ = new Map();
     }
     global.__NEERNETRA_MOBILE_SIREN_DISPATCHES__.set(clusterId, {
       zone_id: clusterId,
-      zone_name: `Structural Collapse Hazard (100m Impact Zone: ${cl.centroid_lat.toFixed(4)}°N, ${cl.centroid_lng.toFixed(4)}°E)`,
+      zone_name: `Structural Collapse Hazard in ${areaName} (100m Impact Zone: ${cl.centroid_lat.toFixed(4)}°N, ${cl.centroid_lng.toFixed(4)}°E)`,
       is_active: true,
       dispatched_at: nowIso,
       authorized_by: "3+ Phone USAR Structural Collapse Quorum Engine",
@@ -249,7 +312,7 @@ export async function POST(req: NextRequest) {
           battery_level: 100,
           notes: JSON.stringify({
             zone_id: clusterId,
-            zone_name: `Structural Collapse Hazard (100m Impact Zone: ${cl.centroid_lat.toFixed(4)}°N, ${cl.centroid_lng.toFixed(4)}°E)`,
+            zone_name: `Structural Collapse Hazard in ${areaName} (100m Impact Zone)`,
             action: "BROADCAST_ALL",
             is_universal: true,
             authorized_by: "3+ Phone USAR Structural Collapse Quorum Engine",
@@ -267,11 +330,19 @@ export async function POST(req: NextRequest) {
       cluster_id: clusterId,
       status: cl.status,
       cluster_status: cl.status,
+      area_name: areaName,
+      disaster_type: cl.disaster_type,
+      disaster_title: cl.disaster_title,
+      disaster_description: cl.disaster_description,
+      confirmation_evidence: cl.confirmation_evidence,
       centroid_lat: cl.centroid_lat,
       centroid_lng: cl.centroid_lng,
       radius_meters: cl.radius_meters,
       quorum_count: quorumCount,
-      quorum_threshold: 3,
+      affected_count: quorumCount,
+      total_active_phones: activeSectorNodes,
+      quorum_threshold: quorumThreshold,
+      quorum_reached: isConfirmed,
       is_confirmed: isConfirmed,
       directive_broadcast_active: isConfirmed,
       reporting_devices_count: quorumCount,
@@ -279,8 +350,8 @@ export async function POST(req: NextRequest) {
       peak_g: peakG,
       free_fall_ms: freeFallMs,
       message: isConfirmed
-        ? `🏛️ 3+ Phones Confirmed Structural Collapse Quorum in 100m Area (${cl.centroid_lat.toFixed(4)}°N, ${cl.centroid_lng.toFixed(4)}°E)! USAR Rescue Dispatched.`
-        : `Kinetic shock registered (${quorumCount}/3 devices within 100m needed for collapse quorum confirmation)`,
+        ? `🚨 3+ Phones Dropped in ${areaName}! Disaster Confirmed: Structural Building Collapse. USAR Rescue Dispatched.`
+        : `Kinetic shock registered from phone (${quorumCount}/3 devices within 100m in ${areaName})`,
     },
     { headers: corsHeaders }
   );
