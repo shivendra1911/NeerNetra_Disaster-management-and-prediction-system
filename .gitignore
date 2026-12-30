@@ -10,5 +10,13 @@ __pycache__/
 crash_log.txt
 *.db
 *.apk
+!mobile/apk/*.apk
 .agents/
+.vscode/
 live_*.png
+.env
+.env.*
+!.env.example
+.vercel/
+*.pem
+*.key
