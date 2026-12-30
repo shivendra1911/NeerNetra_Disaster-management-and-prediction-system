@@ -3,6 +3,7 @@ import { supabase } from "@/lib/supabase";
 import { CitizenLocation } from "@/lib/types";
 import { isGenuineDevice } from "@/lib/deviceFilter";
 import { validateAdminAuth } from "@/lib/security";
+import { isValidGps } from "@/lib/sentinelState";
 
 export interface TelemetryBreadcrumb {
   id: string;
@@ -85,23 +86,33 @@ export async function GET(req: NextRequest) {
           alert.sos_type === "LOCATION_TRACKING" ||
           alert.sos_type === "CHECKIN";
 
-        if (isTelemetry && alert.lat != null && alert.lng != null) {
-          const exists = stream.some((s) => s.id === alert.id || s.timestamp === alert.created_at);
+        if (isTelemetry && isValidGps(alert.lat, alert.lng)) {
+          const exists = stream.some(
+            (s) =>
+              s.id === alert.id ||
+              (s.device_uuid === alert.device_id && s.timestamp === alert.created_at)
+          );
           if (!exists) {
-            let model = "Android Phone";
+            let model = `Node [${String(alert.device_id).slice(-4)}]`;
+            let parsedAcc: number | null = null;
+            let parsedAlt: number | null = null;
             if (alert.notes) {
-              const parts = alert.notes.split("|");
+              const parts = String(alert.notes).split("|");
               if (parts[0] && parts[0].trim()) model = parts[0].trim();
+              const accMatch = String(alert.notes).match(/Acc:\s*±?(\d+(?:\.\d+)?)m/i);
+              if (accMatch) parsedAcc = Number(accMatch[1]);
+              const altMatch = String(alert.notes).match(/Alt:\s*(-?\d+(?:\.\d+)?)m/i);
+              if (altMatch) parsedAlt = Number(altMatch[1]);
             }
             stream.push({
-              id: alert.id || `cloud-${alert.created_at}`,
+              id: alert.id || `cloud-${alert.device_id}-${alert.created_at}`,
               device_uuid: alert.device_id,
               phone_model: model,
               lat: Number(alert.lat),
               lng: Number(alert.lng),
-              altitude: 184,
-              accuracy: 10,
-              speed: 0,
+              altitude: parsedAlt,
+              accuracy: parsedAcc,
+              speed: null,
               status: alert.status || "SOS_STREAM",
               sos_type: alert.sos_type || "LOCATION_TRACKING",
               timestamp: alert.created_at || new Date().toISOString(),
@@ -175,32 +186,34 @@ export async function POST(req: NextRequest) {
       device_uuid,
       lat,
       lng,
-      altitude = 184,
-      accuracy = 10,
-      speed = 0,
-      phone_model = "Vivo V2437",
+      altitude = null,
+      accuracy = null,
+      speed = null,
+      phone_model,
       status = "SOS_STREAM",
       sos_type = "LOCATION_TRACKING",
       timestamp = new Date().toISOString(),
     } = body;
 
-    if (!device_uuid || lat === undefined || lng === undefined) {
-      return NextResponse.json({ error: "Missing device_uuid or coordinates" }, { status: 400, headers: corsHeaders });
+    if (!device_uuid || !isValidGps(lat, lng)) {
+      return NextResponse.json({ error: "Missing device_uuid or valid GPS coordinates" }, { status: 400, headers: corsHeaders });
     }
 
-    if (!isGenuineDevice(device_uuid, phone_model)) {
+    const resolvedModel = String(phone_model || "").trim() || `Node [${String(device_uuid).slice(-4)}]`;
+
+    if (!isGenuineDevice(device_uuid, resolvedModel)) {
       return NextResponse.json({ status: "ignored_mock_device" }, { headers: corsHeaders });
     }
 
     const breadcrumb: TelemetryBreadcrumb = {
       id: `pt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       device_uuid,
-      phone_model,
+      phone_model: resolvedModel,
       lat: Number(lat),
       lng: Number(lng),
-      altitude: Number(altitude),
-      accuracy: Number(accuracy),
-      speed: Number(speed),
+      altitude: altitude !== null && Number.isFinite(Number(altitude)) ? Number(altitude) : null,
+      accuracy: accuracy !== null && Number.isFinite(Number(accuracy)) ? Number(accuracy) : null,
+      speed: speed !== null && Number.isFinite(Number(speed)) ? Number(speed) : null,
       status,
       sos_type,
       timestamp,
@@ -222,19 +235,19 @@ export async function POST(req: NextRequest) {
     const citizen: CitizenLocation = {
       id: `cit-${device_uuid.replace(/[^a-zA-Z0-9_-]/g, "")}`,
       device_uuid,
-      name: phone_model || `Citizen [${device_uuid.slice(0, 8)}]`,
-      phone: "+91 98765 43210",
+      name: resolvedModel,
+      phone: body.phone || "",
       lat: Number(lat),
       lng: Number(lng),
       is_live: true,
       last_seen_minutes_ago: 0,
-      accuracy_radius_m: Number(accuracy) || 10,
+      accuracy_radius_m: breadcrumb.accuracy ?? 15,
       drift_radius_m: 0,
-      battery_pct: 88,
+      battery_pct: Number.isFinite(Number(body.battery_pct)) ? Number(body.battery_pct) : 85,
       status: status === "SOS" ? "SOS" : "SAFE",
       sos_type: sos_type || "HIGH FREQUENCY TELEMETRY",
       mesh_hops: 0,
-      zone_id: "chamoli_01",
+      zone_id: body.zone_id || undefined,
       medical_distress: "NONE",
     };
 
@@ -257,18 +270,18 @@ export async function POST(req: NextRequest) {
       global.__NEERNETRA_CITIZENS__.unshift(citizen);
     }
 
-    // Persist point to Supabase sos_alerts table (non-blocking, fast timeout)
+    // Persist point to Supabase sos_alerts table (awaited so Vercel doesn't drop it)
     try {
-      const insertPromise = supabase.from("sos_alerts").insert({
+      const accLabel = breadcrumb.accuracy != null ? `Acc: ±${Math.round(breadcrumb.accuracy)}m` : "Acc: n/a";
+      const altLabel = breadcrumb.altitude != null ? `Alt: ${Math.round(breadcrumb.altitude)}m` : "Alt: n/a";
+      await supabase.from("sos_alerts").insert({
         device_id: device_uuid,
         lat: Number(lat),
         lng: Number(lng),
         status,
         sos_type,
-        notes: `${phone_model} | 5s Stream | Acc: ±${Math.round(accuracy)}m | Alt: ${Math.round(altitude)}m`,
+        notes: `${resolvedModel} | 5s Stream | ${accLabel} | ${altLabel}`,
       });
-      const timeoutPromise = new Promise((resolve) => setTimeout(resolve, 1200));
-      await Promise.race([insertPromise, timeoutPromise]);
     } catch (dbErr) {
       console.debug("[TelemetryStream API] Supabase persistence notice:", dbErr);
     }

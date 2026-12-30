@@ -3,8 +3,10 @@ import { Vibration } from 'react-native';
 import * as Speech from 'expo-speech';
 import { meshManager } from './bluetoothMesh';
 import { getCurrentDeviceLocation } from './locationService';
+import { getLastKnownLocation } from './locationTracker';
+import { getDeviceModelName } from './api';
 import { saveSOSToOfflineQueue } from './offlineStorage';
-import { subscribeToNativeLandslide } from './gattServerBridge';
+import { subscribeToNativeLandslide, setZoneDisasterActive } from './gattServerBridge';
 import { postJsonParallel, getPrioritizedEndpoints } from './endpointConfig';
 
 export interface LandslideAlert {
@@ -49,11 +51,12 @@ class LandslideSentinel {
         console.warn(`[LandslideSentinel] 📡 Native background sensor observed tremor: tremor=${tremorG}g, duration=${durationMs}ms. Dispatching to 1/3rd quorum pipeline.`);
         // Single-phone tremor detection MUST NEVER trigger a local siren!
         // Only dispatch telemetry to the 1/3rd sector quorum pipeline!
-        getCurrentDeviceLocation().then((loc) => {
-          this.reportTremorToBackend(loc, tremorG, Math.floor(durationMs / 1000)).catch(() => {});
-        }).catch(() => {
-          this.reportTremorToBackend({ lat: 11.5273, lng: 76.1242 }, tremorG, Math.floor(durationMs / 1000)).catch(() => {});
-        });
+        getCurrentDeviceLocation().then(async (loc) => {
+          const finalLoc = loc || (await getLastKnownLocation().then((c) => (c && (Math.abs(c.lat) > 0.001 || Math.abs(c.lng) > 0.001) ? { lat: c.lat, lng: c.lng } : null)));
+          if (finalLoc) {
+            this.reportTremorToBackend(finalLoc, tremorG, Math.floor(durationMs / 1000)).catch(() => {});
+          }
+        }).catch(() => {});
       });
     }
 
@@ -158,11 +161,12 @@ class LandslideSentinel {
         this.lastSampleTime = 0;
         const activeNodes = Math.max(3, meshManager.getActivePeersCount() + 1);
         meshManager.broadcastTremorReport(delta, elapsedMs, this.currentSectorId, activeNodes, false, false).catch(() => {});
-        getCurrentDeviceLocation().then((loc) => {
-          this.reportTremorToBackend(loc, delta, elapsedSeconds).catch(() => {});
-        }).catch(() => {
-          this.reportTremorToBackend({ lat: 11.5273, lng: 76.1242 }, delta, elapsedSeconds).catch(() => {});
-        });
+        getCurrentDeviceLocation().then(async (loc) => {
+          const finalLoc = loc || (await getLastKnownLocation().then((c) => (c && (Math.abs(c.lat) > 0.001 || Math.abs(c.lng) > 0.001) ? { lat: c.lat, lng: c.lng } : null)));
+          if (finalLoc) {
+            this.reportTremorToBackend(finalLoc, delta, elapsedSeconds).catch(() => {});
+          }
+        }).catch(() => {});
       }
     } else {
       // Gap tolerance measured from the LAST tremor sample (NOT tremorStartTime!)
@@ -180,10 +184,17 @@ class LandslideSentinel {
     if (this.alertActive) return;
     this.alertActive = true;
 
-    let loc = { lat: 11.5273, lng: 76.1242 };
+    let loc: { lat: number; lng: number } | null = null;
     try {
       loc = await getCurrentDeviceLocation();
     } catch {}
+    if (!loc) {
+      const cached = await getLastKnownLocation().catch(() => null);
+      if (cached && (Math.abs(cached.lat) > 0.001 || Math.abs(cached.lng) > 0.001)) {
+        loc = { lat: cached.lat, lng: cached.lng };
+      }
+    }
+    setZoneDisasterActive(true, 'LANDSLIDE_QUORUM').catch(() => {});
 
     const title = isOneThirdConsensus
       ? '⛰️ LANDSLIDE CONFIRMED BY 1/3RD SECTOR CONSENSUS — EVACUATE NOW'
@@ -199,7 +210,7 @@ class LandslideSentinel {
       tremorFrequencyHz: 18.5,
       durationSeconds,
       timestamp: Date.now(),
-      location: loc,
+      location: loc || undefined,
     };
 
     this.activeAlert = alert;
@@ -222,22 +233,22 @@ class LandslideSentinel {
     } catch {}
 
     // 3. Broadcast high-priority SOS distress across BLE mesh
-    const landslidePayload = {
-      device_uuid: meshManager.getMyDeviceId(),
-      lat: loc.lat,
-      lng: loc.lng,
-      status: 'SOS' as const,
-      sos_type: 'LANDSLIDE' as any,
-      notes: `⛰️ 1/3RD QUORUM LANDSLIDE CONFIRMED: ${durationSeconds}s 10-50Hz harmonic tremor. Evacuate now!`,
-      is_mesh_relayed: true,
-      timestamp: new Date().toISOString(),
-    };
+    if (loc) {
+      const landslidePayload = {
+        device_uuid: meshManager.getMyDeviceId(),
+        lat: loc.lat,
+        lng: loc.lng,
+        status: 'SOS' as const,
+        sos_type: 'LANDSLIDE' as any,
+        notes: `1/3RD QUORUM LANDSLIDE CONFIRMED: ${durationSeconds}s harmonic tremor. Evacuate now!`,
+        is_mesh_relayed: true,
+        timestamp: new Date().toISOString(),
+      };
 
-    saveSOSToOfflineQueue(landslidePayload).catch(() => {});
-    meshManager.broadcastMultiHopSOS(landslidePayload).catch(() => {});
-
-    // Report to central API portal
-    this.reportTremorToBackend(loc, 0.20, durationSeconds).catch(() => {});
+      saveSOSToOfflineQueue(landslidePayload).catch(() => {});
+      meshManager.broadcastMultiHopSOS(landslidePayload).catch(() => {});
+      this.reportTremorToBackend(loc, 0.20, durationSeconds).catch(() => {});
+    }
 
     if (this.callbacks.onLandslideTriggered) {
       this.callbacks.onLandslideTriggered(alert);
@@ -246,11 +257,11 @@ class LandslideSentinel {
     console.warn('[LandslideSentinel] 🚨 1/3RD SECTOR CONSENSUS LANDSLIDE ALARM TRIGGERED!');
   }
 
-  private currentSectorId: string = 'sector_wayanad_04';
+  private currentSectorId: string = '';
 
   private async reportTremorToBackend(loc: { lat: number; lng: number }, tremorG: number, durationS: number) {
-    const secLat = loc.lat.toFixed(2).replace('.', '_');
-    const secLng = loc.lng.toFixed(2).replace('.', '_');
+    const secLat = loc.lat.toFixed(2).replace(/[.-]/g, '_');
+    const secLng = loc.lng.toFixed(2).replace(/[.-]/g, '_');
     const dynamicSectorId = `sector_${secLat}_${secLng}`;
     const dynamicSectorName = `Sector [${loc.lat.toFixed(3)}°N, ${loc.lng.toFixed(3)}°E]`;
     this.currentSectorId = dynamicSectorId;
@@ -258,6 +269,7 @@ class LandslideSentinel {
     const activeNodes = Math.max(3, meshManager.getActivePeersCount() + 1);
     const res = await postJsonParallel('/api/landslide/report', {
       device_uuid: meshManager.getMyDeviceId(),
+      phone_model: getDeviceModelName(),
       sector_id: dynamicSectorId,
       sector_name: dynamicSectorName,
       lat: loc.lat,
@@ -312,14 +324,22 @@ class LandslideSentinel {
    * across BOTH offline mesh (t=12 + t=14) AND online cloud/LAN endpoints.
    */
   public async simulateOneThirdSectorQuorum(customLoc?: { lat: number; lng: number }) {
-    let loc = customLoc;
+    let loc: { lat: number; lng: number } | undefined = customLoc;
     if (!loc) {
       try {
-        loc = await getCurrentDeviceLocation();
+        const live = await getCurrentDeviceLocation();
+        if (live) loc = live;
       } catch {}
     }
     if (!loc) {
-      loc = { lat: 28.5460, lng: 77.2734 };
+      const cached = await getLastKnownLocation().catch(() => null);
+      if (cached && (Math.abs(cached.lat) > 0.001 || Math.abs(cached.lng) > 0.001)) {
+        loc = { lat: cached.lat, lng: cached.lng };
+      }
+    }
+    if (!loc) {
+      console.warn('[LandslideSentinel] No GPS fix available for quorum simulation.');
+      return;
     }
 
     const secLat = loc.lat.toFixed(2).replace('.', '_');

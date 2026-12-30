@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { supabase } from "@/lib/supabase";
 import { CitizenLocation, SOSEvent } from "@/lib/types";
 import { checkRateLimit } from "@/lib/security";
+import { isValidGps } from "@/lib/sentinelState";
 
 // Global in-memory cache for fast local retrieval and mobile synchronization
 declare global {
@@ -42,7 +43,7 @@ export async function POST(req: NextRequest) {
     const {
       device_uuid = `android-${Date.now().toString(36)}`,
       name,
-      phone,
+      phone = "",
       lat,
       lng,
       status = "SOS",
@@ -51,12 +52,12 @@ export async function POST(req: NextRequest) {
       battery_pct = 85,
       accuracy_radius_m = 12,
       medical_distress = "WATER_RISING",
-      zone_id = "chamoli_01",
+      zone_id,
     } = body;
 
-    if (lat === undefined || lng === undefined) {
+    if (!isValidGps(lat, lng)) {
       return NextResponse.json(
-        { error: "Latitude and Longitude are required." },
+        { error: "Valid Latitude and Longitude are required." },
         { status: 400, headers: corsHeaders }
       );
     }
@@ -83,7 +84,7 @@ export async function POST(req: NextRequest) {
       id: `cit-${device_uuid.replace(/[^a-zA-Z0-9_-]/g, "")}`,
       device_uuid,
       name: name || `Citizen [${device_uuid.slice(0, 8)}]`,
-      phone: phone || "+91 98765 43210",
+      phone: phone ? String(phone).trim() : "",
       lat: Number(lat),
       lng: Number(lng),
       is_live: true,
@@ -93,12 +94,10 @@ export async function POST(req: NextRequest) {
       battery_pct: Number(battery_pct) || 85,
       status: "SOS",
       sos_type,
-      mesh_hops: is_mesh_relayed ? 2 : 0,
-      zone_id: (zone_id || "chamoli_01") as any,
+      mesh_hops: is_mesh_relayed ? Number(body.mesh_hops || 1) : 0,
+      zone_id: zone_id || undefined,
       medical_distress: medical_distress as any,
-      mesh_relay_chain: is_mesh_relayed
-        ? [name || "Mobile Device", "BLE-Relay-Node-01", "Raini Tower"]
-        : undefined,
+      mesh_relay_chain: Array.isArray(body.relay_path) ? body.relay_path : undefined,
     };
 
     const existingIndex = global.__NEERNETRA_CITIZENS__!.findIndex(
@@ -114,9 +113,9 @@ export async function POST(req: NextRequest) {
       global.__NEERNETRA_CITIZENS__!.unshift(citizenRecord);
     }
 
-    // Try inserting into Supabase if connected (non-blocking)
+    // Awaited insert into Supabase so Vercel serverless doesn't drop writes
     try {
-      const insertPromise = supabase.from("sos_alerts").insert([
+      await supabase.from("sos_alerts").insert([
         {
           device_id: eventRecord.device_uuid,
           lat: eventRecord.lat,
@@ -124,11 +123,9 @@ export async function POST(req: NextRequest) {
           status: eventRecord.status,
           sos_type: eventRecord.sos_type,
           battery_level: Number(battery_pct) || 85,
-          notes: name ? `${name} | ${phone || "+91 98765 43210"}` : null,
+          notes: name ? (phone ? `${name} | ${phone}` : name) : null,
         },
       ]);
-      const timeoutPromise = new Promise((resolve) => setTimeout(resolve, 1200));
-      await Promise.race([insertPromise, timeoutPromise]);
     } catch (dbErr) {
       // Resilient local memory sync
     }

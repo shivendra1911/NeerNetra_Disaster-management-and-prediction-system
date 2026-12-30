@@ -20,7 +20,7 @@ export async function GET(req: NextRequest) {
     const citizens = (data.citizens || []).map((c: any) => ({
       id: c.id || c.device_uuid,
       name: c.name || "Citizen Node",
-      phone: c.phone || "+91 98765 43210",
+      phone: c.phone || "",
       lat: c.lat,
       lng: c.lng,
       distance_meters: c.distance_meters ?? (c.mesh_hops ? c.mesh_hops * 200 : 45),

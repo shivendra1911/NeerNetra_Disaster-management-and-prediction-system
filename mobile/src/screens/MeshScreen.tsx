@@ -876,12 +876,8 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
     try {
       const st = await simulateFloodCache(true);
       if (st) setDtnStatus(st);
-      Alert.alert(
-        '📦 Simulated Flood Cache Ready',
-        `Saved this phone's location (seq #${st?.entries?.[0]?.seq ?? '1'}) into offline DTN cache and broadcast digest over BLE.\n\nWhen Phone 4 with internet comes in range, all cached phones will auto-upload to /rescue.`
-      );
     } catch {
-      Alert.alert('Cache Error', 'Could not trigger simulated cache on this device.');
+      Alert.alert('Cache Error', 'Could not save location snapshot.');
     }
   };
 
@@ -972,162 +968,136 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
           </View>
         </TouchableOpacity>
 
-        {/* Compact Demo & DTN Emergency Cache Controls */}
-        <View style={styles.dtnCard}>
-          <View style={styles.dtnHeaderRow}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
-              <Database size={14} color={dtnStatus?.state === 'ACTIVE_EMERGENCY_CACHE' ? '#dc2626' : '#0f766e'} />
-              <Text style={styles.dtnTitle}>DTN Flood Cache</Text>
-            </View>
-            <View
-              style={[
-                styles.dtnStatePill,
-                dtnStatus?.state === 'ACTIVE_EMERGENCY_CACHE'
-                  ? { backgroundColor: '#fef2f2', borderColor: '#fca5a5' }
-                  : dtnStatus?.state === 'UPLOADING_FLUSH'
-                  ? { backgroundColor: '#eff6ff', borderColor: '#93c5fd' }
-                  : dtnStatus?.state === 'DRAINED_COOLDOWN'
-                  ? { backgroundColor: '#ecfdf5', borderColor: '#6ee7b7' }
-                  : { backgroundColor: '#f8fafc', borderColor: '#cbd5e1' },
-              ]}
-            >
-              <Text
-                style={[
-                  styles.dtnStateText,
-                  dtnStatus?.state === 'ACTIVE_EMERGENCY_CACHE'
-                    ? { color: '#b91c1c' }
-                    : dtnStatus?.state === 'UPLOADING_FLUSH'
-                    ? { color: '#1d4ed8' }
-                    : dtnStatus?.state === 'DRAINED_COOLDOWN'
-                    ? { color: '#047857' }
-                    : { color: '#475569' },
-                ]}
-              >
-                {dtnStatus?.state || 'NORMAL_OFF'}
-              </Text>
-            </View>
-          </View>
+        {/* Offline Mesh Cache — Clean Minimal Status Card */}
+        {(() => {
+          const st = dtnStatus?.state || 'NORMAL_OFF';
+          const isActive = st === 'ACTIVE_EMERGENCY_CACHE';
+          const isUploading = st === 'UPLOADING_FLUSH';
+          const isSynced = st === 'DRAINED_COOLDOWN' || ((dtnStatus?.cachedCount ?? 0) > 0 && (dtnStatus?.pendingCount ?? 0) === 0);
+          const pillLabel = isUploading ? 'Syncing' : isActive ? 'Active' : isSynced ? 'Synced' : 'Standby';
+          const pillBg = isUploading ? '#EFF6FF' : isActive ? '#FEF2F2' : isSynced ? '#ECFDF5' : '#F8FAFC';
+          const pillBorder = isUploading ? '#BFDBFE' : isActive ? '#FECACA' : isSynced ? '#A7F3D0' : '#E2E8F0';
+          const pillText = isUploading ? '#1D4ED8' : isActive ? '#B91C1C' : isSynced ? '#047857' : '#64748B';
+          const totalLinks = (dtnStatus?.connectedCentrals ?? 0) + (dtnStatus?.readyPeripherals ?? 0);
 
-          <Text style={styles.dtnMetaText}>
-            Cached: {dtnStatus?.cachedCount ?? 0}/{dtnStatus?.maxNodes ?? 1000}  •  Pending: {dtnStatus?.pendingCount ?? 0}  •  Synced: {dtnStatus?.syncedCount ?? 0}
-            {(dtnStatus?.batteryPct ?? 100) < 15 ? '  •  SOS-only (<15% bat)' : ''}
-            {(dtnStatus?.outboxCount ?? 0) > 0 ? `  •  Outbox: ${dtnStatus?.outboxCount}` : ''}
-          </Text>
-          {Boolean(dtnStatus?.bucketCount) && (
-            <Text style={styles.dtnSubMetaText}>
-              {dtnStatus?.bucketCount}-Bucket GZIP Sync • Trickle {Math.round((dtnStatus?.trickleIntervalMs ?? 6000) / 1000)}s • Suppressed {((dtnStatus?.managedSuppressedCount ?? 0) + (dtnStatus?.trickleSuppressedCount ?? 0))} storms
-            </Text>
-          )}
-          {Boolean(dtnStatus) && (
-            <Text style={[styles.dtnSubMetaText, { color: '#334155', marginBottom: 4 }]}>
-              BLE Links: {dtnStatus?.connectedCentrals ?? 0} in / {dtnStatus?.readyPeripherals ?? 0} of {dtnStatus?.connectedPeripherals ?? 0} out • TX: {dtnStatus?.lastTxStatus || 'IDLE'}
-              {dtnStatus?.lastConnectError ? ` • Err: ${dtnStatus.lastConnectError}` : ''}
-            </Text>
-          )}
-          {Boolean(dtnStatus?.lastUploadAtMs && dtnStatus.lastUploadAtMs > 0) && (
-            <Text style={styles.dtnSubMetaText}>
-              Portal Synced ✓{dtnStatus?.lastGatewayId ? ` via GW [${dtnStatus.lastGatewayId.slice(-4)}]` : ''} ({dtnStatus?.lastUploadedCount ?? 0} entries) • {new Date(dtnStatus!.lastUploadAtMs).toLocaleTimeString()}
-            </Text>
-          )}
-          {Boolean(dtnStatus?.lastUploadError) && (dtnStatus?.pendingCount ?? 0) > 0 && (
-            <Text style={[styles.dtnSubMetaText, { color: '#b45309' }]} numberOfLines={1}>
-              Waiting for gateway net ({dtnStatus?.lastUploadError})
-            </Text>
-          )}
+          return (
+            <View style={styles.dtnCard}>
+              <View style={styles.dtnHeaderRow}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7, flex: 1 }}>
+                  <Database size={14} color={isActive ? '#DC2626' : '#0F766E'} />
+                  <Text style={styles.dtnTitle}>Offline Mesh Cache</Text>
+                </View>
+                <View style={[styles.dtnStatePill, { backgroundColor: pillBg, borderColor: pillBorder }]}>
+                  <Text style={[styles.dtnStateText, { color: pillText }]}>{pillLabel}</Text>
+                </View>
+              </View>
 
-          {/* Live Cached Devices List (Watch 3 Airplane Phones Sync -> Turn SYNCED ✓ on 4th Phone!) */}
-          {Boolean(dtnStatus?.entries && dtnStatus.entries.length > 0) && (
-            <View style={styles.dtnListBox}>
-              {dtnStatus!.entries.slice(0, 6).map((ent) => (
-                <View key={ent.id} style={styles.dtnListRow}>
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.dtnListName} numberOfLines={1}>
-                      {ent.st === 'SOS' ? '🆘 ' : '📍 '}
-                      {ent.nm || `Citizen [${ent.id.slice(-4)}]`} ({ent.hop}h)
-                    </Text>
-                    <Text style={styles.dtnListSub}>
-                      {ent.la.toFixed(4)}, {ent.ln.toFixed(4)} • seq#{ent.seq} • {ent.bat}%
-                    </Text>
-                  </View>
-                  <View
-                    style={[
-                      styles.dtnAckBadge,
-                      ent.ack
-                        ? { backgroundColor: '#dcfce7', borderColor: '#86efac' }
-                        : { backgroundColor: '#fef3c7', borderColor: '#fcd34d' },
-                    ]}
-                  >
-                    <Text
+              <View style={styles.dtnSummaryRow}>
+                <Text style={styles.dtnMetaText}>
+                  {dtnStatus?.cachedCount ?? 0} cached · {dtnStatus?.pendingCount ?? 0} pending
+                  {totalLinks > 0 ? ` · ${totalLinks} ${totalLinks === 1 ? 'link' : 'links'}` : ''}
+                </Text>
+                {Boolean(dtnStatus?.lastUploadAtMs && dtnStatus.lastUploadAtMs > 0) && (
+                  <Text style={styles.dtnSubMetaText}>
+                    {new Date(dtnStatus!.lastUploadAtMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                  </Text>
+                )}
+              </View>
+
+              {Boolean(dtnStatus?.entries && dtnStatus.entries.length > 0) && (
+                <View style={styles.dtnListBox}>
+                  {dtnStatus!.entries.slice(0, 6).map((ent, idx, arr) => (
+                    <View
+                      key={ent.id}
                       style={[
-                        styles.dtnAckBadgeText,
-                        { color: ent.ack ? '#166534' : '#92400e' },
+                        styles.dtnListRow,
+                        idx === arr.length - 1 && { borderBottomWidth: 0, paddingBottom: 1 },
                       ]}
                     >
-                      {ent.ack ? 'SYNCED ✓' : 'PENDING'}
+                      <View
+                        style={[
+                          styles.dtnEntryDot,
+                          { backgroundColor: ent.st === 'SOS' ? '#DC2626' : '#0D9488' },
+                        ]}
+                      />
+                      <View style={{ flex: 1 }}>
+                        <Text style={styles.dtnListName} numberOfLines={1}>
+                          {ent.nm || `Citizen [${ent.id.slice(-4)}]`}
+                        </Text>
+                        <Text style={styles.dtnListSub} numberOfLines={1}>
+                          {ent.la.toFixed(4)}, {ent.ln.toFixed(4)} · {ent.hop}h · {ent.bat}%
+                        </Text>
+                      </View>
+                      <View
+                        style={[
+                          styles.dtnAckBadge,
+                          ent.ack
+                            ? { backgroundColor: '#ECFDF5', borderColor: '#A7F3D0' }
+                            : { backgroundColor: '#FEF3C7', borderColor: '#FDE68A' },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.dtnAckBadgeText,
+                            { color: ent.ack ? '#047857' : '#92400E' },
+                          ]}
+                        >
+                          {ent.ack ? 'Synced' : 'Pending'}
+                        </Text>
+                      </View>
+                    </View>
+                  ))}
+                  {dtnStatus!.entries.length > 6 && (
+                    <Text style={[styles.dtnListSub, { textAlign: 'center', paddingTop: 4 }]}>
+                      +{dtnStatus!.entries.length - 6} more
                     </Text>
-                  </View>
+                  )}
                 </View>
-              ))}
-              {dtnStatus!.entries.length > 6 && (
-                <Text style={[styles.dtnListSub, { textAlign: 'center', marginTop: 2 }]}>
-                  +{dtnStatus!.entries.length - 6} more cached nodes
-                </Text>
               )}
+
+              <View style={styles.dtnControlsRow}>
+                <TouchableOpacity
+                  style={[styles.dtnToggleBtn, bleOnlyEnabled && styles.dtnToggleBtnBlue]}
+                  onPress={handleToggleBleOnly}
+                  activeOpacity={0.8}
+                >
+                  <Bluetooth size={12} color={bleOnlyEnabled ? '#fff' : '#1E293B'} />
+                  <Text style={[styles.dtnToggleText, bleOnlyEnabled && { color: '#fff' }]}>
+                    BLE Only
+                  </Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={styles.dtnSyncBtn}
+                  onPress={handleSyncDtnNow}
+                  disabled={syncingDtn}
+                  activeOpacity={0.8}
+                >
+                  <RefreshCw size={12} color="#0F766E" />
+                  <Text style={styles.dtnSyncText}>{syncingDtn ? '...' : 'Sync'}</Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={styles.dtnSimBtn}
+                  onPress={handleSimulateFloodCache}
+                  activeOpacity={0.8}
+                >
+                  <Text style={styles.dtnSimText}>Simulate</Text>
+                </TouchableOpacity>
+
+                {(dtnStatus?.cachedCount ?? 0) > 0 && (
+                  <TouchableOpacity
+                    style={styles.dtnClearBtn}
+                    onPress={handleClearDtnCache}
+                    activeOpacity={0.8}
+                  >
+                    <Trash2 size={12} color="#64748B" />
+                  </TouchableOpacity>
+                )}
+              </View>
             </View>
-          )}
-
-          <View style={styles.dtnControlsRow}>
-            <TouchableOpacity
-              style={[styles.dtnToggleBtn, bleOnlyEnabled && styles.dtnToggleBtnBlue]}
-              onPress={handleToggleBleOnly}
-              activeOpacity={0.8}
-            >
-              <Bluetooth size={12} color={bleOnlyEnabled ? '#fff' : '#1d4ed8'} />
-              <Text style={[styles.dtnToggleText, bleOnlyEnabled && { color: '#fff' }]}>
-                {bleOnlyEnabled ? 'BLE-Only: ON' : 'BLE-Only Demo'}
-              </Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={[styles.dtnToggleBtn, dtnStatus?.manualDisasterMode && styles.dtnToggleBtnRed]}
-              onPress={handleToggleDisasterCache}
-              activeOpacity={0.8}
-            >
-              <Database size={12} color={dtnStatus?.manualDisasterMode ? '#fff' : '#b91c1c'} />
-              <Text style={[styles.dtnToggleText, dtnStatus?.manualDisasterMode && { color: '#fff' }]}>
-                {dtnStatus?.manualDisasterMode ? 'Cache Mode: ON' : 'Disaster Cache'}
-              </Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={styles.dtnSyncBtn}
-              onPress={handleSyncDtnNow}
-              disabled={syncingDtn}
-              activeOpacity={0.8}
-            >
-              <RefreshCw size={12} color="#0f766e" />
-              <Text style={styles.dtnSyncText}>{syncingDtn ? '...' : 'Sync'}</Text>
-            </TouchableOpacity>
-          </View>
-
-          <View style={[styles.dtnControlsRow, { marginTop: 6 }]}>
-            <TouchableOpacity
-              style={styles.dtnSimBtn}
-              onPress={handleSimulateFloodCache}
-              activeOpacity={0.8}
-            >
-              <Database size={12} color="#ffffff" />
-              <Text style={styles.dtnSimText}>Simulate Flood Cache (This Phone)</Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={styles.dtnClearBtn}
-              onPress={handleClearDtnCache}
-              activeOpacity={0.8}
-            >
-              <Trash2 size={12} color="#64748b" />
-            </TouchableOpacity>
-          </View>
-        </View>
+          );
+        })()}
 
         {/* Clean Neutral Action Row with Explicit Group Call */}
         <View style={styles.actionRow}>
@@ -1323,9 +1293,14 @@ const styles = StyleSheet.create({
     marginHorizontal: 16,
     marginTop: 6,
     marginBottom: 4,
-    padding: 12,
+    padding: 14,
     borderWidth: 1,
     borderColor: '#E2E8F0',
+    shadowColor: '#0F172A',
+    shadowOpacity: 0.04,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 2 },
+    elevation: 1,
   },
   dtnHeaderRow: {
     flexDirection: 'row',
@@ -1333,53 +1308,57 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     marginBottom: 6,
   },
+  dtnSummaryRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 4,
+  },
   dtnTitle: {
     color: '#0F172A',
-    fontSize: 12,
-    fontWeight: '800',
-    letterSpacing: 0.2,
+    fontSize: 13,
+    fontWeight: '700',
+    letterSpacing: -0.1,
   },
   dtnStatePill: {
-    paddingHorizontal: 8,
+    paddingHorizontal: 9,
     paddingVertical: 3,
     borderRadius: 999,
     borderWidth: 1,
   },
   dtnStateText: {
-    fontSize: 9,
-    fontWeight: '800',
-    letterSpacing: 0.3,
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 0.2,
   },
   dtnMetaText: {
-    color: '#334155',
+    color: '#475569',
     fontSize: 11,
-    fontWeight: '600',
-    marginBottom: 3,
+    fontWeight: '500',
   },
   dtnSubMetaText: {
     color: '#047857',
     fontSize: 10,
     fontWeight: '600',
-    marginBottom: 6,
   },
   dtnControlsRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    marginTop: 6,
+    marginTop: 10,
   },
   dtnToggleBtn: {
     flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 4,
-    paddingVertical: 7,
-    paddingHorizontal: 8,
+    gap: 5,
+    paddingVertical: 8,
+    paddingHorizontal: 10,
     borderRadius: 10,
     backgroundColor: '#F1F5F9',
     borderWidth: 1,
-    borderColor: '#CBD5E1',
+    borderColor: '#E2E8F0',
   },
   dtnToggleBtnBlue: {
     backgroundColor: '#1D4ED8',
@@ -1391,88 +1370,91 @@ const styles = StyleSheet.create({
   },
   dtnToggleText: {
     color: '#1E293B',
-    fontSize: 10,
-    fontWeight: '800',
+    fontSize: 11,
+    fontWeight: '600',
   },
   dtnSyncBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 4,
-    paddingVertical: 7,
-    paddingHorizontal: 10,
+    paddingVertical: 8,
+    paddingHorizontal: 12,
     borderRadius: 10,
-    backgroundColor: '#CCFBF1',
+    backgroundColor: '#F0FDFA',
     borderWidth: 1,
-    borderColor: '#5EEAD4',
+    borderColor: '#99F6E4',
   },
   dtnSyncText: {
     color: '#0F766E',
-    fontSize: 10,
-    fontWeight: '800',
+    fontSize: 11,
+    fontWeight: '700',
   },
   dtnListBox: {
     marginTop: 6,
-    marginBottom: 4,
+    marginBottom: 2,
     backgroundColor: '#F8FAFC',
-    borderRadius: 10,
+    borderRadius: 12,
     borderWidth: 1,
     borderColor: '#E2E8F0',
-    padding: 6,
-    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
   },
   dtnListRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
     gap: 8,
-    paddingVertical: 3,
+    paddingVertical: 6,
     borderBottomWidth: 0.5,
     borderBottomColor: '#E2E8F0',
   },
+  dtnEntryDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+  },
   dtnListName: {
-    fontSize: 10,
-    fontWeight: '800',
+    fontSize: 11,
+    fontWeight: '700',
     color: '#0F172A',
   },
   dtnListSub: {
-    fontSize: 9,
-    fontWeight: '500',
+    fontSize: 10,
+    fontWeight: '400',
     color: '#64748B',
+    marginTop: 1,
   },
   dtnAckBadge: {
-    paddingHorizontal: 6,
-    paddingVertical: 2,
+    paddingHorizontal: 8,
+    paddingVertical: 2.5,
     borderRadius: 999,
     borderWidth: 1,
   },
   dtnAckBadgeText: {
-    fontSize: 8,
-    fontWeight: '800',
+    fontSize: 9,
+    fontWeight: '700',
   },
   dtnSimBtn: {
-    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 6,
     paddingVertical: 8,
-    paddingHorizontal: 10,
+    paddingHorizontal: 12,
     borderRadius: 10,
-    backgroundColor: '#0F766E',
+    backgroundColor: '#0F172A',
   },
   dtnSimText: {
     color: '#FFFFFF',
-    fontSize: 10,
-    fontWeight: '800',
+    fontSize: 11,
+    fontWeight: '700',
   },
   dtnClearBtn: {
     paddingVertical: 8,
     paddingHorizontal: 10,
     borderRadius: 10,
-    backgroundColor: '#F1F5F9',
+    backgroundColor: '#F8FAFC',
     borderWidth: 1,
-    borderColor: '#CBD5E1',
+    borderColor: '#E2E8F0',
     alignItems: 'center',
     justifyContent: 'center',
   },

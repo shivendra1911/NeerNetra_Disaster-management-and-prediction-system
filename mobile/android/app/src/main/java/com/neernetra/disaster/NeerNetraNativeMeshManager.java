@@ -2997,8 +2997,11 @@ public class NeerNetraNativeMeshManager {
             }
 
             case PKT_SOS: {
-                // Single-SOS privacy rule: cache & relay ONLY this SOS victim's record (not bystander GPS)
+                // Single-SOS privacy rule: cache & relay victim's record and auto-arm DTN cache if offline
                 recordSosForDtn(effectiveCallerId, effectiveName, payloadObj);
+                if (!hasValidatedInternet) {
+                    setZoneDisasterActive(true, "PEER_SOS");
+                }
                 String notes = payloadObj != null ? payloadObj.optString("notes", "Emergency SOS received over mesh!") : "Emergency SOS received over mesh!";
                 Bundle b = new Bundle();
                 b.putString("caller_id", effectiveCallerId);
@@ -3154,10 +3157,18 @@ public class NeerNetraNativeMeshManager {
 
     public String reportLocalTremor(double deltaG, long durationMs, String sectorId, int activeNodesOverride, boolean simulate, boolean forceQuorum) {
         String myNodeId = getOrCreateLocalNodeId(appContext);
-        double lat = hasLocalGps ? localLat : 27.6015;
-        double lng = hasLocalGps ? localLng : 77.5975;
+        if (!hasLocalGps) {
+            Log.w(TAG, "[QuorumEngine] Skipping local tremor broadcast without a real GPS fix.");
+            return "NO_GPS";
+        }
+        double lat = localLat;
+        double lng = localLng;
         String effSector = deriveSectorId(lat, lng, sectorId);
         int totalNodes = activeNodesOverride > 0 ? Math.max(3, activeNodesOverride) : countNearbyActiveNodes(lat, lng, 2500.0);
+        // Auto-arm emergency cache when offline so node locations propagate automatically
+        if (!hasValidatedInternet) {
+            setZoneDisasterActive(true, "LOCAL_TREMOR");
+        }
 
         // Broadcast TREMOR_REPORT (t=12) across mesh (TTL=16)
         try {
@@ -3199,10 +3210,18 @@ public class NeerNetraNativeMeshManager {
 
     public String reportLocalCollapse(double peakG, long freeFallMs, String sectorId, int activeNodesOverride, boolean simulate, boolean forceQuorum) {
         String myNodeId = getOrCreateLocalNodeId(appContext);
-        double lat = hasLocalGps ? localLat : 27.6015;
-        double lng = hasLocalGps ? localLng : 77.5975;
+        if (!hasLocalGps) {
+            Log.w(TAG, "[QuorumEngine] Skipping local collapse broadcast without a real GPS fix.");
+            return "NO_GPS";
+        }
+        double lat = localLat;
+        double lng = localLng;
         String effSector = deriveSectorId(lat, lng, sectorId);
         int totalNodes = activeNodesOverride > 0 ? Math.max(3, activeNodesOverride) : countNearbyActiveNodes(lat, lng, 1500.0);
+        // Auto-arm emergency cache when offline so fallen node locations propagate automatically
+        if (!hasValidatedInternet) {
+            setZoneDisasterActive(true, "LOCAL_COLLAPSE");
+        }
 
         // Broadcast COLLAPSE_REPORT (t=13) across mesh (TTL=24)
         try {
@@ -3942,6 +3961,12 @@ public class NeerNetraNativeMeshManager {
         dtnTrickleIntervalMs = localBatteryPct < DTN_BATTERY_LOW_PCT ? 60_000L : TRICKLE_IMIN_MS;
         dtnTrickleMatchCount.set(0);
 
+        // Auto-join emergency cache tree if an offline neighbor carries an active emergency cache
+        String peerReason = peerDigest.optString("reason", "").trim();
+        if (peerCount > 0 && !peerReason.isEmpty() && !"NORMAL".equalsIgnoreCase(peerReason) && !hasValidatedInternet) {
+            setZoneDisasterActive(true, peerReason);
+        }
+
         // CRITICAL 4TH-PHONE FIX: If WE are online / empty (localCount == 0, NORMAL_OFF) OR the peer has entries we lack,
         // reply DIRECTLY with our own CACHE_DIGEST (even count=0!) so the peer pushes its CACHE_DELTA to us immediately!
         if (peerCount > 0 && (localCount == 0 || peerCount > localCount || peerDirtySos > localDirtySos)) {
@@ -4152,7 +4177,6 @@ public class NeerNetraNativeMeshManager {
                 }
                 String[] defaults = new String[]{
                     "https://data-sih-three.vercel.app",
-                    "https://data-sih.vercel.app",
                     "http://192.168.31.205:3000",
                     "http://127.0.0.1:3000"
                 };

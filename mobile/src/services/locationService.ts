@@ -6,12 +6,12 @@ export interface GeoLocation {
   accuracy?: number | null;
 }
 
-export const getCurrentDeviceLocation = async (): Promise<GeoLocation> => {
+export const getCurrentDeviceLocation = async (): Promise<GeoLocation | null> => {
   try {
     const { status } = await Location.requestForegroundPermissionsAsync().catch(() => ({ status: 'denied' }));
     if (status !== 'granted') {
-      console.warn('[LocationService] Permission denied. Returning fallback zone coordinates.');
-      return { lat: 28.5460, lng: 77.2734 };
+      console.warn('[LocationService] Permission denied; no synthetic fallback returned.');
+      return null;
     }
 
     // 1. Fast path: Instant cached fused location from Android OS (< 10ms)
@@ -26,10 +26,10 @@ export const getCurrentDeviceLocation = async (): Promise<GeoLocation> => {
       }
     } catch {}
 
-    // 2. Active location request with 3.5s race timeout
+    // 2. Active location request with 4s race timeout
     const location = await Promise.race([
       Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced }),
-      new Promise<any>((resolve) => setTimeout(() => resolve(null), 3500)),
+      new Promise<any>((resolve) => setTimeout(() => resolve(null), 4000)),
     ]);
 
     if (location?.coords?.latitude && location?.coords?.longitude) {
@@ -40,10 +40,10 @@ export const getCurrentDeviceLocation = async (): Promise<GeoLocation> => {
       };
     }
 
-    return { lat: 28.5460, lng: 77.2734 };
+    return null;
   } catch (error) {
     console.warn('[LocationService] Failed to acquire GPS position:', error);
-    return { lat: 28.5460, lng: 77.2734 };
+    return null;
   }
 };
 

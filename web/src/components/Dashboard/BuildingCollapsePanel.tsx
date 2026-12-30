@@ -18,6 +18,17 @@ export interface CollapseCluster {
   max_peak_g: number;
   average_confidence: number;
   elapsed_seconds?: number;
+  total_active_phones?: number;
+  quorum_threshold?: number;
+  reporting_devices_details?: Array<{
+    device_id: string;
+    phone_model?: string;
+    peak_g: number;
+    free_fall_ms?: number;
+    timestamp: string;
+    lat?: number;
+    lng?: number;
+  }>;
   area_name?: string;
   disaster_type?: string;
   disaster_title?: string;
@@ -57,18 +68,25 @@ export default function BuildingCollapsePanel({
   useEffect(() => {
     if (propClusters && propClusters.length > 0) {
       setClusters(propClusters);
-      return;
     }
     fetchClusters();
-    const timer = setInterval(fetchClusters, 2000);
+    const timer = setInterval(fetchClusters, 2500);
     return () => clearInterval(timer);
   }, [propClusters]);
 
   const totalTrapped = clusters.reduce((acc, c) => acc + (c.trapped_headcount || c.reporting_devices.length), 0);
-  const confirmedCount = clusters.filter((c) => c.status === "CONFIRMED_COLLAPSE" || (c.reporting_devices && c.reporting_devices.length >= 3)).length;
+  const confirmedCount = clusters.filter((c) => {
+    const thr = c.quorum_threshold || 3;
+    return c.status === "CONFIRMED_COLLAPSE" || (c.reporting_devices && c.reporting_devices.length >= thr);
+  }).length;
 
   const handleDispatch = (cid: string) => {
     setDispatchedIds((prev) => new Set(prev).add(cid));
+    fetch("/api/collapse/dispatch-usar", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cluster_id: cid }),
+    }).catch(() => {});
     if (onDispatchUSAR) {
       onDispatchUSAR(cid);
     }
@@ -245,8 +263,10 @@ export default function BuildingCollapsePanel({
         ) : (
           clusters.map((cluster) => {
             const phoneCount = cluster.reporting_devices ? cluster.reporting_devices.length : 1;
-            const isConfirmed = cluster.status === "CONFIRMED_COLLAPSE" || phoneCount >= 3;
-            const isDispatched = dispatchedIds.has(cluster.cluster_id);
+            const threshold = cluster.quorum_threshold || 3;
+            const activeNodes = cluster.total_active_phones || Math.max(3, phoneCount);
+            const isConfirmed = cluster.status === "CONFIRMED_COLLAPSE" || phoneCount >= threshold;
+            const isDispatched = dispatchedIds.has(cluster.cluster_id) || Boolean((cluster as any).dispatched);
             const area = cluster.area_name || getLocalityLabel(cluster.centroid_lat, cluster.centroid_lng);
 
             return (
@@ -265,10 +285,10 @@ export default function BuildingCollapsePanel({
                   <div className="mb-3.5 p-3 rounded-xl bg-red-600 text-white shadow-sm flex flex-col gap-1 border border-red-700">
                     <div className="flex items-center gap-2 font-black text-xs uppercase tracking-wider">
                       <span className="w-2.5 h-2.5 rounded-full bg-white animate-ping" />
-                      <span>🚨 DISASTER CONFIRMED: 3+ PHONES DROPPED IN THIS AREA</span>
+                      <span>DISASTER CONFIRMED: {phoneCount}/{activeNodes} PHONES DROPPED</span>
                     </div>
                     <p className="text-xs text-red-50 leading-relaxed font-medium">
-                      In <strong className="text-white underline">{area}</strong>, 3+ phones dropped simultaneously (&gt;3.5g kinetic impact &amp; freefall), confirming a <strong>Structural Building Collapse</strong>. USAR rescue brigade is dispatched.
+                      In <strong className="text-white underline">{area}</strong>, {phoneCount} phones dropped simultaneously within 100m, meeting the {threshold}-phone threshold.
                     </p>
                   </div>
                 )}
@@ -286,18 +306,18 @@ export default function BuildingCollapsePanel({
                             : "bg-amber-500 text-white"
                         }`}
                       >
-                        {isConfirmed ? "Quorum Reached — Disaster Confirmed" : "Analyzing Kinetic Shockwave"}
+                        {isConfirmed ? "Quorum Reached — Confirmed" : "Awaiting Quorum"}
                       </span>
                     </div>
 
                     <div className="flex items-center gap-2 text-xs font-semibold text-slate-700">
                       <span className="text-red-700 font-black text-sm">
-                        {phoneCount} / 3
+                        {phoneCount} / {threshold}
                       </span>
-                      <span>Phones Hit Acceleration &amp; Fall Threshold (&gt; 3.5g)</span>
+                      <span>devices dropped ({activeNodes} active nearby)</span>
                       <span className="text-slate-400">•</span>
                       <span className="text-slate-600 font-mono text-[11px]">
-                        {isConfirmed ? "100% QUORUM CONFIRMED" : `${Math.min(100, Math.round((phoneCount / 3) * 100))}% towards quorum`}
+                        {isConfirmed ? "CONFIRMED" : `${Math.min(100, Math.round((phoneCount / Math.max(1, threshold)) * 100))}%`}
                       </span>
                     </div>
 
@@ -305,18 +325,25 @@ export default function BuildingCollapsePanel({
                     <div className="p-2.5 rounded-xl bg-white/90 border border-slate-200 text-xs space-y-1.5 shadow-2xs">
                       <div className="text-[11px] font-extrabold text-slate-700 uppercase tracking-wider flex items-center gap-1.5">
                         <Smartphone className="w-3.5 h-3.5 text-slate-600" />
-                        <span>Fallen Devices in 100m Sector ({phoneCount} Phones):</span>
+                        <span>Fallen Devices in 100m Sector ({phoneCount}):</span>
                       </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-0.5">
-                        {cluster.reporting_devices.map((devId, idx) => (
-                          <div
-                            key={devId}
-                            className="p-1.5 rounded-lg bg-red-50 border border-red-200 text-[11px] font-mono flex items-center justify-between text-red-900"
-                          >
-                            <span className="truncate font-bold">📱 Phone {idx + 1} ({devId.slice(0, 10)})</span>
-                            <span className="font-black text-red-600 shrink-0 text-[10px]">FALLEN</span>
-                          </div>
-                        ))}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-0.5">
+                        {cluster.reporting_devices.map((devId, idx) => {
+                          const det = cluster.reporting_devices_details?.find((d) => d.device_id === devId);
+                          return (
+                            <div
+                              key={devId}
+                              className="p-1.5 rounded-lg bg-red-50 border border-red-200 text-[11px] font-mono flex items-center justify-between gap-2 text-red-900"
+                            >
+                              <span className="truncate font-bold">
+                                {det?.phone_model || `Device ${idx + 1} (${devId.slice(-6)})`}
+                              </span>
+                              <span className="font-black text-red-600 shrink-0 text-[10px]">
+                                {det?.peak_g ? `${det.peak_g.toFixed(1)}G` : "FALLEN"}
+                              </span>
+                            </div>
+                          );
+                        })}
                       </div>
                     </div>
 

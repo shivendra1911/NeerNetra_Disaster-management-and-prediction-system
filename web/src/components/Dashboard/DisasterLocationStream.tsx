@@ -158,11 +158,11 @@ export default function DisasterLocationStream() {
             <div className="flex items-center gap-2">
               <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-ping inline-block" />
               <h3 className="font-extrabold text-base tracking-tight text-[#f8fafc]">
-                Disaster Live GPS Telemetry Stream (5-Second High-Frequency Tracker)
+                Live Device Telemetry
               </h3>
             </div>
             <p className="text-xs text-slate-300 mt-0.5">
-              Continuous live breadcrumb coordinates captured every 5000ms from all connected field phones and mesh nodes
+              Real-time GPS coordinates from connected phones
             </p>
           </div>
         </div>

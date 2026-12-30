@@ -5,6 +5,7 @@ import path from "path";
 import { CitizenLocation } from "@/lib/types";
 import { isGenuineDevice } from "@/lib/deviceFilter";
 import { supabase } from "@/lib/supabase";
+import { isValidGps } from "@/lib/sentinelState";
 
 export interface DTNCacheRecord {
   device_uuid: string;
@@ -114,34 +115,53 @@ function parseDtnNotes(notes?: string): Record<string, string> {
 }
 
 async function mergeSupabaseDtnRows() {
-  // Fast bounded read-back so Vercel serverless instances share uploaded DTN data cleanly!
+  // Read back persisted DTN rows so Vercel serverless instances share uploaded cache cleanly.
   try {
     const cutoffIso = new Date(Date.now() - MAX_AGE_MS).toISOString();
-    const queryPromise = supabase
+    const clearQuery = supabase
+      .from("sos_alerts")
+      .select("created_at")
+      .eq("sos_type", "DTN_CACHE_CLEAR")
+      .gte("created_at", cutoffIso)
+      .order("created_at", { ascending: false })
+      .limit(1);
+    const dataQuery = supabase
       .from("sos_alerts")
       .select("device_id,lat,lng,status,sos_type,battery_level,notes,created_at")
       .in("sos_type", ["DTN_CACHED_SOS", "DTN_CACHED_LOCATION"])
       .gte("created_at", cutoffIso)
       .order("created_at", { ascending: false })
       .limit(500);
+
     const timeoutPromise = new Promise<{ data: null }>((resolve) =>
-      setTimeout(() => resolve({ data: null }), 1800)
+      setTimeout(() => resolve({ data: null }), 3500)
     );
-    const { data } = (await Promise.race([queryPromise, timeoutPromise])) as any;
+    const [clearRes, dataRes] = (await Promise.race([
+      Promise.all([clearQuery, dataQuery]),
+      timeoutPromise.then(() => [{ data: null }, { data: null }]),
+    ])) as any;
+
+    const clearedAtMs =
+      Array.isArray(clearRes?.data) && clearRes.data[0]?.created_at
+        ? Date.parse(clearRes.data[0].created_at) || 0
+        : 0;
+    const data = dataRes?.data;
     if (!Array.isArray(data)) return;
 
     const store = global.__NEERNETRA_DTN_CACHE__! as Map<string, DTNCacheRecord>;
+    const derivedUploads = new Map<string, GatewayUploadEvent>();
     for (const row of data) {
+      const rowMs = Date.parse(row.created_at) || 0;
+      if (clearedAtMs > 0 && rowMs <= clearedAtMs) continue;
+      if (!isValidGps(row.lat, row.lng)) continue;
+
       const id = String(row.device_id || "").trim();
       const meta = parseDtnNotes(row.notes);
       const name = meta.NAME || `Citizen [${id.slice(-4)}]`;
       if (!id || !isGenuineDevice(id, name)) continue;
       const seq = Math.max(1, parseInt(meta.DTN_SEQ || meta.SEQ || "1", 10) || 1);
-      const existing = store.get(id);
-      if (existing && existing.seq >= seq) continue;
-
-      const capMs = meta.CAPTURED ? Date.parse(meta.CAPTURED) : Date.parse(row.created_at);
-      const syncMs = Date.parse(row.created_at) || Date.now();
+      const capMs = meta.CAPTURED ? Date.parse(meta.CAPTURED) : rowMs;
+      const syncMs = rowMs || Date.now();
       const pathArr = meta.PATH ? meta.PATH.split("->").filter(Boolean) : [id.slice(-4)];
       const gw = meta.GW || "cloud_gateway";
       const hops = Math.max(0, parseInt(meta.HOPS || String(Math.max(0, pathArr.length - 1)), 10) || 0);
@@ -153,11 +173,42 @@ async function mergeSupabaseDtnRows() {
           ? "HELPING"
           : "SAFE";
 
+      // Derive gateway upload batches across cold starts
+      const batchBucket = Math.floor(syncMs / 10_000);
+      const derivedKey = `gw_${gw.slice(-6)}_${batchBucket}`;
+      const existingBatch = derivedUploads.get(derivedKey);
+      if (!existingBatch) {
+        derivedUploads.set(derivedKey, {
+          batch_id: derivedKey,
+          gateway_device_id: gw,
+          gateway_name: `GW [${gw.slice(-4)}]`,
+          uploaded_at_ms: syncMs,
+          uploaded_at_iso: new Date(syncMs).toISOString(),
+          accepted_count: 1,
+          sos_count: status === "SOS" ? 1 : 0,
+          sample_ids: [id],
+        });
+      } else {
+        if (!existingBatch.sample_ids.includes(id)) {
+          existingBatch.accepted_count += 1;
+          if (status === "SOS") existingBatch.sos_count += 1;
+          if (existingBatch.sample_ids.length < 6) existingBatch.sample_ids.push(id);
+        }
+      }
+
+      const existing = store.get(id);
+      if (existing) {
+        const gws = new Set(existing.relayed_by_gateways || []);
+        gws.add(gw);
+        existing.relayed_by_gateways = Array.from(gws);
+        if (existing.seq >= seq) continue;
+      }
+
       store.set(id, {
         device_uuid: id,
         name,
-        lat: Number(row.lat) || 0,
-        lng: Number(row.lng) || 0,
+        lat: Number(row.lat),
+        lng: Number(row.lng),
         accuracy_radius_m: acc,
         captured_at_ms: Number.isFinite(capMs) ? capMs : syncMs,
         captured_at_iso: new Date(Number.isFinite(capMs) ? capMs : syncMs).toISOString(),
@@ -170,9 +221,15 @@ async function mergeSupabaseDtnRows() {
         mesh_hops: hops,
         relay_path: pathArr,
         relayed_via_gateway: gw,
-        relayed_by_gateways: [gw],
+        relayed_by_gateways: existing?.relayed_by_gateways || [gw],
         is_stale_gps: meta.STALE === "1",
       });
+    }
+
+    if ((!global.__NEERNETRA_DTN_UPLOADS__ || global.__NEERNETRA_DTN_UPLOADS__.length === 0) && derivedUploads.size > 0) {
+      global.__NEERNETRA_DTN_UPLOADS__ = Array.from(derivedUploads.values())
+        .sort((a, b) => b.uploaded_at_ms - a.uploaded_at_ms)
+        .slice(0, 20);
     }
   } catch {}
 }
@@ -225,7 +282,33 @@ export async function DELETE() {
     global.__NEERNETRA_CITIZENS__ = global.__NEERNETRA_CITIZENS__.filter((c) => !c.is_cached_dtn);
   }
   saveDiskCacheSafe();
-  return NextResponse.json({ success: true, cleared: true }, { headers: corsHeaders });
+
+  let cloudCleared = false;
+  try {
+    const { error: delErr } = await supabase
+      .from("sos_alerts")
+      .delete()
+      .in("sos_type", ["DTN_CACHED_SOS", "DTN_CACHED_LOCATION"]);
+    if (!delErr) {
+      cloudCleared = true;
+    } else {
+      // RLS fallback: append a timestamp watermark so cold-started lambdas ignore older DTN rows
+      const { error: markerErr } = await supabase.from("sos_alerts").insert([
+        {
+          device_id: "ADMIN_DTN_CLEAR",
+          lat: 0,
+          lng: 0,
+          status: "CLEARED",
+          sos_type: "DTN_CACHE_CLEAR",
+          battery_level: 100,
+          notes: `DTN cache cleared at ${new Date().toISOString()}`,
+        },
+      ]);
+      cloudCleared = !markerErr;
+    }
+  } catch {}
+
+  return NextResponse.json({ success: true, cleared: true, cloud_cleared: cloudCleared }, { headers: corsHeaders });
 }
 
 export async function POST(req: NextRequest) {
@@ -312,8 +395,12 @@ export async function POST(req: NextRequest) {
       let finalLng = ln;
       let finalAcc = acc;
       let finalStale = isStaleGps;
-      const incomingHasGps = Math.abs(la) > 0.001 || Math.abs(ln) > 0.001;
-      const existingHasGps = existing && (Math.abs(existing.lat) > 0.001 || Math.abs(existing.lng) > 0.001);
+      const incomingHasGps = isValidGps(la, ln);
+      const existingHasGps = existing && isValidGps(existing.lat, existing.lng);
+      if (!incomingHasGps && !existingHasGps) {
+        rejected.push({ id, reason: "missing_gps_coordinates" });
+        continue;
+      }
       if (existingHasGps && existing && (!incomingHasGps || (acc > 250 && existing.accuracy_radius_m <= 250))) {
         finalLat = existing.lat;
         finalLng = existing.lng;
@@ -351,7 +438,7 @@ export async function POST(req: NextRequest) {
         id: `cit-${id.replace(/[^a-zA-Z0-9_-]/g, "")}`,
         device_uuid: id,
         name,
-        phone: "Offline Mesh Node",
+        phone: "",
         lat: finalLat,
         lng: finalLng,
         is_live: minsAgo < 3,
@@ -363,7 +450,6 @@ export async function POST(req: NextRequest) {
         sos_type: status === "SOS" ? `DTN_CACHED_SOS (${sosType})` : "DTN_CACHED_LOCATION",
         mesh_hops: hops,
         mesh_relay_chain: [...rec.relay_path, `GW:${gatewayId.slice(-4)}`],
-        zone_id: "chamoli_01",
         medical_distress: status === "SOS" ? "WATER_RISING" : "NONE",
         is_cached_dtn: true,
         relayed_via_gateway: gatewayId,
@@ -407,23 +493,34 @@ export async function POST(req: NextRequest) {
       saveDiskCacheSafe();
     }
 
-    // Schema-safe Supabase sos_alerts persistence (no unverified mesh_hops column!) in 100-row chunks
+    // Schema-safe AWAITED Supabase sos_alerts persistence in 100-row chunks so Vercel never drops writes!
+    let supabasePersisted = 0;
+    let supabaseError: string | null = null;
     if (updatedRecords.length > 0) {
       try {
-        const rows = updatedRecords.map((r) => ({
-          device_id: r.device_uuid,
-          lat: r.lat,
-          lng: r.lng,
-          status: r.status,
-          sos_type: r.status === "SOS" ? "DTN_CACHED_SOS" : "DTN_CACHED_LOCATION",
-          battery_level: r.battery_pct,
-          notes: `${r.name} | DTN_SEQ:${r.seq} | GW:${r.relayed_via_gateway} | HOPS:${r.mesh_hops} | ACC:${Math.round(r.accuracy_radius_m)} | BAT:${r.battery_pct} | REASON:${r.sos_type} | STALE:${r.is_stale_gps ? 1 : 0} | PATH:${r.relay_path.join("->")} | CAPTURED:${r.captured_at_iso}`,
-        }));
+        const rows = updatedRecords
+          .filter((r) => isValidGps(r.lat, r.lng))
+          .map((r) => ({
+            device_id: r.device_uuid,
+            lat: r.lat,
+            lng: r.lng,
+            status: r.status,
+            sos_type: r.status === "SOS" ? "DTN_CACHED_SOS" : "DTN_CACHED_LOCATION",
+            battery_level: r.battery_pct,
+            notes: `${r.name} | DTN_SEQ:${r.seq} | GW:${r.relayed_via_gateway} | HOPS:${r.mesh_hops} | ACC:${Math.round(r.accuracy_radius_m)} | BAT:${r.battery_pct} | REASON:${r.sos_type} | STALE:${r.is_stale_gps ? 1 : 0} | PATH:${r.relay_path.join("->")} | CAPTURED:${r.captured_at_iso}`,
+          }));
         for (let i = 0; i < rows.length; i += 100) {
           const chunk = rows.slice(i, i + 100);
-          Promise.resolve(supabase.from("sos_alerts").insert(chunk)).catch(() => {});
+          const { error } = await supabase.from("sos_alerts").insert(chunk);
+          if (error) {
+            supabaseError = error.message;
+          } else {
+            supabasePersisted += chunk.length;
+          }
         }
-      } catch {}
+      } catch (err: any) {
+        supabaseError = err?.message || "supabase_insert_failed";
+      }
     }
 
     return NextResponse.json(
@@ -436,6 +533,8 @@ export async function POST(req: NextRequest) {
         rejected,
         total_synced: acceptedAcks.length,
         total_cached: store.size,
+        supabase_persisted: supabasePersisted,
+        ...(supabaseError ? { supabase_error: supabaseError } : {}),
       },
       { headers: corsHeaders }
     );

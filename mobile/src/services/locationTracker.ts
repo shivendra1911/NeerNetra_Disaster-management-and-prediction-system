@@ -5,7 +5,7 @@ import { getDeviceModelName, sendHighFrequencyTelemetry } from './api';
 import { setNativeLocalLocation } from './gattServerBridge';
 
 const LAST_KNOWN_LOCATION_KEY = '@neernetra_last_known_location_v1';
-const BASE_URL = process.env.EXPO_PUBLIC_API_URL || 'https://data-sih.vercel.app';
+const BASE_URL = process.env.EXPO_PUBLIC_API_URL || 'https://data-sih-three.vercel.app';
 
 let locationIntervalTimer: any = null;
 
@@ -31,20 +31,48 @@ export const getLastKnownLocation = async (): Promise<LocationSyncPayload | null
 
 export const syncCurrentLocationToBackend = async (deviceUuid: string, zoneId: string = 'local_sector'): Promise<boolean> => {
   try {
-    let lat = 27.6015;
-    let lng = 77.5975;
-    let altitude: number | null = 180;
-    let accuracy: number | null = 5.0;
+    let lat: number | null = null;
+    let lng: number | null = null;
+    let altitude: number | null = null;
+    let accuracy: number | null = null;
 
     const { status } = await Location.requestForegroundPermissionsAsync();
     if (status === 'granted') {
-      const currentPos = await Location.getCurrentPositionAsync({
-        accuracy: Location.Accuracy.Balanced,
-      });
-      lat = currentPos.coords.latitude;
-      lng = currentPos.coords.longitude;
-      altitude = currentPos.coords.altitude;
-      accuracy = currentPos.coords.accuracy;
+      try {
+        const lastKnown = await Location.getLastKnownPositionAsync();
+        if (lastKnown?.coords && (Math.abs(lastKnown.coords.latitude) > 0.001 || Math.abs(lastKnown.coords.longitude) > 0.001)) {
+          lat = lastKnown.coords.latitude;
+          lng = lastKnown.coords.longitude;
+          altitude = lastKnown.coords.altitude;
+          accuracy = lastKnown.coords.accuracy;
+        }
+      } catch {}
+      try {
+        const freshPromise = Location.getCurrentPositionAsync({
+          accuracy: Location.Accuracy.Balanced,
+        });
+        const timeoutPromise = new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000));
+        const currentPos: any = await Promise.race([freshPromise, timeoutPromise]);
+        if (currentPos?.coords && (Math.abs(currentPos.coords.latitude) > 0.001 || Math.abs(currentPos.coords.longitude) > 0.001)) {
+          lat = currentPos.coords.latitude;
+          lng = currentPos.coords.longitude;
+          altitude = currentPos.coords.altitude;
+          accuracy = currentPos.coords.accuracy;
+        }
+      } catch {}
+    }
+
+    if (lat === null || lng === null) {
+      const cached = await getLastKnownLocation();
+      if (cached && (Math.abs(cached.lat) > 0.001 || Math.abs(cached.lng) > 0.001)) {
+        lat = cached.lat;
+        lng = cached.lng;
+        altitude = cached.altitude ?? null;
+        accuracy = cached.accuracy ?? null;
+      } else {
+        console.warn('[LocationTracker] No valid GPS fix yet; skipping sync rather than sending fake coordinates.');
+        return false;
+      }
     }
 
     const phoneModel = getDeviceModelName();
@@ -69,13 +97,10 @@ export const syncCurrentLocationToBackend = async (deviceUuid: string, zoneId: s
     const SUPABASE_ANON_KEY = 'sb_publishable_sqCaR-QnTPSE2PVW3FmCtg_AKwBWJpN';
 
     const syncEndpoints = [
-      'http://192.168.31.205:3000/api/location/sync',
-      'http://127.0.0.1:3000/api/location/sync',
-      'http://localhost:3000/api/location/sync',
-      'http://10.0.2.2:3000/api/location/sync',
-      'https://data-sih.vercel.app/api/location/sync',
       'https://data-sih-three.vercel.app/api/location/sync',
       `${BASE_URL}/api/location/sync`,
+      'http://192.168.31.205:3000/api/location/sync',
+      'http://127.0.0.1:3000/api/location/sync',
     ];
 
     await Promise.allSettled([
@@ -175,18 +200,17 @@ export const start5SecDisasterLocationStream = (deviceUuid: string) => {
   
   const pushLocationBreadcrumb = async () => {
     try {
-      let lat = 27.6015;
-      let lng = 77.5975;
-      let altitude: number | null = 184;
-      let accuracy: number | null = 5.0;
-      let speed: number | null = 0;
+      let lat: number | null = null;
+      let lng: number | null = null;
+      let altitude: number | null = null;
+      let accuracy: number | null = null;
+      let speed: number | null = null;
 
       const { status } = await Location.requestForegroundPermissionsAsync();
       if (status === 'granted') {
-        // Fast instant fallback from last known hardware fix
         try {
           const lastLoc = await Location.getLastKnownPositionAsync();
-          if (lastLoc && lastLoc.coords) {
+          if (lastLoc?.coords && (Math.abs(lastLoc.coords.latitude) > 0.001 || Math.abs(lastLoc.coords.longitude) > 0.001)) {
             lat = lastLoc.coords.latitude;
             lng = lastLoc.coords.longitude;
             altitude = lastLoc.coords.altitude;
@@ -195,21 +219,32 @@ export const start5SecDisasterLocationStream = (deviceUuid: string) => {
           }
         } catch {}
 
-        // Race with 3500ms timeout so 5s loop never hangs on GPS acquisition
         try {
           const freshPromise = Location.getCurrentPositionAsync({
             accuracy: Location.Accuracy.Balanced,
           });
           const timeoutPromise = new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500));
-          const fresh = await Promise.race([freshPromise, timeoutPromise]);
-          if (fresh && (fresh as any).coords) {
-            lat = (fresh as any).coords.latitude;
-            lng = (fresh as any).coords.longitude;
-            altitude = (fresh as any).coords.altitude;
-            accuracy = (fresh as any).coords.accuracy;
-            speed = (fresh as any).coords.speed;
+          const fresh: any = await Promise.race([freshPromise, timeoutPromise]);
+          if (fresh?.coords && (Math.abs(fresh.coords.latitude) > 0.001 || Math.abs(fresh.coords.longitude) > 0.001)) {
+            lat = fresh.coords.latitude;
+            lng = fresh.coords.longitude;
+            altitude = fresh.coords.altitude;
+            accuracy = fresh.coords.accuracy;
+            speed = fresh.coords.speed;
           }
         } catch {}
+      }
+
+      if (lat === null || lng === null) {
+        const cached = await getLastKnownLocation();
+        if (cached && (Math.abs(cached.lat) > 0.001 || Math.abs(cached.lng) > 0.001)) {
+          lat = cached.lat;
+          lng = cached.lng;
+          altitude = cached.altitude ?? null;
+          accuracy = cached.accuracy ?? null;
+        } else {
+          return;
+        }
       }
 
       const phoneModel = getDeviceModelName();

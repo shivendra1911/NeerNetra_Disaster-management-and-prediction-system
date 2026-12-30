@@ -111,22 +111,26 @@ export default function LandslideConsensusPanel({
 
   const handleSimulateLiveTremor = async () => {
     setLoadingAction("sim_live_gps");
-    let lat = 27.6015;
-    let lng = 77.5975;
+    let lat: number | null = null;
+    let lng: number | null = null;
     if (typeof navigator !== "undefined" && "geolocation" in navigator) {
       try {
         const pos = await new Promise<GeolocationPosition>((resolve, reject) => {
-          navigator.geolocation.getCurrentPosition(resolve, reject, { timeout: 3000 });
+          navigator.geolocation.getCurrentPosition(resolve, reject, { timeout: 3500 });
         });
         lat = pos.coords.latitude;
         lng = pos.coords.longitude;
       } catch {}
     }
+    if (lat === null || lng === null) {
+      if (onShowToast) onShowToast("Enable browser location access to simulate a tremor at your real GPS sector.");
+      setLoadingAction(null);
+      return;
+    }
 
-    const secLat = lat.toFixed(2).replace(".", "_");
-    const secLng = lng.toFixed(2).replace(".", "_");
+    const secLat = lat.toFixed(2).replace(/[.-]/g, "_");
+    const secLng = lng.toFixed(2).replace(/[.-]/g, "_");
     const sectorId = `sector_${secLat}_${secLng}`;
-    const sectorName = `Sector [${lat.toFixed(3)}°N, ${lng.toFixed(3)}°E]`;
 
     try {
       const res = await fetch("/api/landslide/report", {
@@ -134,7 +138,6 @@ export default function LandslideConsensusPanel({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           sector_id: sectorId,
-          sector_name: sectorName,
           lat,
           lng,
           tremor_g: 0.22,
@@ -209,7 +212,7 @@ export default function LandslideConsensusPanel({
       <div className="space-y-3 flex-1 overflow-y-auto max-h-[440px] pr-1">
         {sectors.length === 0 ? (
           <div className="p-8 text-center text-slate-500 text-xs rounded-2xl bg-slate-50 border border-slate-100">
-            Connecting to Landslide Sector Telemetry Engine...
+            No active tremor reports. Sectors appear dynamically when devices report seismic vibrations.
           </div>
         ) : (
           sectors.map((sec) => {
@@ -233,10 +236,10 @@ export default function LandslideConsensusPanel({
                   <div className="mb-3 p-3 rounded-xl bg-red-600 text-white shadow-sm flex flex-col gap-1 border border-red-700">
                     <div className="flex items-center gap-2 font-black text-xs uppercase tracking-wider">
                       <span className="w-2 h-2 rounded-full bg-white animate-ping" />
-                      <span>⛰️ DISASTER CONFIRMED: 3+ PHONES DETECTED SECTOR GROUND TREMOR</span>
+                      <span>LANDSLIDE CONFIRMED: {sec.reporting_count}/{sec.total_active_phones} PHONES</span>
                     </div>
                     <p className="text-xs text-red-50 leading-relaxed font-medium">
-                      In <strong className="text-white underline">{sec.sector_name}</strong>, 3+ phones registered synchronized harmonic ground tremor (&gt;0.18g @ 18.5Hz). <strong>Landslide / Slope Instability Confirmed</strong>. Evacuation sirens broadcasted.
+                      In <strong className="text-white underline">{sec.sector_name}</strong>, {sec.reporting_count} of {sec.total_active_phones} active phones ({sec.consensus_ratio_percent}%) detected sustained ground tremor (threshold: {sec.quorum_threshold}).
                     </p>
                   </div>
                 )}

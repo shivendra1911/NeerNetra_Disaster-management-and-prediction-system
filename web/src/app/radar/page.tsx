@@ -312,7 +312,7 @@ export default function TacticalRadarPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           name: `Emergency Citizen SOS (${selectedZone.name.split("(")[0].trim()})`,
-          phone: "+91 98765 43210",
+          phone: "",
           lat: selectedZone.center[0],
           lng: selectedZone.center[1],
           zone_id: selectedZone.id,

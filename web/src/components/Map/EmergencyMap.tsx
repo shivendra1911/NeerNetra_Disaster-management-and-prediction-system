@@ -468,7 +468,8 @@ const createResponderIcon = (type: string, eta: number) => {
 
 const createCollapseClusterIcon = (cluster: CollapseCluster) => {
   const count = cluster.trapped_headcount || cluster.reporting_devices?.length || 1;
-  const isConfirmed = cluster.status === "CONFIRMED_COLLAPSE" || count >= 3;
+  const thr = (cluster as any).quorum_threshold || 3;
+  const isConfirmed = cluster.status === "CONFIRMED_COLLAPSE" || count >= thr;
   const badgeBg = isConfirmed ? "#dc2626" : "#d97706";
   const ringColor = isConfirmed ? "rgba(220, 38, 38, 0.55)" : "rgba(217, 119, 6, 0.4)";
   const label = isConfirmed ? "🚨 3+ PHONES DROPPED" : "⚠️ PHONE SHOCK";
@@ -826,11 +827,15 @@ export default function EmergencyMap({
         </div>
 
         {liveCollapseClusters.length > 0 && (() => {
-          const confirmed = liveCollapseClusters.find(c => c.status === "CONFIRMED_COLLAPSE" || (c.reporting_devices && c.reporting_devices.length >= 3));
+          const confirmed = liveCollapseClusters.find((c) => {
+            const thr = (c as any).quorum_threshold || 3;
+            return c.status === "CONFIRMED_COLLAPSE" || (c.reporting_devices && c.reporting_devices.length >= thr);
+          });
           const target = confirmed || liveCollapseClusters[0];
           const targetArea = target.area_name || resolveAreaName(target.centroid_lat, target.centroid_lng);
           const count = target.trapped_headcount || target.reporting_devices?.length || 1;
-          const isTargetConfirmed = target.status === "CONFIRMED_COLLAPSE" || count >= 3;
+          const thr = (target as any).quorum_threshold || 3;
+          const isTargetConfirmed = target.status === "CONFIRMED_COLLAPSE" || count >= thr;
 
           return (
             <button
@@ -845,8 +850,8 @@ export default function EmergencyMap({
               <ShieldAlert className="w-3.5 h-3.5" />
               <span>
                 {isTargetConfirmed
-                  ? `🚨 3+ PHONES DROPPED IN ${targetArea.toUpperCase()}: DISASTER CONFIRMED • FOCUS`
-                  : `⚠️ ${count}/3 Phones Shock in ${targetArea} • Focus`}
+                  ? `${count}/${(target as any).total_active_phones || Math.max(3, count)} PHONES DROPPED IN ${targetArea.toUpperCase()} • FOCUS`
+                  : `${count}/${thr} Phones Shock in ${targetArea} • Focus`}
               </span>
             </button>
           );
@@ -1383,7 +1388,7 @@ export default function EmergencyMap({
 
                       {isConfirmed && (
                         <div className="bg-red-600/25 border border-red-500/50 p-2 rounded-lg text-xs font-black text-red-200">
-                          🚨 3+ PHONES DROPPED IN THIS AREA: DISASTER CONFIRMED!
+                          {deviceCount}/{(cCluster as any).total_active_phones || Math.max(3, deviceCount)} PHONES DROPPED — DISASTER CONFIRMED
                         </div>
                       )}
 
@@ -1425,11 +1430,11 @@ export default function EmergencyMap({
                       {isConfirmed ? (
                         <div className="text-[10px] font-bold text-red-300 bg-red-950/70 p-2 rounded-lg border border-red-500/40 flex items-center gap-1.5">
                           <ShieldAlert className="w-4 h-4 text-red-400 shrink-0" />
-                          <span>3+ Phones Dropped Simultaneously • Quorum Reached • Civil Defense Siren &amp; USAR Active</span>
+                          <span>{deviceCount}/{(cCluster as any).quorum_threshold || 3} quorum met within 100m • USAR &amp; siren active</span>
                         </div>
                       ) : (
                         <div className="text-[10px] font-medium text-amber-300 bg-amber-950/40 p-1.5 rounded border border-amber-500/30">
-                          1 Phone Fall Shockwave Reported. Monitoring 100m sector for consensus quorum.
+                          {deviceCount}/{(cCluster as any).quorum_threshold || 3} phone fall(s) reported. Monitoring 100m sector for quorum.
                         </div>
                       )}
                     </div>
@@ -1581,7 +1586,7 @@ export default function EmergencyMap({
                         title="Focus this collapse cluster on map"
                       >
                         <span className="truncate font-semibold">
-                          📍 {c.cluster_id.replace("clp_cluster_", "#")} ({c.status === "CONFIRMED_COLLAPSE" ? "QUORUM" : "1 PHONE"})
+                          📍 {c.cluster_id.replace("clp_cluster_", "#").replace("clp_", "#")} ({c.reporting_devices?.length || c.trapped_headcount || 1}/{(c as any).quorum_threshold || 3})
                         </span>
                         <span className="font-mono text-red-300 font-bold shrink-0 text-[10px]">
                           {c.trapped_headcount || c.reporting_devices.length}📱

@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { CitizenLocation } from "@/lib/types";
 import { isGenuineDevice } from "@/lib/deviceFilter";
+import { isValidGps } from "@/lib/sentinelState";
+import { supabase } from "@/lib/supabase";
 
 declare global {
   var __NEERNETRA_CITIZENS__: CitizenLocation[] | undefined;
@@ -37,9 +39,15 @@ export async function GET() {
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
-    const device_uuid = body.device_uuid || `node-${Math.random().toString(36).substring(2, 7)}`;
-    const lat = Number(body.lat) || 30.5573;
-    const lng = Number(body.lng) || 79.5642;
+    const device_uuid = String(body.device_uuid || "").trim();
+    if (!device_uuid || !isValidGps(body.lat, body.lng)) {
+      return NextResponse.json(
+        { error: "Valid device_uuid and GPS coordinates (lat, lng) are required." },
+        { status: 400, headers: corsHeaders }
+      );
+    }
+    const lat = Number(body.lat);
+    const lng = Number(body.lng);
 
     let parsedName = body.name;
     if (!parsedName && body.notes) {
@@ -56,22 +64,23 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ status: "ignored_mock_device" }, { headers: corsHeaders });
     }
 
+    const batteryPct = Number(body.battery_pct ?? body.battery_level ?? 90);
     const citizen: CitizenLocation = {
       id: `cit-${device_uuid.replace(/[^a-zA-Z0-9_-]/g, "")}`,
       device_uuid,
       name: parsedName,
-      phone: body.phone || "+91 98765 43210",
+      phone: body.phone || "",
       lat,
       lng,
       is_live: true,
       last_seen_minutes_ago: 0,
       accuracy_radius_m: Number(body.accuracy ?? body.accuracy_radius_m ?? 10),
       drift_radius_m: 0,
-      battery_pct: Number(body.battery_pct ?? body.battery_level ?? 90),
+      battery_pct: batteryPct,
       status: body.status || "SAFE",
       sos_type: body.sos_type || "PERIODIC TELEMETRY BEACON",
       mesh_hops: Number(body.mesh_hops) || 0,
-      zone_id: body.zone_id || "chamoli_01",
+      zone_id: body.zone_id || undefined,
       medical_distress: body.medical_distress || "NONE",
     };
 
@@ -94,6 +103,21 @@ export async function POST(req: NextRequest) {
       global.__NEERNETRA_CITIZENS__.unshift(citizen);
     }
 
+    // Persist check-in to Supabase so active device count survives Vercel cold starts
+    try {
+      await supabase.from("sos_alerts").insert([
+        {
+          device_id: device_uuid,
+          lat,
+          lng,
+          status: citizen.status === "SOS" ? "SOS" : "LOCATION_TRACKING",
+          sos_type: "CHECKIN",
+          battery_level: batteryPct,
+          notes: body.notes || `${parsedName} | Periodic live GPS location check-in`,
+        },
+      ]);
+    } catch {}
+
     // Mirror to FastAPI backend asynchronously to maintain active sector quorum nodes
     try {
       const { proxyToBackend } = await import("@/lib/sentinelState");
@@ -104,11 +128,11 @@ export async function POST(req: NextRequest) {
           device_uuid,
           lat,
           lng,
-          altitude: Number(body.altitude) || 1450,
+          altitude: body.altitude != null ? Number(body.altitude) : undefined,
           accuracy: Number(body.accuracy ?? body.accuracy_radius_m ?? 5.0),
-          battery_level: Number(body.battery_pct ?? body.battery_level ?? 85),
+          battery_level: batteryPct,
           last_synced_at: body.last_synced_at || new Date().toISOString(),
-          zone_id: body.zone_id || "chamoli_01",
+          zone_id: body.zone_id || "local_sector",
         }),
       }).catch(() => {});
     } catch {}

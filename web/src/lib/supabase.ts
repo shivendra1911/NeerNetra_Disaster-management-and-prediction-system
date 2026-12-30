@@ -1,5 +1,6 @@
 import { createClient, RealtimeChannel } from "@supabase/supabase-js";
 import { SOSEvent } from "./types";
+import { isFirestoreConfigured, createFirestoreAlertQuery } from "./firestoreStore";
 
 const supabaseUrl =
   process.env.NEXT_PUBLIC_SUPABASE_URL || "https://nratutjgjodkbysxyxem.supabase.co";
@@ -7,8 +8,8 @@ const supabaseAnonKey =
   process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
   "sb_publishable_sqCaR-QnTPSE2PVW3FmCtg_AKwBWJpN";
 
-// Safe client instantiation
-export const supabase = createClient(supabaseUrl, supabaseAnonKey, {
+// Underlying Supabase client (kept for realtime or if Supabase project is active)
+const rawSupabase = createClient(supabaseUrl, supabaseAnonKey, {
   auth: {
     persistSession: false,
   },
@@ -18,6 +19,20 @@ export const supabase = createClient(supabaseUrl, supabaseAnonKey, {
     },
   },
 });
+
+// Unified server-side persistence adapter: automatically routes server `sos_alerts`
+// queries to live Google Cloud Firestore (neernetra-e2706) when configured, so Vercel
+// persists DTN caches, collapse clusters, landslide sectors, and telemetry across cold starts.
+export const supabase = {
+  from(table: string): any {
+    if (typeof window === "undefined" && table === "sos_alerts" && isFirestoreConfigured()) {
+      return createFirestoreAlertQuery();
+    }
+    return rawSupabase.from(table);
+  },
+  channel: rawSupabase.channel.bind(rawSupabase),
+  removeChannel: rawSupabase.removeChannel.bind(rawSupabase),
+};
 
 /**
  * Helper to subscribe to real-time additions to the `sos_alerts` table.

@@ -3,8 +3,10 @@ import { Vibration } from 'react-native';
 import * as Speech from 'expo-speech';
 import { meshManager } from './bluetoothMesh';
 import { getCurrentDeviceLocation } from './locationService';
+import { getLastKnownLocation } from './locationTracker';
+import { getDeviceModelName } from './api';
 import { saveSOSToOfflineQueue } from './offlineStorage';
-import { subscribeToNativeCollapse } from './gattServerBridge';
+import { subscribeToNativeCollapse, setZoneDisasterActive } from './gattServerBridge';
 import { postJsonParallel } from './endpointConfig';
 
 async function postCollapseApi(endpoint: string, bodyObj: any) {
@@ -245,15 +247,28 @@ class BuildingCollapseDetector {
     // Confidence formula: C = min(0.98, 0.70 + (Peak_g / 15.0))
     const confidence = Math.min(0.98, Number((0.70 + peak / 15.0).toFixed(3)));
 
-    let coords = customCoords;
+    let coords: { lat: number; lng: number } | undefined = customCoords;
     if (!coords) {
       try {
-        coords = await getCurrentDeviceLocation();
+        const live = await getCurrentDeviceLocation();
+        if (live) coords = live;
       } catch {}
     }
     if (!coords) {
-      coords = { lat: 28.5460, lng: 77.2734 };
+      try {
+        const cached = await getLastKnownLocation();
+        if (cached && (Math.abs(cached.lat) > 0.001 || Math.abs(cached.lng) > 0.001)) {
+          coords = { lat: cached.lat, lng: cached.lng };
+        }
+      } catch {}
     }
+    if (!coords) {
+      console.warn('[CollapseDetector] No GPS fix available; skipping fake coordinates.');
+      return;
+    }
+
+    // Auto-arm DTN offline emergency cache on collapse trigger
+    setZoneDisasterActive(true, 'COLLAPSE_DETECTED').catch(() => {});
 
     const eventData: CollapseEventData = {
       confidence,
@@ -281,6 +296,7 @@ class BuildingCollapseDetector {
 
     postCollapseApi('/api/collapse/report', {
       device_uuid: deviceId,
+      phone_model: getDeviceModelName(),
       lat: coords.lat,
       lng: coords.lng,
       sector_id: sectorId,
@@ -385,7 +401,11 @@ class BuildingCollapseDetector {
     this.emitPhaseChange();
 
     const deviceId = meshManager.getMyDeviceId();
-    const loc = this.lastTriggeredData?.location || { lat: 30.5573, lng: 79.5642 };
+    const loc = this.lastTriggeredData?.location;
+    if (!loc || (Math.abs(loc.lat) < 0.001 && Math.abs(loc.lng) < 0.001)) {
+      console.warn('[CollapseDetector] autoDispatchRescue skipped backend post: missing real GPS.');
+      return;
+    }
     const peak = this.lastTriggeredData?.peakG || 4.2;
     const conf = this.lastTriggeredData?.confidence || 0.92;
 
@@ -472,15 +492,28 @@ class BuildingCollapseDetector {
     const now = Date.now();
     const count = Math.max(3, peerCount);
 
-    let coords = customCoords;
+    let coords: { lat: number; lng: number } | undefined = customCoords;
     if (!coords) {
       try {
-        coords = await getCurrentDeviceLocation();
+        const live = await getCurrentDeviceLocation();
+        if (live) coords = live;
       } catch {}
     }
     if (!coords) {
-      coords = { lat: 28.5460, lng: 77.2734 };
+      try {
+        const cached = await getLastKnownLocation();
+        if (cached && (Math.abs(cached.lat) > 0.001 || Math.abs(cached.lng) > 0.001)) {
+          coords = { lat: cached.lat, lng: cached.lng };
+        }
+      } catch {}
     }
+    if (!coords) {
+      console.warn('[CollapseDetector] No GPS fix available; skipping fake coordinates.');
+      return;
+    }
+
+    // Auto-arm DTN offline emergency cache on collapse trigger
+    setZoneDisasterActive(true, 'COLLAPSE_DETECTED').catch(() => {});
 
     const myDeviceId = meshManager.getMyDeviceId();
     // Clustered strictly within 100 meters (offsets ~20-35m) of the exact phone GPS location

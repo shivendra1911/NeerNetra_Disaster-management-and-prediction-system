@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getGlobalState, proxyToBackend } from "@/lib/sentinelState";
+import { supabase } from "@/lib/supabase";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -17,95 +18,75 @@ export async function POST(req: NextRequest) {
     body = await req.json();
   } catch {}
 
-  const sectorId = body.sector_id || "sector_wayanad_04";
-
-  // Forward to FastAPI if available
-  await proxyToBackend("/api/landslide/cancel", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
+  const sectorId = String(body.sector_id || "").trim();
+  const resetAll = Boolean(body.reset || body.reset_all);
+  if (!resetAll && !sectorId) {
+    return NextResponse.json(
+      { success: false, error: "sector_id or reset=true is required." },
+      { status: 400, headers: corsHeaders }
+    );
+  }
 
   const state = getGlobalState();
-  if (body.reset) {
-    for (const sec of Object.values(state.sectors)) {
-      sec.status = "MONITORING";
-      sec.reports = [];
-      sec.reporting_devices = [];
-      sec.confirmed_at = null;
-      sec.has_active_directive = false;
-    }
+  const nowIso = new Date().toISOString();
+  const targetLat = sectorId && state.sectors[sectorId] ? state.sectors[sectorId].lat : 0;
+  const targetLng = sectorId && state.sectors[sectorId] ? state.sectors[sectorId].lng : 0;
+
+  if (resetAll) {
+    state.sectors = {};
     state.directives = [];
   } else if (state.sectors[sectorId]) {
-    state.sectors[sectorId].status = "MONITORING";
-    state.sectors[sectorId].reports = [];
-    state.sectors[sectorId].reporting_devices = [];
-    state.sectors[sectorId].confirmed_at = null;
-    state.sectors[sectorId].has_active_directive = false;
+    delete state.sectors[sectorId];
+    state.directives = state.directives.filter((d) => d.sector_id !== sectorId);
   }
 
-  // Remove active directive from list
-  state.directives = state.directives.filter((d) => d.sector_id !== sectorId);
-
-  // Silence mobile siren in siren-dispatch store
-  if (!global.__NEERNETRA_MOBILE_SIREN_DISPATCHES__) {
-    global.__NEERNETRA_MOBILE_SIREN_DISPATCHES__ = new Map();
-  }
-  global.__NEERNETRA_MOBILE_SIREN_DISPATCHES__.forEach((rec, key) => {
-    if (key === sectorId || key.includes(sectorId)) {
-      rec.is_active = false;
-      global.__NEERNETRA_MOBILE_SIREN_DISPATCHES__!.set(key, rec);
-    }
-  });
-  const existingRec = global.__NEERNETRA_MOBILE_SIREN_DISPATCHES__.get(sectorId);
-  if (existingRec) {
-    existingRec.is_active = false;
-    global.__NEERNETRA_MOBILE_SIREN_DISPATCHES__.set(sectorId, existingRec);
-  } else {
-    global.__NEERNETRA_MOBILE_SIREN_DISPATCHES__.set(sectorId, {
-      zone_id: sectorId,
-      zone_name: sectorId,
-      is_active: false,
-      dispatched_at: new Date().toISOString(),
-      authorized_by: "SYSTEM_CANCEL",
-      target_devices_count: 0,
-      cell_broadcast_channels: [],
-      mobile_audio_action: "STOP",
-      vibration_pattern: [],
-      emergency_message: "",
+  if (global.__NEERNETRA_MOBILE_SIREN_DISPATCHES__) {
+    global.__NEERNETRA_MOBILE_SIREN_DISPATCHES__.forEach((rec, key) => {
+      if ((resetAll && key.startsWith("sector_")) || (sectorId && key === sectorId)) {
+        rec.is_active = false;
+        global.__NEERNETRA_MOBILE_SIREN_DISPATCHES__!.set(key, rec);
+      }
     });
   }
 
-  // Sync HALT to Supabase
   try {
-    const { supabase } = await import("@/lib/supabase");
     await supabase.from("sos_alerts").insert([
       {
         device_id: "ADMIN_SIREN_DISPATCH",
-        lat: 11.5273,
-        lng: 76.1242,
+        lat: targetLat,
+        lng: targetLng,
         sos_type: "CIVIL_DEFENSE_SIREN",
         status: "HALTED_SIREN",
         battery_level: 100,
         notes: JSON.stringify({
-          zone_id: sectorId,
-          action: "HALT",
-          halted_at: new Date().toISOString(),
+          zone_id: resetAll ? "all_landslide_sectors" : sectorId,
+          action: resetAll ? "RESET_ALL_LANDSLIDE" : "HALT",
+          halted_at: nowIso,
         }),
       },
     ]);
 
-    await supabase
-      .from("sos_alerts")
-      .update({ status: "RESOLVED_SAFE" })
-      .eq("sos_type", "LANDSLIDE");
+    if (resetAll) {
+      await supabase
+        .from("sos_alerts")
+        .update({ status: "RESOLVED_SAFE" })
+        .eq("sos_type", "LANDSLIDE");
+    }
   } catch {}
+
+  proxyToBackend("/api/landslide/cancel", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  }).catch(() => {});
 
   return NextResponse.json(
     {
       success: true,
-      sector_id: sectorId,
-      message: `Landslide alert cancelled and sector ${sectorId} restored to MONITORING`,
+      sector_id: sectorId || "ALL",
+      message: resetAll
+        ? "All landslide sectors reset to monitoring."
+        : `Landslide alert cancelled for sector ${sectorId}.`,
     },
     { headers: corsHeaders }
   );

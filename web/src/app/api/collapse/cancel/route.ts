@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getGlobalState, proxyToBackend } from "@/lib/sentinelState";
+import { getGlobalState, proxyToBackend, computeCollapseThreshold } from "@/lib/sentinelState";
 import { supabase } from "@/lib/supabase";
 import { CitizenLocation } from "@/lib/types";
 import type { MobileSirenRecord } from "@/app/api/mobile/siren-dispatch/route";
@@ -25,93 +25,119 @@ export async function POST(req: NextRequest) {
     body = await req.json();
   } catch {}
 
-  const deviceUuid = body.device_uuid;
+  const deviceUuid = body.device_uuid ? String(body.device_uuid).trim() : "";
+  const clusterId = body.cluster_id ? String(body.cluster_id).trim() : "";
+  const resetAll = Boolean(body.reset);
+  const nowIso = new Date().toISOString();
 
   // 1. Update citizen status in active radar store
-  if (global.__NEERNETRA_CITIZENS__ && deviceUuid) {
-    const citIdx = global.__NEERNETRA_CITIZENS__.findIndex((c) => c.device_uuid === deviceUuid);
-    if (citIdx >= 0) {
-      global.__NEERNETRA_CITIZENS__[citIdx].status = "SAFE";
-      global.__NEERNETRA_CITIZENS__[citIdx].medical_distress = "NONE";
-      global.__NEERNETRA_CITIZENS__[citIdx].sos_type = "SAFE CONFIRMATION";
+  if (global.__NEERNETRA_CITIZENS__) {
+    if (resetAll) {
+      global.__NEERNETRA_CITIZENS__ = global.__NEERNETRA_CITIZENS__.filter(
+        (c) => c.sos_type !== "COLLAPSE"
+      );
+    } else if (deviceUuid) {
+      const citIdx = global.__NEERNETRA_CITIZENS__.findIndex((c) => c.device_uuid === deviceUuid);
+      if (citIdx >= 0) {
+        global.__NEERNETRA_CITIZENS__[citIdx].status = "SAFE";
+        global.__NEERNETRA_CITIZENS__[citIdx].medical_distress = "NONE";
+        global.__NEERNETRA_CITIZENS__[citIdx].sos_type = "SAFE CONFIRMATION";
+      }
     }
   }
 
   // 2. Silence corresponding mobile siren dispatches
   if (global.__NEERNETRA_MOBILE_SIREN_DISPATCHES__) {
     global.__NEERNETRA_MOBILE_SIREN_DISPATCHES__.forEach((rec, key) => {
-      if (key.includes("clp_cluster") || key.includes("collapse")) {
+      if (
+        (resetAll && key.startsWith("clp_")) ||
+        (clusterId && key === clusterId)
+      ) {
         rec.is_active = false;
         global.__NEERNETRA_MOBILE_SIREN_DISPATCHES__!.set(key, rec);
       }
     });
   }
 
-  // 3. Post HALTED_SIREN to Supabase cloud
+  // 3. Update in-memory state cleanly (fixed col_phone wildcard bug!)
+  const state = getGlobalState();
+  const affectedClusters: string[] = [];
+
+  if (resetAll) {
+    affectedClusters.push(...Object.keys(state.collapseClusters), "ALL_RESET");
+    state.collapseClusters = {};
+  } else if (clusterId && state.collapseClusters[clusterId]) {
+    delete state.collapseClusters[clusterId];
+    affectedClusters.push(clusterId);
+  } else if (deviceUuid) {
+    for (const [cid, cl] of Object.entries(state.collapseClusters)) {
+      if (cl.reporting_devices.includes(deviceUuid)) {
+        cl.reporting_devices = cl.reporting_devices.filter((d) => d !== deviceUuid);
+        cl.reporting_devices_details = (cl.reporting_devices_details || []).filter(
+          (d) => d.device_id !== deviceUuid
+        );
+        cl.trapped_headcount = cl.reporting_devices.length;
+        const thr = computeCollapseThreshold(cl.total_active_phones || 3);
+        if (cl.reporting_devices.length === 0) {
+          cl.status = "RESOLVED_SAFE";
+          cl.priority = "NORMAL";
+          delete state.collapseClusters[cid];
+        } else if (cl.reporting_devices.length < thr) {
+          cl.status = "PENDING_QUORUM";
+          cl.priority = "P2-HIGH";
+          cl.is_confirmed = false;
+        }
+        affectedClusters.push(cid);
+      }
+    }
+  }
+
+  // 4. Persist cancellation / reset watermark to Supabase (awaited!)
   try {
-    supabase.from("sos_alerts").insert([
+    if (resetAll) {
+      await supabase
+        .from("sos_alerts")
+        .update({ status: "RESOLVED_SAFE" })
+        .eq("sos_type", "COLLAPSE");
+    } else if (deviceUuid) {
+      await supabase
+        .from("sos_alerts")
+        .update({ status: "RESOLVED_SAFE" })
+        .eq("sos_type", "COLLAPSE")
+        .eq("device_id", deviceUuid);
+    }
+
+    await supabase.from("sos_alerts").insert([
       {
         device_id: "ADMIN_SIREN_DISPATCH",
-        lat: 27.6015,
-        lng: 77.5975,
+        lat: Number.isFinite(Number(body.lat)) ? Number(body.lat) : 0,
+        lng: Number.isFinite(Number(body.lng)) ? Number(body.lng) : 0,
         sos_type: "CIVIL_DEFENSE_SIREN",
         status: "HALTED_SIREN",
         battery_level: 100,
         notes: JSON.stringify({
-          zone_id: "collapse_sectors",
-          action: "HALT",
-          authorized_by: "User SAFE Confirmation",
-          halted_at: new Date().toISOString(),
+          zone_id: resetAll ? "collapse_sectors" : clusterId || deviceUuid || "collapse_sectors",
+          action: resetAll ? "RESET_ALL" : "HALT",
+          authorized_by: resetAll ? "Portal Reset" : "User SAFE Confirmation",
+          halted_at: nowIso,
         }),
       },
-    ]).then(() => {});
+    ]);
   } catch {}
 
-  // 4. Forward to FastAPI backend if running
-  const backendData = await proxyToBackend<any>("/api/collapse/cancel", {
+  proxyToBackend<any>("/api/collapse/cancel", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
-  });
-  if (backendData && backendData.success !== undefined) {
-    return NextResponse.json(backendData, { headers: corsHeaders });
-  }
-
-  // 5. Fallback to in-memory state
-  const state = getGlobalState();
-  const affectedClusters: string[] = [];
-
-  if (body.reset) {
-    state.collapseClusters = {};
-    affectedClusters.push("ALL_RESET");
-  } else if (body.cluster_id) {
-    const cid = body.cluster_id;
-    delete state.collapseClusters[cid];
-    affectedClusters.push(cid);
-  }
-
-  for (const [cid, cl] of Object.entries(state.collapseClusters)) {
-    if (deviceUuid && (cl.reporting_devices.includes(deviceUuid) || deviceUuid.startsWith("col_phone"))) {
-      cl.reporting_devices = cl.reporting_devices.filter((d) => d !== deviceUuid);
-      cl.trapped_headcount = cl.reporting_devices.length;
-      if (cl.reporting_devices.length < 3) {
-        cl.status = "PENDING_QUORUM";
-        cl.priority = "P2-HIGH";
-      }
-      if (cl.reporting_devices.length === 0) {
-        cl.status = "RESOLVED_SAFE";
-        cl.priority = "NORMAL";
-        delete state.collapseClusters[cid];
-      }
-      affectedClusters.push(cid);
-    }
-  }
+  }).catch(() => {});
 
   return NextResponse.json(
     {
       success: true,
       status: "CANCELLED",
-      message: "Collapse alarm safely cancelled by user ('I AM SAFE' verified)",
+      message: resetAll
+        ? "All collapse clusters reset."
+        : "Collapse alert updated safely.",
       affected_clusters: affectedClusters,
     },
     { headers: corsHeaders }

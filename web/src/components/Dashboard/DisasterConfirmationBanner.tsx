@@ -30,9 +30,10 @@ export default function DisasterConfirmationBanner({
       if (clpRes.ok) {
         const clpData = await clpRes.json();
         if (clpData.clusters && Array.isArray(clpData.clusters)) {
-          const confirmed = clpData.clusters.filter(
-            (c: any) => c.status === "CONFIRMED_COLLAPSE" || (c.reporting_devices && c.reporting_devices.length >= 3)
-          );
+          const confirmed = clpData.clusters.filter((c: any) => {
+            const thr = c.quorum_threshold || 3;
+            return c.status === "CONFIRMED_COLLAPSE" || (c.reporting_devices && c.reporting_devices.length >= thr);
+          });
           setConfirmedClusters(confirmed);
         }
       }
@@ -40,9 +41,10 @@ export default function DisasterConfirmationBanner({
       if (lsRes.ok) {
         const lsData = await lsRes.json();
         if (lsData.sectors && Array.isArray(lsData.sectors)) {
-          const confirmedLs = lsData.sectors.filter(
-            (s: any) => s.status === "CONFIRMED_LANDSLIDE" || (s.reporting_devices && s.reporting_devices.length >= 3)
-          );
+          const confirmedLs = lsData.sectors.filter((s: any) => {
+            const thr = s.quorum_threshold || 2;
+            return s.status === "CONFIRMED_LANDSLIDE" || (s.reporting_devices && s.reporting_devices.length >= thr);
+          });
           setConfirmedLandslides(confirmedLs);
         }
       }
@@ -132,8 +134,11 @@ export default function DisasterConfirmationBanner({
 
   const lat = isCollapse ? primaryCluster.centroid_lat : primaryLandslide?.lat || 0;
   const lng = isCollapse ? primaryCluster.centroid_lng : primaryLandslide?.lng || 0;
-  const phoneCount = isCollapse ? primaryCluster.reporting_devices.length : primaryLandslide?.reporting_devices?.length || 3;
-  const peakG = isCollapse ? primaryCluster.max_peak_g : primaryLandslide?.latest_tremor_g || 0.85;
+  const phoneCount = isCollapse ? primaryCluster.reporting_devices.length : primaryLandslide?.reporting_devices?.length || 0;
+  const totalActive = isCollapse
+    ? (primaryCluster as any).total_active_phones || Math.max(3, phoneCount)
+    : primaryLandslide?.total_active_phones || Math.max(3, phoneCount);
+  const peakG = isCollapse ? primaryCluster.max_peak_g : primaryLandslide?.latest_tremor_g || 0;
 
   if (isMinimized) {
     return (
@@ -142,7 +147,7 @@ export default function DisasterConfirmationBanner({
           <div className="flex items-center gap-2">
             <span className="w-2.5 h-2.5 rounded-full bg-white animate-ping" />
             <span className="font-extrabold uppercase tracking-wider">
-              🚨 3+ PHONES DROPPED IN {areaName.toUpperCase()} — DISASTER CONFIRMED
+              {phoneCount}/{totalActive} PHONES CONFIRMED IN {areaName.toUpperCase()}
             </span>
           </div>
           <div className="flex items-center gap-2">
@@ -184,23 +189,25 @@ export default function DisasterConfirmationBanner({
                   CRITICAL DISASTER CONFIRMED
                 </span>
                 <span className="text-white font-extrabold text-sm sm:text-base font-display flex items-center gap-1.5">
-                  🚨 {isCollapse ? "3+ PHONES DROPPED IN THIS AREA" : "3+ PHONES REGISTERED GROUND SHOCK"}
+                  {isCollapse
+                    ? `${phoneCount}/${totalActive} PHONES DROPPED IN THIS AREA`
+                    : `${phoneCount}/${totalActive} PHONES REPORTED GROUND TREMOR`}
                 </span>
               </div>
 
               {/* Exact Location & Disaster Cause Details */}
               <div className="text-xs sm:text-sm text-red-50 flex flex-wrap items-center gap-x-3 gap-y-1">
                 <span className="font-bold text-white bg-black/25 px-2.5 py-0.5 rounded-md border border-white/20">
-                  📍 Exact Area: {areaName}
+                  {areaName}
                 </span>
                 <span className="font-mono text-red-100 text-xs">
-                  ({lat.toFixed(4)}°N, {lng.toFixed(4)}°E &bull; 100m Impact Radius)
+                  ({lat.toFixed(5)}°N, {lng.toFixed(5)}°E &bull; {isCollapse ? "100m Radius" : "2.5km Sector"})
                 </span>
                 <span className="text-white/80 font-medium">
-                  &bull; <strong>{phoneCount} Phones Dropped Simultaneously</strong> (Freefall &gt;350ms &amp; Peak Shock: {peakG.toFixed(1)}G)
+                  &bull; Peak: {peakG.toFixed(2)}G
                 </span>
                 <span className="text-amber-200 font-bold">
-                  &bull; {isCollapse ? "Structural Building Collapse Confirmed" : "Landslide / Slope Failure Confirmed"}
+                  &bull; {isCollapse ? "Structural Collapse Confirmed" : "Landslide Quorum Confirmed"}
                 </span>
               </div>
             </div>

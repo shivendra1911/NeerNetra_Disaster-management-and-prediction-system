@@ -52,6 +52,8 @@ export interface CollapseClusterState {
   reporting_devices: string[];
   reporting_devices_details?: DeviceFallReport[];
   trapped_headcount: number;
+  total_active_phones?: number;
+  quorum_threshold?: number;
   first_detected_at: string;
   last_report_at: string;
   max_peak_g: number;
@@ -65,6 +67,39 @@ export interface CollapseClusterState {
   disaster_description?: string;
   confirmation_evidence?: string;
   is_confirmed?: boolean;
+}
+
+export function isValidGps(lat: unknown, lng: unknown): boolean {
+  const la = Number(lat);
+  const ln = Number(lng);
+  if (!Number.isFinite(la) || !Number.isFinite(ln)) return false;
+  if (Math.abs(la) > 90 || Math.abs(ln) > 180) return false;
+  if (Math.abs(la) < 0.001 && Math.abs(ln) < 0.001) return false;
+  return true;
+}
+
+export function haversineMeters(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const R = 6371000;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLon = ((lon2 - lon1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos((lat1 * Math.PI) / 180) *
+      Math.cos((lat2 * Math.PI) / 180) *
+      Math.sin(dLon / 2) *
+      Math.sin(dLon / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return R * c;
+}
+
+/** Collapse quorum: minimum 3 distinct fallen phones within 100m, scaling with 1/3rd of active nearby nodes. */
+export function computeCollapseThreshold(activeNodes: number): number {
+  return Math.max(3, Math.ceil(Math.max(3, activeNodes) / 3));
+}
+
+/** Landslide 1/3rd sector quorum: minimum 2 distinct phones within 2.5km (avoids 1-phone false alarms when N=3..6). */
+export function computeLandslideThreshold(activeNodes: number): number {
+  return Math.max(2, Math.ceil(Math.max(3, activeNodes) / 3));
 }
 
 export interface StormAlertState {
@@ -94,42 +129,7 @@ declare global {
 
 function initDefaultState(): SentinelGlobalState {
   return {
-    sectors: {
-      sector_wayanad_04: {
-        sector_id: "sector_wayanad_04",
-        sector_name: "Sector 4: Chooralmala / Meppadi (Wayanad)",
-        lat: 11.5273,
-        lng: 76.1242,
-        total_active_phones: 9,
-        quorum_threshold: 3,
-        status: "MONITORING",
-        reporting_devices: [],
-        reports: [],
-        first_detected_at: null,
-        last_report_at: null,
-        latest_tremor_g: 0.0,
-        latest_frequency_hz: 0.0,
-        confirmed_at: null,
-        has_active_directive: false,
-      },
-      sector_joshimath_01: {
-        sector_id: "sector_joshimath_01",
-        sector_name: "Sector 1: Joshimath Central Valley",
-        lat: 30.5573,
-        lng: 79.5642,
-        total_active_phones: 9,
-        quorum_threshold: 3,
-        status: "MONITORING",
-        reporting_devices: [],
-        reports: [],
-        first_detected_at: null,
-        last_report_at: null,
-        latest_tremor_g: 0.0,
-        latest_frequency_hz: 0.0,
-        confirmed_at: null,
-        has_active_directive: false,
-      },
-    },
+    sectors: {},
     directives: [],
     collapseClusters: {},
     stormAlerts: [],

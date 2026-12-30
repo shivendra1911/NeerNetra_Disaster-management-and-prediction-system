@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getGlobalState, proxyToBackend } from "@/lib/sentinelState";
+import { supabase } from "@/lib/supabase";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -17,28 +18,51 @@ export async function POST(req: NextRequest) {
     body = await req.json();
   } catch {}
 
-  const clusterId = body.cluster_id || "clp_cluster_chm01";
-
-  // Forward to FastAPI if available
-  await proxyToBackend("/api/collapse/dispatch-usar", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
+  const clusterId = String(body.cluster_id || "").trim();
+  if (!clusterId) {
+    return NextResponse.json(
+      { success: false, error: "cluster_id is required." },
+      { status: 400, headers: corsHeaders }
+    );
+  }
 
   const state = getGlobalState();
   const nowIso = new Date().toISOString();
-
-  if (state.collapseClusters[clusterId]) {
-    state.collapseClusters[clusterId].dispatched = true;
-    state.collapseClusters[clusterId].dispatched_at = nowIso;
+  const cl = state.collapseClusters[clusterId];
+  if (cl) {
+    cl.dispatched = true;
+    cl.dispatched_at = nowIso;
   }
+
+  // Persist USAR dispatch event to Supabase so it survives reloads/cold starts
+  try {
+    await supabase.from("sos_alerts").insert([
+      {
+        device_id: "ADMIN_USAR_DISPATCH",
+        lat: cl?.centroid_lat || 0,
+        lng: cl?.centroid_lng || 0,
+        sos_type: "COLLAPSE_DISPATCH",
+        status: "DISPATCHED",
+        battery_level: 100,
+        notes: JSON.stringify({
+          cluster_id: clusterId,
+          dispatched_at: nowIso,
+        }),
+      },
+    ]);
+  } catch {}
+
+  proxyToBackend("/api/collapse/dispatch-usar", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  }).catch(() => {});
 
   return NextResponse.json(
     {
       success: true,
       cluster_id: clusterId,
-      message: `Urban Search and Rescue (USAR) tactical team dispatched to cluster ${clusterId}`,
+      message: `USAR team dispatched to cluster ${clusterId}`,
       dispatched_at: nowIso,
     },
     { headers: corsHeaders }

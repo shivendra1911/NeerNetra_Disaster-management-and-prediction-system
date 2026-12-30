@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getGlobalState, StormAlertState } from "@/lib/sentinelState";
+import { getGlobalState, StormAlertState, isValidGps } from "@/lib/sentinelState";
 import { supabase } from "@/lib/supabase";
 import { CitizenLocation } from "@/lib/types";
 
@@ -19,9 +19,15 @@ export async function POST(req: NextRequest) {
     body = await req.json();
   } catch {}
 
-  const deviceUuid = body.device_uuid || `dev_storm_${Math.random().toString(36).substring(2, 8)}`;
-  const lat = Number(body.lat) || 28.5460;
-  const lng = Number(body.lng) || 77.2734;
+  const deviceUuid = String(body.device_uuid || "").trim() || `dev_storm_${Math.random().toString(36).substring(2, 8)}`;
+  if (!isValidGps(body.lat, body.lng)) {
+    return NextResponse.json(
+      { success: false, error: "Valid GPS coordinates (lat, lng) are required." },
+      { status: 400, headers: corsHeaders }
+    );
+  }
+  const lat = Number(body.lat);
+  const lng = Number(body.lng);
   const severity = body.severity || "SQUALL_WARNING";
   const pressureDeltaHpa = Number(body.pressure_delta_hpa) || 4.5;
   const currentPressureHpa = Number(body.current_pressure_hpa) || 1008.7;
@@ -59,8 +65,8 @@ export async function POST(req: NextRequest) {
   const stormCit: CitizenLocation = {
     id: `cit-${deviceUuid.replace(/[^a-zA-Z0-9_-]/g, "")}`,
     device_uuid: deviceUuid,
-    name: `Citizen [${deviceUuid.slice(0, 8)}] (Storm Guard)`,
-    phone: "+91 98765 43210",
+    name: body.phone_model || `Citizen [${deviceUuid.slice(0, 8)}] (Storm Guard)`,
+    phone: body.phone || "",
     lat,
     lng,
     is_live: true,
@@ -80,9 +86,9 @@ export async function POST(req: NextRequest) {
     global.__NEERNETRA_CITIZENS__.unshift(stormCit);
   }
 
-  // Push to Supabase
+  // Push to Supabase (awaited so Vercel doesn't freeze before insert completes)
   try {
-    supabase.from("sos_alerts").insert([
+    await supabase.from("sos_alerts").insert([
       {
         device_id: deviceUuid,
         lat,
@@ -98,7 +104,7 @@ export async function POST(req: NextRequest) {
           timestamp: nowIso,
         }),
       },
-    ]).then(() => {});
+    ]);
   } catch {}
 
   return NextResponse.json(

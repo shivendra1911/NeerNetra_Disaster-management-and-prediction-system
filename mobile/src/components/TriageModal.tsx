@@ -29,8 +29,13 @@ export const TriageModal: React.FC<TriageModalProps> = ({
     setFeedbackMsg(null);
 
     try {
-      // Get real GPS location
+      // Get real GPS location (never fabricate coordinates)
       const coords = await getCurrentDeviceLocation();
+      if (!coords) {
+        Alert.alert('Location Needed', 'Enable GPS and wait for a fix before broadcasting your location.');
+        setSubmitting(false);
+        return;
+      }
 
       const payload: SOSPayload = {
         device_uuid: deviceUuid,

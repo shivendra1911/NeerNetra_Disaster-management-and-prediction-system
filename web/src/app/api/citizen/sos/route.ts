@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabase } from "@/lib/supabase";
 import { CitizenLocation, SOSEvent } from "@/lib/types";
+import { isValidGps } from "@/lib/sentinelState";
 
 declare global {
   var __NEERNETRA_SOS_EVENTS__: SOSEvent[] | undefined;
@@ -28,16 +29,23 @@ export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
 
-    const device_uuid = body.device_uuid || `node-${Date.now().toString(36)}`;
-    const lat = Number(body.lat) || 30.5573;
-    const lng = Number(body.lng) || 79.5642;
+    const device_uuid = String(body.device_uuid || `node-${Date.now().toString(36)}`).trim();
+    if (!isValidGps(body.lat, body.lng)) {
+      return NextResponse.json(
+        { error: "Valid GPS coordinates (lat, lng) are required for SOS." },
+        { status: 400, headers: corsHeaders }
+      );
+    }
+    const lat = Number(body.lat);
+    const lng = Number(body.lng);
     const status = body.status || "SOS";
     const sos_type = body.sos_type || "MOBILE DISTRESS BEACON";
     const is_mesh_relayed = Boolean(body.is_mesh_relayed);
     const battery_pct = Number(body.battery_pct ?? body.battery_level ?? 85);
     const accuracy = Number(body.accuracy_radius_m ?? body.accuracy ?? 10);
     const medical_distress = body.medical_distress || "WATER_RISING";
-    const zone_id = body.zone_id || "chamoli_01";
+    const zone_id = body.zone_id || undefined;
+    const phone = body.phone ? String(body.phone).trim() : "";
 
     let name = body.name;
     if (!name && body.notes) {
@@ -70,7 +78,7 @@ export async function POST(req: NextRequest) {
       id: `cit-${device_uuid.replace(/[^a-zA-Z0-9_-]/g, "")}`,
       device_uuid,
       name,
-      phone: body.phone || "+91 98765 43210",
+      phone,
       lat,
       lng,
       is_live: true,
@@ -78,14 +86,12 @@ export async function POST(req: NextRequest) {
       accuracy_radius_m: accuracy,
       drift_radius_m: 0,
       battery_pct,
-      status: "SOS",
+      status: status === "SAFE" ? "SAFE" : "SOS",
       sos_type,
-      mesh_hops: is_mesh_relayed ? Number(body.mesh_hops || 2) : 0,
+      mesh_hops: is_mesh_relayed ? Number(body.mesh_hops || 1) : 0,
       zone_id: zone_id as any,
-      medical_distress: medical_distress as any,
-      mesh_relay_chain: is_mesh_relayed
-        ? [name, "BLE-Relay-Node-01", "Raini Command Tower"]
-        : undefined,
+      medical_distress: status === "SAFE" ? "NONE" : (medical_distress as any),
+      mesh_relay_chain: Array.isArray(body.relay_path) ? body.relay_path : undefined,
     };
 
     const existingIndex = global.__NEERNETRA_CITIZENS__!.findIndex(
@@ -101,21 +107,19 @@ export async function POST(req: NextRequest) {
       global.__NEERNETRA_CITIZENS__!.unshift(citizenRecord);
     }
 
-    // Non-blocking attempt to push to Supabase with timeout
+    // Awaited push to Supabase so Vercel serverless lambdas persist reliably
     try {
-      const insertPromise = supabase.from("sos_alerts").insert([
+      await supabase.from("sos_alerts").insert([
         {
           device_id: device_uuid,
           lat,
           lng,
-          status: "SOS",
+          status: citizenRecord.status,
           sos_type,
           battery_level: battery_pct,
-          notes: body.notes || `${name} | ${body.phone || "+91 98765 43210"}`,
+          notes: body.notes || (phone ? `${name} | ${phone}` : name),
         },
       ]);
-      const timeoutPromise = new Promise((resolve) => setTimeout(resolve, 1500));
-      await Promise.race([insertPromise, timeoutPromise]);
     } catch {
       // Graceful fallback on DNS / offline
     }

@@ -127,7 +127,7 @@ export default function RescueCitizenGridPage() {
           id: `cit-${newEvent.device_uuid.replace(/[^a-zA-Z0-9_-]/g, "")}`,
           device_uuid: newEvent.device_uuid,
           name: `Mobile Citizen [${newEvent.device_uuid.slice(0, 8)}]`,
-          phone: "+91 98765 43210",
+          phone: "",
           lat: newEvent.lat,
           lng: newEvent.lng,
           is_live: true,
@@ -137,8 +137,7 @@ export default function RescueCitizenGridPage() {
           battery_pct: 85,
           status: newEvent.status,
           sos_type: newEvent.sos_type,
-          mesh_hops: newEvent.is_mesh_relayed ? 2 : 0,
-          zone_id: "chamoli_01",
+          mesh_hops: newEvent.is_mesh_relayed ? 1 : 0,
           medical_distress: "WATER_RISING",
         };
         if (citIdx >= 0) {
@@ -269,7 +268,7 @@ export default function RescueCitizenGridPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           name: `Emergency Citizen SOS (${selectedZone.name.split("(")[0].trim()})`,
-          phone: "+91 98765 43210",
+          phone: "",
           lat: selectedZone.center[0],
           lng: selectedZone.center[1],
           zone_id: selectedZone.id,
@@ -380,11 +379,11 @@ export default function RescueCitizenGridPage() {
     },
     {
       id: "simulate-sos",
-      label: "Test Alert Sound",
+      label: "Simulate SOS",
       icon: <Zap className="w-3.5 h-3.5" />,
       onClick: handleTriggerSOS,
       tone: "amber",
-      title: "Simulate test alert sound & SOS beacon",
+      title: "Simulate test SOS beacon & alert sound",
     },
     ...customButtons.map((btn) => ({
       id: btn.id,
@@ -569,7 +568,7 @@ export default function RescueCitizenGridPage() {
           <div className="flex flex-wrap items-center gap-3 text-xs">
             <span className="flex items-center gap-1.5 text-emerald-400 font-semibold">
               <span className="w-2 h-2 rounded-full bg-emerald-500 inline-block live-dot-green" />
-              12 Basins Online
+              {INDIA_FLOOD_ZONES.length} Zones Monitored
             </span>
             <span className="text-slate-700">|</span>
             <span className="text-slate-400 font-normal">Emergency Hotlines: NDRF 1078 &bull; SDMA 1070 &bull; Ambulance 108</span>

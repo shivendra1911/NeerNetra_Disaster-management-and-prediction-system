@@ -184,6 +184,10 @@ class BarometerStormDetector {
 
       // Transmit squall/cloudburst alert to Central Cloud Admin Portal and BLE Mesh
       getCurrentDeviceLocation().then((loc) => {
+        if (!loc) {
+          console.warn('[BarometerStormDetector] No GPS fix yet; skipping remote storm report.');
+          return;
+        }
         const payload = {
           device_uuid: meshManager.getMyDeviceId(),
           lat: loc.lat,
@@ -195,7 +199,7 @@ class BarometerStormDetector {
           timestamp: new Date().toISOString(),
           notes: alert.message,
         };
-        for (const cloudUrl of ['https://data-sih-three.vercel.app', 'https://data-sih.vercel.app']) {
+        for (const cloudUrl of ['https://data-sih-three.vercel.app']) {
           try {
             const controller = new AbortController();
             const tId = setTimeout(() => controller.abort(), 5000);

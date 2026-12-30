@@ -52,6 +52,7 @@ import {
   dismissIncomingCall,
   cancelAllVibrations,
   markCallAnsweredNative,
+  getLocalNodeId,
   setNativeLocalLocation,
   setZoneDisasterActive,
   recordLocalDtnSnapshot,
@@ -360,14 +361,22 @@ export const HomeScreen: React.FC = () => {
 
   const initDeviceUuid = async () => {
     try {
-      let storedUuid = await AsyncStorage.getItem(DEVICE_UUID_KEY);
-      if (!storedUuid) {
-        storedUuid = 'dev_' + Math.random().toString(36).substring(2, 10) + '_' + Date.now();
-        await AsyncStorage.setItem(DEVICE_UUID_KEY, storedUuid);
+      // ALWAYS resolve native Android persistent local_node_id FIRST so web telemetry,
+      // BLE mesh, DTN cache, and quorum counts share ONE canonical device identity!
+      let storedUuid = '';
+      if (Platform.OS === 'android') {
+        try {
+          storedUuid = (await getLocalNodeId()) || '';
+        } catch {}
       }
+      if (!storedUuid) {
+        storedUuid = (await AsyncStorage.getItem(DEVICE_UUID_KEY)) || '';
+      }
+      if (!storedUuid) {
+        storedUuid = 'dev_' + Math.random().toString(16).substring(2, 12);
+      }
+      await AsyncStorage.setItem(DEVICE_UUID_KEY, storedUuid);
       setDeviceUuid(storedUuid);
-      start5MinPeriodicLocationTracker(storedUuid, 'local_sector');
-      start5SecDisasterLocationStream(storedUuid);
       const cachedLoc = await getLastKnownLocation();
       setLastLocation(cachedLoc);
 
@@ -392,7 +401,8 @@ export const HomeScreen: React.FC = () => {
         checkOfflineQueue();
       };
 
-      // Lazy-init Bluetooth on native Android/iOS
+      // Lazy-init Bluetooth on native Android/iOS BEFORE starting location trackers
+      let canonicalUuid = storedUuid;
       if (Platform.OS !== 'web') {
         const modelName = getDeviceModelName();
         const nodeName = `Citizen [${modelName || storedUuid.substring(0, 8)}]`;
@@ -400,7 +410,9 @@ export const HomeScreen: React.FC = () => {
         meshInitPromiseRef.current = initP;
         await initP;
         const resolvedId = bleEngine.getMyDeviceId();
-        if (resolvedId && resolvedId !== storedUuid) {
+        if (resolvedId && resolvedId !== canonicalUuid) {
+          canonicalUuid = resolvedId;
+          await AsyncStorage.setItem(DEVICE_UUID_KEY, resolvedId);
           setDeviceUuid(resolvedId);
         }
         const initialPeers = meshEngine.getConnectedPeers();
@@ -479,6 +491,7 @@ export const HomeScreen: React.FC = () => {
           isUserInsideHazardZone(loc?.lat, loc?.lng, 30.5573, 79.5642, 25));
 
       if (insideDangerZone) {
+        setZoneDisasterActive(true, 'RED_ZONE_FLOOD').catch(() => {});
         triggerRedZoneEmergencyAlert(data.zone_id, data.flood_probability_percent, data.primary_trigger);
         setShowRedAlertOverlay(true);
 
@@ -524,10 +537,15 @@ export const HomeScreen: React.FC = () => {
       }
     } catch {}
 
+    if (!lat || !lng) {
+      Alert.alert('Location Needed', 'Waiting for a GPS fix before sending your location.');
+      return;
+    }
+
     await sendSOSPayload({
       device_uuid: deviceUuid,
-      lat: lat || 27.6015,
-      lng: lng || 77.5975,
+      lat,
+      lng,
       status: 'SAFE',
       sos_type: isTouchFree ? 'TOUCH_FREE_MOTION_SAFE' : 'CHECKIN',
       notes: isTouchFree
@@ -552,8 +570,8 @@ export const HomeScreen: React.FC = () => {
 
     const payload = {
       device_uuid: deviceUuid,
-      lat: lat || 27.6015,
-      lng: lng || 77.5975,
+      lat: lat || 0,
+      lng: lng || 0,
       status: 'SOS' as const,
       sos_type: type,
       notes: `Immediate assistance required: ${type}`,
@@ -561,12 +579,15 @@ export const HomeScreen: React.FC = () => {
       timestamp: new Date().toISOString(),
     };
 
+    // Auto-arm offline cache & broadcast over BLE mesh immediately
+    setZoneDisasterActive(true, `LOCAL_SOS_${type}`).catch(() => {});
     if (networkMode === 'BLE_MESH') {
       (meshEngine as any).broadcastSOS(payload);
     }
-    // Single-SOS privacy rule: cache ONLY this victim's SOS entry so it hops out via DTN
     recordLocalDtnSnapshot(true, type, payload.lat, payload.lng, 20).catch(() => {});
-    await sendSOSPayload(payload);
+    if (payload.lat && payload.lng) {
+      await sendSOSPayload(payload);
+    }
     start5SecDisasterLocationStream(deviceUuid);
     await checkOfflineQueue();
   };
@@ -609,7 +630,10 @@ export const HomeScreen: React.FC = () => {
         loc = await getCurrentDeviceLocation();
       } catch {}
     }
-    const finalLoc = loc || { lat: 28.5460, lng: 77.2734 };
+    if (!loc) {
+      Alert.alert('Location Needed', 'Enable GPS and wait for a fix so the collapse alert plots at your real location.');
+      return;
+    }
 
     setQuorumCount(0);
     setCollapseCountdown(60);
@@ -619,10 +643,10 @@ export const HomeScreen: React.FC = () => {
       rubbleDurationMs: 8000,
       freeFallDurationMs: 350,
       timestamp: Date.now(),
-      location: finalLoc,
+      location: loc,
     });
     setShowCollapseModal(true);
-    await buildingCollapseDetector.simulateCollapseEvent(4.8, finalLoc);
+    await buildingCollapseDetector.simulateCollapseEvent(4.8, loc);
   };
 
   const handleSimulateQuorumCollapse = async () => {
@@ -632,7 +656,10 @@ export const HomeScreen: React.FC = () => {
         loc = await getCurrentDeviceLocation();
       } catch {}
     }
-    const finalLoc = loc || { lat: 28.5460, lng: 77.2734 };
+    if (!loc) {
+      Alert.alert('Location Needed', 'Enable GPS and wait for a fix so the collapse quorum plots at your real location.');
+      return;
+    }
 
     setQuorumCount(3);
     setCollapseCountdown(60);
@@ -642,10 +669,10 @@ export const HomeScreen: React.FC = () => {
       rubbleDurationMs: 8000,
       freeFallDurationMs: 350,
       timestamp: Date.now(),
-      location: finalLoc,
+      location: loc,
     });
     setShowCollapseModal(true);
-    await buildingCollapseDetector.simulateQuorumConsensus(3, 4.8, finalLoc);
+    await buildingCollapseDetector.simulateQuorumConsensus(3, 4.8, loc);
   };
 
   const handleSimulateLandslide = async () => {
@@ -655,8 +682,11 @@ export const HomeScreen: React.FC = () => {
         loc = await getCurrentDeviceLocation();
       } catch {}
     }
-    const finalLoc = loc || { lat: 28.5460, lng: 77.2734 };
-    landslideSentinel.simulateLandslideTremor(finalLoc);
+    if (!loc) {
+      Alert.alert('Location Needed', 'Enable GPS and wait for a fix so the landslide alert plots at your real location.');
+      return;
+    }
+    landslideSentinel.simulateLandslideTremor(loc);
   };
 
   const handleSimulateStormDrop = () => {

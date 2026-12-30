@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { CitizenLocation } from "@/lib/types";
 import { supabase } from "@/lib/supabase";
-import { proxyToBackend } from "@/lib/sentinelState";
+import { proxyToBackend, isValidGps } from "@/lib/sentinelState";
 
 // Unified global in-memory store for citizen telemetry (0 demo data)
 declare global {
@@ -53,11 +53,12 @@ export async function GET(req: NextRequest) {
       const minsAgo = Math.max(0, Math.round((nowMs - rec.captured_at_ms) / 60000));
       if (minsAgo >= DTN_RETENTION_MINUTES) continue;
       const existingIdx = result.findIndex((c) => c.device_uuid.toLowerCase() === rec.device_uuid.toLowerCase());
+        if (!isValidGps(rec.lat, rec.lng)) continue;
       const dtnCit: CitizenLocation = {
         id: `cit-${rec.device_uuid.replace(/[^a-zA-Z0-9_-]/g, "")}`,
         device_uuid: rec.device_uuid,
         name: rec.name,
-        phone: "Offline Mesh Node",
+        phone: "",
         lat: rec.lat,
         lng: rec.lng,
         is_live: minsAgo < 3,
@@ -69,7 +70,6 @@ export async function GET(req: NextRequest) {
         sos_type: rec.status === "SOS" ? `DTN_CACHED_SOS (${rec.sos_type})` : "DTN_CACHED_LOCATION",
         mesh_hops: rec.mesh_hops,
         mesh_relay_chain: [...(rec.relay_path || []), `GW:${String(rec.relayed_via_gateway || "").slice(-4)}`],
-        zone_id: "chamoli_01",
         medical_distress: rec.status === "SOS" ? "WATER_RISING" : "NONE",
         is_cached_dtn: true,
         relayed_via_gateway: rec.relayed_via_gateway,
@@ -99,13 +99,14 @@ export async function GET(req: NextRequest) {
         if (lastSeenMins > 30) continue;
         const existingIdx = result.findIndex((c) => c.device_uuid === dev.device_uuid);
         const isLive = !dev.isUnresponsiveDanger && lastSeenMins < 30;
+        if (!isValidGps(dev.lat, dev.lng)) continue;
         const citObj: CitizenLocation = {
           id: `cit-${dev.device_uuid.replace(/[^a-zA-Z0-9_-]/g, "")}`,
           device_uuid: dev.device_uuid,
           name: dev.name || `Citizen [${dev.device_uuid.slice(0, 8)}]`,
-          phone: dev.phone || "+91 98765 43210",
-          lat: Number(dev.lat) || 27.6050,
-          lng: Number(dev.lng) || 77.5930,
+          phone: dev.phone || "",
+          lat: Number(dev.lat),
+          lng: Number(dev.lng),
           is_live: isLive,
           last_seen_minutes_ago: lastSeenMins,
           accuracy_radius_m: Number(dev.accuracy) || 10,
@@ -114,7 +115,7 @@ export async function GET(req: NextRequest) {
           status: dev.status === "SOS" ? "SOS" : "SAFE",
           sos_type: dev.status === "SOS" ? "MOBILE DISTRESS" : "LOCATION_TRACKING",
           mesh_hops: Number(dev.mesh_hops) || 0,
-          zone_id: dev.zone_id || "chamoli_01",
+          zone_id: dev.zone_id || undefined,
           medical_distress: "NONE",
         };
         if (existingIdx >= 0) {
@@ -142,14 +143,29 @@ export async function GET(req: NextRequest) {
     ])) as any;
 
     if (cloudAlerts && Array.isArray(cloudAlerts)) {
-      const processedCloudDevIds = new Set<string>();
+      const clearRow = cloudAlerts.find((a: any) => a.sos_type === "DTN_CACHE_CLEAR");
+      const dtnClearedAtMs = clearRow?.created_at ? Date.parse(clearRow.created_at) || 0 : 0;
+
       for (const alert of cloudAlerts) {
+        if (alert.sos_type === "DTN_CACHE_CLEAR" || alert.sos_type === "CIVIL_DEFENSE_SIREN" || alert.sos_type === "COLLAPSE_DISPATCH" || alert.sos_type === "HALTED_SIREN") {
+          continue;
+        }
+        if (alert.status === "RESOLVED_SAFE" || alert.status === "CLEARED") {
+          continue;
+        }
         if (!isGenuineDevice(alert.device_id, alert.notes)) {
           continue;
         }
+        if (!isValidGps(alert.lat, alert.lng)) {
+          continue;
+        }
 
-        const lastSeenMins = Math.max(0, Math.round((Date.now() - new Date(alert.created_at).getTime()) / 60000));
+        const alertMs = Date.parse(alert.created_at) || 0;
+        const lastSeenMins = Math.max(0, Math.round((Date.now() - alertMs) / 60000));
         const isDtnRow = String(alert.sos_type || "").startsWith("DTN_CACHED_");
+        if (isDtnRow && dtnClearedAtMs > 0 && alertMs <= dtnClearedAtMs) {
+          continue;
+        }
         // Retain DTN-cached offline victims up to 24h; live telemetry up to 30m
         if (lastSeenMins > (isDtnRow ? DTN_RETENTION_MINUTES : 30)) {
           continue;
@@ -170,30 +186,32 @@ export async function GET(req: NextRequest) {
         }
 
         let parsedName = `Citizen [${devId.replace(/^dev_/, "").slice(0, 6)}]`;
-        let parsedPhone = "+91 98765 43210";
+        let parsedPhone = "";
 
         if (alert.notes) {
-          const parts = alert.notes.split("|").map((p: string) => p.trim());
-          if (parts.length > 0 && parts[0].length > 0) {
-            const rawCandidate = parts[0];
-            if (
-              !rawCandidate.includes("Periodic live") &&
-              !rawCandidate.includes("Confirmed SAFE") &&
-              !rawCandidate.includes("Immediate assistance")
-            ) {
-              parsedName = rawCandidate;
+          const trimmedNotes = String(alert.notes).trim();
+          if (trimmedNotes.startsWith("{")) {
+            try {
+              const obj = JSON.parse(trimmedNotes);
+              if (obj?.phone_model) parsedName = String(obj.phone_model);
+              else if (obj?.sector_name) parsedName = String(obj.sector_name);
+              if (obj?.phone) parsedPhone = String(obj.phone);
+            } catch {}
+          } else {
+            const parts = trimmedNotes.split("|").map((p: string) => p.trim());
+            if (parts.length > 0 && parts[0].length > 0) {
+              const rawCandidate = parts[0];
+              if (
+                !rawCandidate.includes("Periodic live") &&
+                !rawCandidate.includes("Confirmed SAFE") &&
+                !rawCandidate.includes("Immediate assistance")
+              ) {
+                parsedName = rawCandidate;
+              }
             }
-          }
-          if (parts.length > 1 && parts[1].length > 0) {
-            if (parts[1].startsWith("+") || /^\d+$/.test(parts[1])) {
-              parsedPhone = parts[1];
-            } else if (
-              !parts[1].includes("Periodic live") &&
-              !parts[1].includes("Confirmed SAFE") &&
-              !parts[1].includes("Immediate assistance")
-            ) {
-              if (parsedName !== parts[1]) {
-                parsedName = `${parsedName} (${parts[1]})`;
+            if (parts.length > 1 && parts[1].length > 0) {
+              if (parts[1].startsWith("+") || /^\d{7,}$/.test(parts[1])) {
+                parsedPhone = parts[1];
               }
             }
           }
@@ -215,23 +233,18 @@ export async function GET(req: NextRequest) {
           alert.sos_type === "TRAPPED" ||
           alert.sos_type === "LANDSLIDE" ||
           alert.sos_type === "COLLAPSE" ||
+          alert.sos_type === "DTN_CACHED_SOS" ||
           parsedMedical !== "NONE";
 
-        // In disaster edge mesh mode, preserve active presence for 30 mins
         const isLiveInDisasterMode = lastSeenMins < 30;
-
-        let cleanDisplayName = parsedName;
-        if (cleanDisplayName.toLowerCase().includes("v2437")) {
-          cleanDisplayName = "Vivo V2437";
-        }
 
         const parsedCitizen: CitizenLocation = {
           id: `cit-${devId.replace(/[^a-zA-Z0-9_-]/g, "")}`,
           device_uuid: devId,
-          name: cleanDisplayName,
+          name: parsedName,
           phone: parsedPhone,
-          lat: Number(alert.lat) || 27.6050,
-          lng: Number(alert.lng) || 77.5930,
+          lat: Number(alert.lat),
+          lng: Number(alert.lng),
           is_live: isLiveInDisasterMode,
           last_seen_minutes_ago: lastSeenMins,
           accuracy_radius_m: 10,
@@ -240,8 +253,8 @@ export async function GET(req: NextRequest) {
           status: isExplicitSos ? "SOS" : "SAFE",
           sos_type: parsedSosType,
           mesh_hops: Number(alert.mesh_hops || alert.hops) || 0,
-          zone_id: "chamoli_01",
           medical_distress: parsedMedical as any,
+          ...(isDtnRow ? { is_cached_dtn: true } : {}),
         };
 
         if (existingIdx >= 0) {
@@ -316,13 +329,19 @@ export async function POST(req: NextRequest) {
     if (!isGenuineDevice(device_uuid, body.name)) {
       return NextResponse.json({ status: "ignored_mock_device" }, { headers: corsHeaders });
     }
+    if (!isValidGps(body.lat, body.lng)) {
+      return NextResponse.json(
+        { error: "Valid GPS coordinates (lat, lng) are required." },
+        { status: 400, headers: corsHeaders }
+      );
+    }
     const newCitizen: CitizenLocation = {
       id: body.id || `cit-${device_uuid.replace(/[^a-zA-Z0-9_-]/g, "")}`,
       device_uuid,
       name: body.name || `Citizen [${device_uuid.slice(0, 8)}]`,
-      phone: body.phone || "+91 98765 43210",
-      lat: Number(body.lat) || 27.6050,
-      lng: Number(body.lng) || 77.5930,
+      phone: body.phone || "",
+      lat: Number(body.lat),
+      lng: Number(body.lng),
       is_live: body.is_live !== undefined ? Boolean(body.is_live) : true,
       last_seen_minutes_ago: Number(body.last_seen_minutes_ago) || 0,
       accuracy_radius_m: Number(body.accuracy_radius_m) || 15,
@@ -331,7 +350,7 @@ export async function POST(req: NextRequest) {
       status: body.status || "SOS",
       sos_type: body.sos_type || "MOBILE DISTRESS BEACON",
       mesh_hops: Number(body.mesh_hops) || 0,
-      zone_id: body.zone_id || "chamoli_01",
+      zone_id: body.zone_id || undefined,
       medical_distress: body.medical_distress || "WATER_RISING",
     };
 
