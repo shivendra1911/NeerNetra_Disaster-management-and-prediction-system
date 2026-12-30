@@ -6,6 +6,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.location.Location;
+import android.location.LocationManager;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -309,6 +311,7 @@ public class NeerNetraNativeMeshManager {
     private volatile long disasterLastSignalMs = 0L;
     private volatile boolean hasValidatedInternet = true;
     private final AtomicInteger consecutiveUploadFailures = new AtomicInteger(0);
+    private volatile long dtnNextUploadAllowedMs = 0L;
     private volatile long cleanInternetSinceMs = 0L;
     private volatile long lastDtnUploadAtMs = 0L;
     private volatile int lastDtnUploadedCount = 0;
@@ -427,8 +430,9 @@ public class NeerNetraNativeMeshManager {
                     refreshBatteryPct();
                     refreshConnectivitySnapshot();
                     evaluateDtnState();
-                    // Auto-retry pending uploads whenever this phone can reach the backend (LAN or WAN)
-                    if (hasDirty && hasReachableNetworkForUpload() && !dtnUploadInFlight.get()) {
+                    // Auto-retry pending uploads whenever reachable & outside failure backoff window
+                    if (hasDirty && hasReachableNetworkForUpload() && !dtnUploadInFlight.get()
+                            && System.currentTimeMillis() >= dtnNextUploadAllowedMs) {
                         flushDtnCacheNow();
                     }
                     // RFC 6206 Trickle: emit CACHE_DIGEST while actively caching OR holding dirty entries!
@@ -3413,6 +3417,8 @@ public class NeerNetraNativeMeshManager {
         }
         long now = System.currentTimeMillis();
         if (validated) {
+            this.dtnNextUploadAllowedMs = 0L;
+            this.consecutiveUploadFailures.set(0);
             if (!prev || this.cleanInternetSinceMs == 0L) {
                 this.cleanInternetSinceMs = now;
             }
@@ -3582,6 +3588,13 @@ public class NeerNetraNativeMeshManager {
         double useLng = hasLocalGps ? localLng : 0.0;
         double useAcc = (Double.isNaN(acc) || acc <= 0) ? localGpsAcc : acc;
         boolean stale = false;
+        if (Math.abs(useLat) < 0.001 && Math.abs(useLng) < 0.001) {
+            if (tryRefreshOsLastKnownGps()) {
+                useLat = localLat;
+                useLng = localLng;
+                useAcc = localGpsAcc;
+            }
+        }
         if (existing != null && (Math.abs(useLat) < 0.001 && Math.abs(useLng) < 0.001)
                 && (Math.abs(existing.la) > 0.001 || Math.abs(existing.ln) > 0.001)) {
             useLat = existing.la;
@@ -3597,6 +3610,14 @@ public class NeerNetraNativeMeshManager {
             stale = true;
         }
 
+        // Preserve sticky SOS state so background auto-cache refreshes never downgrade SOS -> SAFE!
+        boolean isExplicitSafe = reason != null && reason.toUpperCase(Locale.US).contains("SAFE_CONFIRM");
+        boolean preserveSos = !isSos && !isExplicitSafe && existing != null && "SOS".equalsIgnoreCase(existing.st);
+        boolean finalIsSos = isSos || preserveSos;
+        String finalReason = preserveSos
+                ? (existing.sos != null && !existing.sos.isEmpty() ? existing.sos : "SOS_BEACON")
+                : ((reason != null && !reason.isEmpty()) ? reason : (finalIsSos ? "SOS_BEACON" : disasterReason));
+
         localDtnSeq++;
         try {
             appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -3611,8 +3632,8 @@ public class NeerNetraNativeMeshManager {
         entry.acc = useAcc;
         entry.ts = nowSec;
         entry.seq = localDtnSeq;
-        entry.st = isSos ? "SOS" : "SAFE";
-        entry.sos = (reason != null && !reason.isEmpty()) ? reason : (isSos ? "SOS_BEACON" : disasterReason);
+        entry.st = finalIsSos ? "SOS" : "SAFE";
+        entry.sos = finalReason;
         entry.bat = localBatteryPct;
         entry.hop = 0;
         entry.path = new ArrayList<>();
@@ -3621,7 +3642,7 @@ public class NeerNetraNativeMeshManager {
         entry.isStaleGps = stale;
 
         dtnCache.put(myNodeId, entry);
-        if (isSos) activeSosIds.add(myNodeId);
+        if (finalIsSos) activeSosIds.add(myNodeId);
         enforceDtnEvictionLimit();
         persistDtnCacheAtomic();
         evaluateDtnState();
@@ -3721,6 +3742,14 @@ public class NeerNetraNativeMeshManager {
             if (!newerSeq && !sameSeqNewerTs && !sosUpgrade) {
                 return false;
             }
+        }
+
+        // Never let a periodic non-SOS snapshot downgrade an existing active SOS entry
+        boolean incExplicitSafe = inc.sos != null && inc.sos.toUpperCase(Locale.US).contains("SAFE_CONFIRM");
+        if (local != null && "SOS".equalsIgnoreCase(local.st) && !incIsSos && !incExplicitSafe) {
+            inc.st = "SOS";
+            inc.sos = local.sos;
+            incIsSos = true;
         }
 
         // Never overwrite valid non-zero GPS with 0,0 or degraded indoor jump (>250m)
@@ -3841,33 +3870,57 @@ public class NeerNetraNativeMeshManager {
         }
     }
 
+    private boolean tryRefreshOsLastKnownGps() {
+        try {
+            LocationManager lm = (LocationManager) appContext.getSystemService(Context.LOCATION_SERVICE);
+            if (lm == null) return false;
+            String[] providers = new String[]{
+                LocationManager.GPS_PROVIDER,
+                LocationManager.NETWORK_PROVIDER,
+                LocationManager.PASSIVE_PROVIDER
+            };
+            Location best = null;
+            for (String p : providers) {
+                try {
+                    Location loc = lm.getLastKnownLocation(p);
+                    if (loc == null) continue;
+                    if (Math.abs(loc.getLatitude()) < 0.001 && Math.abs(loc.getLongitude()) < 0.001) continue;
+                    if (best == null || loc.getTime() > best.getTime()) {
+                        best = loc;
+                    }
+                } catch (SecurityException ignored) {}
+            }
+            if (best != null) {
+                this.localLat = best.getLatitude();
+                this.localLng = best.getLongitude();
+                this.localGpsAcc = best.hasAccuracy() ? best.getAccuracy() : 35.0;
+                this.hasLocalGps = true;
+                return true;
+            }
+        } catch (Exception ignored) {}
+        return false;
+    }
+
     public synchronized WritableMap simulateFloodCache(boolean includeSos) {
         String myNodeId = getOrCreateLocalNodeId(appContext);
         this.manualDisasterMode = true;
-        this.disasterReason = "SIM_FLOOD_DEMO";
+        this.disasterReason = includeSos ? "SIM_FLOOD_SOS" : "SIM_FLOOD_DEMO";
         this.disasterLastSignalMs = System.currentTimeMillis();
         try {
             appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit().putBoolean("manual_disaster_cache_mode", true).apply();
         } catch (Exception ignored) {}
 
-        // Use real GPS when available; otherwise assign a deterministic campus coordinate offset
-        // from nodeId hash so 3 indoor Airplane-mode phones plot side-by-side cleanly instead of 0,0!
+        // Use real GPS (or OS last-known fix) — NEVER invent fake Mathura coordinates!
+        if (!hasLocalGps || (Math.abs(localLat) < 0.001 && Math.abs(localLng) < 0.001)) {
+            tryRefreshOsLastKnownGps();
+        }
         double useLat = localLat;
         double useLng = localLng;
         double useAcc = localGpsAcc;
-        boolean usedFallbackGps = false;
-        if (!hasLocalGps || (Math.abs(useLat) < 0.001 && Math.abs(useLng) < 0.001)) {
-            int h = Math.abs(myNodeId.hashCode());
-            double dLat = ((h % 19) - 9) * 0.00045; // ~50m spacing around campus anchor
-            double dLng = (((h / 19) % 19) - 9) * 0.00045;
-            useLat = 27.60152 + dLat;
-            useLng = 77.59751 + dLng;
-            useAcc = 35.0;
-            usedFallbackGps = true;
-            this.localLat = useLat;
-            this.localLng = useLng;
-            this.hasLocalGps = true;
+        boolean usedFallbackGps = !hasLocalGps || (Math.abs(useLat) < 0.001 && Math.abs(useLng) < 0.001);
+        if (usedFallbackGps) {
+            Log.w(TAG, "[DTN] No real GPS fix on this phone yet; caching entry as stale/no-fix instead of fake Mathura coords");
         }
 
         // Force a fresh local snapshot (bumping seq+1 so it propagates & uploads even after prior ACK)
@@ -3967,9 +4020,10 @@ public class NeerNetraNativeMeshManager {
             setZoneDisasterActive(true, peerReason);
         }
 
-        // CRITICAL 4TH-PHONE FIX: If WE are online / empty (localCount == 0, NORMAL_OFF) OR the peer has entries we lack,
-        // reply DIRECTLY with our own CACHE_DIGEST (even count=0!) so the peer pushes its CACHE_DELTA to us immediately!
-        if (peerCount > 0 && (localCount == 0 || peerCount > localCount || peerDirtySos > localDirtySos)) {
+        // Reply whenever peer holds entries & hashes differ (catches equal-count newer-seq updates too, not just peerCount > localCount!)
+        long peerMaxTs = peerDigest.optLong("maxTs", 0L);
+        long localMaxTs = local.optLong("maxTs", 0L);
+        if (peerCount > 0 && (localCount == 0 || peerCount > localCount || peerDirtySos > localDirtySos || peerMaxTs > localMaxTs)) {
             String peerKey = (senderId != null && !senderId.isEmpty()) ? senderId : (fromTransport != null ? fromTransport : "unknown");
             long now = System.currentTimeMillis();
             Long lastReply = lastDigestReplyByPeer.get(peerKey);
@@ -4228,6 +4282,7 @@ public class NeerNetraNativeMeshManager {
                                 }
                             }
                             consecutiveUploadFailures.set(0);
+                            dtnNextUploadAllowedMs = 0L;
                             cleanInternetSinceMs = nowMs;
                             lastDtnUploadAtMs = nowMs;
                             lastDtnUploadedCount = syncedCount;
@@ -4255,8 +4310,10 @@ public class NeerNetraNativeMeshManager {
 
                 if (!uploaded) {
                     int fails = consecutiveUploadFailures.incrementAndGet();
+                    long backoffMs = Math.min(60_000L, 5_000L * (1L << Math.min(4, fails - 1)));
+                    dtnNextUploadAllowedMs = System.currentTimeMillis() + backoffMs;
                     lastDtnUploadError = lastErr;
-                    Log.w(TAG, "[DTN Gateway] Upload failed (" + fails + "x): " + lastErr);
+                    Log.w(TAG, "[DTN Gateway] Upload failed (" + fails + "x, backoff " + (backoffMs / 1000) + "s): " + lastErr);
                 }
             } catch (Exception e) {
                 consecutiveUploadFailures.incrementAndGet();

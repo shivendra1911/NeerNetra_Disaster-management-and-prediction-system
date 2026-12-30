@@ -112,7 +112,7 @@ export default function DTNMeshCachePanel({ onFocusCoordinates, onDispatchRescue
 
   useEffect(() => {
     poll();
-    const timer = setInterval(poll, 3000);
+    const timer = setInterval(poll, 7000);
     return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -189,12 +189,15 @@ export default function DTNMeshCachePanel({ onFocusCoordinates, onDispatchRescue
         ) : (
           entries.map((entry) => {
             const isSos = entry.status === "SOS";
-            const shortPath = [
-              ...(entry.relay_path && entry.relay_path.length > 0
-                ? entry.relay_path.slice(-4)
-                : [entry.device_uuid.slice(-4)]),
-              `GW ${String(entry.relayed_via_gateway || "").slice(-4)}`,
-            ];
+            const gwShort = String(entry.relayed_via_gateway || "").slice(-4);
+            const rawPath = entry.relay_path && entry.relay_path.length > 0
+              ? entry.relay_path.slice(-4)
+              : [entry.device_uuid.slice(-4)];
+            const dedupPath =
+              gwShort && rawPath.length > 0 && rawPath[rawPath.length - 1].toLowerCase() === gwShort.toLowerCase()
+                ? rawPath.slice(0, -1)
+                : rawPath;
+            const shortPath = gwShort ? [...dedupPath, `GW ${gwShort}`] : dedupPath;
             return (
               <div
                 key={entry.device_uuid}

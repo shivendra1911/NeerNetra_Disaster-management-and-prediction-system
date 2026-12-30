@@ -7,6 +7,8 @@ import { isGenuineDevice } from "@/lib/deviceFilter";
 import { supabase } from "@/lib/supabase";
 import { isValidGps } from "@/lib/sentinelState";
 
+export const dynamic = "force-dynamic";
+
 export interface DTNCacheRecord {
   device_uuid: string;
   name: string;
@@ -114,7 +116,7 @@ function parseDtnNotes(notes?: string): Record<string, string> {
   return out;
 }
 
-async function mergeSupabaseDtnRows() {
+async function mergeSupabaseDtnRows(): Promise<string | null> {
   // Read back persisted DTN rows so Vercel serverless instances share uploaded cache cleanly.
   try {
     const cutoffIso = new Date(Date.now() - MAX_AGE_MS).toISOString();
@@ -133,20 +135,24 @@ async function mergeSupabaseDtnRows() {
       .order("created_at", { ascending: false })
       .limit(500);
 
-    const timeoutPromise = new Promise<{ data: null }>((resolve) =>
-      setTimeout(() => resolve({ data: null }), 3500)
+    const timeoutPromise = new Promise<null>((resolve) =>
+      setTimeout(() => resolve(null), 6500)
     );
     const [clearRes, dataRes] = (await Promise.race([
       Promise.all([clearQuery, dataQuery]),
-      timeoutPromise.then(() => [{ data: null }, { data: null }]),
+      timeoutPromise.then(() => [{ data: null, error: { message: "timeout" } }, { data: null, error: { message: "timeout" } }]),
     ])) as any;
 
+    if (dataRes?.error) {
+      console.error("[DTN sync-cache] query error:", dataRes.error.message);
+      return String(dataRes.error.message);
+    }
     const clearedAtMs =
       Array.isArray(clearRes?.data) && clearRes.data[0]?.created_at
         ? Date.parse(clearRes.data[0].created_at) || 0
         : 0;
     const data = dataRes?.data;
-    if (!Array.isArray(data)) return;
+    if (!Array.isArray(data)) return "non_array_response";
 
     const store = global.__NEERNETRA_DTN_CACHE__! as Map<string, DTNCacheRecord>;
     const derivedUploads = new Map<string, GatewayUploadEvent>();
@@ -201,7 +207,30 @@ async function mergeSupabaseDtnRows() {
         const gws = new Set(existing.relayed_by_gateways || []);
         gws.add(gw);
         existing.relayed_by_gateways = Array.from(gws);
-        if (existing.seq >= seq) continue;
+        // Never let a newer non-SOS background snapshot downgrade an active SOS unless explicitly cleared
+        if (existing.seq > seq) continue;
+        if (existing.seq === seq && !(status === "SOS" && existing.status !== "SOS")) continue;
+        if (existing.status === "SOS" && status !== "SOS" && !String(meta.REASON || "").includes("SAFE_CONFIRM")) {
+          // Keep SOS sticky while updating newer location/timestamp/hops
+          store.set(id, {
+            ...existing,
+            lat: Number(row.lat),
+            lng: Number(row.lng),
+            accuracy_radius_m: acc,
+            captured_at_ms: Number.isFinite(capMs) ? capMs : syncMs,
+            captured_at_iso: new Date(Number.isFinite(capMs) ? capMs : syncMs).toISOString(),
+            synced_at_ms: syncMs,
+            synced_at_iso: new Date(syncMs).toISOString(),
+            seq,
+            battery_pct: Number(row.battery_level) || existing.battery_pct,
+            mesh_hops: hops,
+            relay_path: pathArr,
+            relayed_via_gateway: gw,
+            relayed_by_gateways: existing.relayed_by_gateways,
+            is_stale_gps: meta.STALE === "1",
+          });
+          continue;
+        }
       }
 
       store.set(id, {
@@ -231,7 +260,10 @@ async function mergeSupabaseDtnRows() {
         .sort((a, b) => b.uploaded_at_ms - a.uploaded_at_ms)
         .slice(0, 20);
     }
-  } catch {}
+    return null;
+  } catch (e: any) {
+    return String(e?.message || "merge_error");
+  }
 }
 
 function pruneDtnStore() {
@@ -251,7 +283,7 @@ export async function OPTIONS() {
 
 export async function GET() {
   loadDiskCacheOnce();
-  await mergeSupabaseDtnRows();
+  const cloudErr = await mergeSupabaseDtnRows();
   pruneDtnStore();
 
   const entries = Array.from(global.__NEERNETRA_DTN_CACHE__?.values() || []).sort((a, b) => {
@@ -270,6 +302,7 @@ export async function GET() {
       sos_count: sosCount,
       entries,
       recent_uploads: recentUploads,
+      ...(cloudErr ? { cloud_error: cloudErr } : {}),
     },
     { headers: corsHeaders }
   );
@@ -408,6 +441,12 @@ export async function POST(req: NextRequest) {
         finalStale = true;
       }
 
+      // Preserve sticky SOS status if a background non-SOS refresh arrives with a higher seq
+      const keepStickySos =
+        Boolean(existing && existing.status === "SOS" && status !== "SOS" && !sosType.toUpperCase().includes("SAFE_CONFIRM"));
+      const finalStatus: "SOS" | "SAFE" | "HELPING" = keepStickySos ? "SOS" : status;
+      const finalSosType = keepStickySos && existing ? existing.sos_type : sosType;
+
       const rec: DTNCacheRecord = {
         device_uuid: id,
         name,
@@ -419,8 +458,8 @@ export async function POST(req: NextRequest) {
         synced_at_ms: nowMs,
         synced_at_iso: syncedAtIso,
         seq,
-        status,
-        sos_type: sosType,
+        status: finalStatus,
+        sos_type: finalSosType,
         battery_pct: bat,
         mesh_hops: hops,
         relay_path: rawPath.length > 0 ? rawPath : [id.slice(-4)],
@@ -431,7 +470,7 @@ export async function POST(req: NextRequest) {
       store.set(id, rec);
       updatedRecords.push(rec);
       acceptedAcks.push({ id, seq });
-      if (status === "SOS") batchSosCount++;
+      if (finalStatus === "SOS") batchSosCount++;
 
       const minsAgo = Math.max(0, Math.round((nowMs - capturedMs) / 60000));
       const citizenObj: CitizenLocation = {

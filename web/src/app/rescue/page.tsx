@@ -111,7 +111,7 @@ export default function RescueCitizenGridPage() {
     };
 
     fetchCitizens();
-    const interval = setInterval(fetchCitizens, 3000);
+    const interval = setInterval(fetchCitizens, 7000);
     return () => clearInterval(interval);
   }, [soundEnabled, playAlertSound]);
 

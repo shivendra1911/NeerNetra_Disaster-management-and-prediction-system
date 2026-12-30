@@ -70,7 +70,10 @@ export default function BuildingCollapsePanel({
       setClusters(propClusters);
     }
     fetchClusters();
-    const timer = setInterval(fetchClusters, 2500);
+    const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      fetchClusters();
+    }, 7000);
     return () => clearInterval(timer);
   }, [propClusters]);
 

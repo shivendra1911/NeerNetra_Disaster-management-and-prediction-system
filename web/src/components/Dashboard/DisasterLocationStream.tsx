@@ -79,7 +79,10 @@ export default function DisasterLocationStream() {
 
   useEffect(() => {
     fetchStream();
-    const interval = setInterval(fetchStream, 4000);
+    const interval = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      fetchStream();
+    }, 10000);
     return () => clearInterval(interval);
   }, []);
 

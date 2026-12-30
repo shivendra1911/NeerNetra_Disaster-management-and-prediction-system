@@ -3,6 +3,8 @@ import { CitizenLocation } from "@/lib/types";
 import { supabase } from "@/lib/supabase";
 import { proxyToBackend, isValidGps } from "@/lib/sentinelState";
 
+export const dynamic = "force-dynamic";
+
 // Unified global in-memory store for citizen telemetry (0 demo data)
 declare global {
   var __NEERNETRA_CITIZENS__: CitizenLocation[] | undefined;
@@ -306,8 +308,9 @@ export async function GET(req: NextRequest) {
     result = result.filter((c) => c.is_live === isLive);
   }
 
-  const liveCount = result.filter((c) => c.is_live).length;
-  const lastKnownCount = result.filter((c) => !c.is_live).length;
+  const offlineMeshCount = result.filter((c) => c.is_cached_dtn || !c.is_live).length;
+  const liveCount = result.length - offlineMeshCount;
+  const lastKnownCount = offlineMeshCount;
 
   return NextResponse.json(
     {

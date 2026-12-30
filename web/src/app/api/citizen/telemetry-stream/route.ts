@@ -5,6 +5,8 @@ import { isGenuineDevice } from "@/lib/deviceFilter";
 import { validateAdminAuth } from "@/lib/security";
 import { isValidGps } from "@/lib/sentinelState";
 
+export const dynamic = "force-dynamic";
+
 export interface TelemetryBreadcrumb {
   id: string;
   device_uuid: string;
@@ -270,20 +272,29 @@ export async function POST(req: NextRequest) {
       global.__NEERNETRA_CITIZENS__.unshift(citizen);
     }
 
-    // Persist point to Supabase sos_alerts table (awaited so Vercel doesn't drop it)
+    // Persist point to cloud store (throttled to 1 per 30s per device for non-SOS breadcrumbs
+    // so 5s streams never crowd out 24h DTN cache / collapse / landslide docs!)
     try {
-      const accLabel = breadcrumb.accuracy != null ? `Acc: ±${Math.round(breadcrumb.accuracy)}m` : "Acc: n/a";
-      const altLabel = breadcrumb.altitude != null ? `Alt: ${Math.round(breadcrumb.altitude)}m` : "Alt: n/a";
-      await supabase.from("sos_alerts").insert({
-        device_id: device_uuid,
-        lat: Number(lat),
-        lng: Number(lng),
-        status,
-        sos_type,
-        notes: `${resolvedModel} | 5s Stream | ${accLabel} | ${altLabel}`,
-      });
+      const lastMap: Map<string, number> =
+        (global as any).__NEERNETRA_LAST_TELEMETRY_CLOUD_WRITE__ ||
+        ((global as any).__NEERNETRA_LAST_TELEMETRY_CLOUD_WRITE__ = new Map<string, number>());
+      const nowMs = Date.now();
+      const prevMs = lastMap.get(device_uuid) || 0;
+      if (status === "SOS" || nowMs - prevMs >= 60_000) {
+        lastMap.set(device_uuid, nowMs);
+        const accLabel = breadcrumb.accuracy != null ? `Acc: ±${Math.round(breadcrumb.accuracy)}m` : "Acc: n/a";
+        const altLabel = breadcrumb.altitude != null ? `Alt: ${Math.round(breadcrumb.altitude)}m` : "Alt: n/a";
+        await supabase.from("sos_alerts").insert({
+          device_id: device_uuid,
+          lat: Number(lat),
+          lng: Number(lng),
+          status,
+          sos_type,
+          notes: `${resolvedModel} | 5s Stream | ${accLabel} | ${altLabel}`,
+        });
+      }
     } catch (dbErr) {
-      console.debug("[TelemetryStream API] Supabase persistence notice:", dbErr);
+      console.debug("[TelemetryStream API] Cloud persistence notice:", dbErr);
     }
 
     return NextResponse.json({ success: true, breadcrumb, active_citizens: global.__NEERNETRA_CITIZENS__.length }, { headers: corsHeaders });
