@@ -137,7 +137,7 @@ export default function NationalSentinelPage() {
       }
     };
     fetchMobileCount();
-    const interval = setInterval(fetchMobileCount, 5000);
+    const interval = setInterval(fetchMobileCount, 15000);
     return () => clearInterval(interval);
   }, []);
 

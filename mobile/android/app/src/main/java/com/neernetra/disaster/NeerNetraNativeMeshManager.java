@@ -98,9 +98,9 @@ public class NeerNetraNativeMeshManager {
     private static final long ROUTE_MAX_AGE_MS = 600_000L; // 10 minutes
     private static final long WATCHDOG_TIMEOUT_MS = 350L;
     private static final int WATCHDOG_MAX_TIMEOUTS = 6;
-    private static final long LANDSLIDE_WINDOW_MS = 5 * 60_000L; // 5 min
+    private static final long LANDSLIDE_WINDOW_MS = 15 * 60_000L; // 15 min (aligned with web backend!)
     private static final long COLLAPSE_WINDOW_MS = 2 * 60_000L; // 2 min
-    private static final long QUORUM_COOLDOWN_MS = 60_000L;
+    private static final long QUORUM_COOLDOWN_MS = 5 * 60_000L; // 5 min alert cooldown
     private static final long ACK_FALLBACK_DELAY_MS = 1200L;
     private static final long OUTBOX_TTL_MS = 15 * 60_000L; // 15 min
     private static final int OUTBOX_MAX_ENTRIES = 50;
@@ -110,8 +110,10 @@ public class NeerNetraNativeMeshManager {
     private static final String DTN_CACHE_FILENAME = "neernetra_mesh_cache.json";
     private static final int DTN_MAX_NODES = 1000;
     private static final long DTN_MAX_AGE_MS = 24 * 3600_000L; // 24 hours
-    private static final long DTN_COOLDOWN_MS = 30 * 60_000L; // 30 minutes
-    private static final long DTN_ZONE_DISASTER_EXPIRE_MS = 45 * 60_000L;
+    private static final long DTN_COOLDOWN_MS = 5 * 60_000L; // 5 minutes clean-internet disarm
+    private static final long DTN_ZONE_DISASTER_EXPIRE_MS = 15 * 60_000L; // 15 min auto-expire
+    private static final long DTN_MANUAL_EXPIRE_MS = 15 * 60_000L; // 15 min demo auto-expire
+    private static final long DTN_OFFLINE_REFRESH_SEC = 180L; // Max 1 local snapshot per 3 min offline
     private static final int DTN_RATE_LIMIT_PER_NEIGHBOR = 600; // allows full 500-node flood sync while still bounding abuse
     private static final int DTN_BATTERY_LOW_PCT = 15;
     private static final long TRICKLE_IMIN_MS = 6_000L;
@@ -137,6 +139,7 @@ public class NeerNetraNativeMeshManager {
     public static final int PKT_CACHE_DIGEST = 15;
     public static final int PKT_CACHE_DELTA = 16;
     public static final int PKT_CACHE_ACK = 17;
+    public static final int PKT_CACHE_CLEAR = 18;
 
     public enum DtnState {
         NORMAL_OFF,
@@ -306,6 +309,8 @@ public class NeerNetraNativeMeshManager {
     private final AtomicBoolean dtnUploadInFlight = new AtomicBoolean(false);
     private volatile DtnState dtnState = DtnState.NORMAL_OFF;
     private volatile boolean manualDisasterMode = false;
+    private volatile long manualDisasterStartedMs = 0L;
+    private volatile long dtnClearEpochMs = 0L;
     private volatile boolean zoneDisasterActive = false;
     private volatile String disasterReason = "";
     private volatile long disasterLastSignalMs = 0L;
@@ -325,6 +330,7 @@ public class NeerNetraNativeMeshManager {
     private final AtomicInteger dtnTrickleSuppressedCount = new AtomicInteger(0);
     private final AtomicInteger rollingDtnMsgSeq = new AtomicInteger(0);
     private final Map<String, Long> lastDigestReplyByPeer = new ConcurrentHashMap<>();
+    private final Map<String, Long> silencedAlertUntilByKey = new ConcurrentHashMap<>();
     private volatile String lastLocalDigestHash = "";
     private final Map<String, DtnCacheEntry> dtnCache = new ConcurrentHashMap<>();
     private final Map<String, long[]> neighborNewIdQuota = new ConcurrentHashMap<>();
@@ -435,8 +441,8 @@ public class NeerNetraNativeMeshManager {
                             && System.currentTimeMillis() >= dtnNextUploadAllowedMs) {
                         flushDtnCacheNow();
                     }
-                    // RFC 6206 Trickle: emit CACHE_DIGEST while actively caching OR holding dirty entries!
-                    if (dtnState == DtnState.ACTIVE_EMERGENCY_CACHE || hasDirty) {
+                    // RFC 6206 Trickle: emit CACHE_DIGEST ONLY while truly caching offline OR holding dirty unsynced entries!
+                    if (hasDirty || (dtnState == DtnState.ACTIVE_EMERGENCY_CACHE && !hasValidatedInternet && isZoneDisasterEffective())) {
                         if (isZoneDisasterEffective() && !hasValidatedInternet) {
                             recordLocalDtnSnapshotInternal(false, disasterReason.isEmpty() ? "FLOOD_ZONE" : disasterReason, localGpsAcc, false);
                         }
@@ -555,13 +561,25 @@ public class NeerNetraNativeMeshManager {
         SharedPreferences sp = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
         this.backendGatewayUrl = sp.getString("backend_gateway_url", "");
         this.bleOnlyMode = sp.getBoolean("ble_only_mode", false);
-        this.manualDisasterMode = sp.getBoolean("manual_disaster_cache_mode", false);
+        this.dtnClearEpochMs = sp.getLong("dtn_clear_epoch_ms", 0L);
+        long savedManualAt = sp.getLong("manual_disaster_started_ms", 0L);
+        boolean savedManual = sp.getBoolean("manual_disaster_cache_mode", false);
+        long nowBoot = System.currentTimeMillis();
+        // Never leave demo/manual caching permanently stuck across app restarts!
+        if (savedManual && savedManualAt > 0L && (nowBoot - savedManualAt) < DTN_MANUAL_EXPIRE_MS) {
+            this.manualDisasterMode = true;
+            this.manualDisasterStartedMs = savedManualAt;
+            this.disasterReason = "MANUAL_DEMO";
+            this.disasterLastSignalMs = savedManualAt;
+        } else {
+            this.manualDisasterMode = false;
+            this.manualDisasterStartedMs = 0L;
+            if (savedManual) {
+                sp.edit().putBoolean("manual_disaster_cache_mode", false).putLong("manual_disaster_started_ms", 0L).apply();
+            }
+        }
         this.localDtnSeq = sp.getInt("local_dtn_seq", 0);
         this.localGpsAcc = Double.parseDouble(sp.getString("last_gps_acc", "20.0"));
-        if (this.manualDisasterMode) {
-            this.disasterReason = "MANUAL_DEMO";
-            this.disasterLastSignalMs = System.currentTimeMillis();
-        }
         String savedLat = sp.getString("last_gps_lat", null);
         String savedLng = sp.getString("last_gps_lng", null);
         if (savedLat != null && savedLng != null) {
@@ -2518,6 +2536,7 @@ public class NeerNetraNativeMeshManager {
             case "CACHE_DIGEST": return PKT_CACHE_DIGEST;
             case "CACHE_DELTA": return PKT_CACHE_DELTA;
             case "CACHE_ACK": return PKT_CACHE_ACK;
+            case "CACHE_CLEAR": return PKT_CACHE_CLEAR;
             default: return -1;
         }
     }
@@ -2626,7 +2645,7 @@ public class NeerNetraNativeMeshManager {
                     if (fromTransportOrDevice != null && !fromTransportOrDevice.isEmpty()) {
                         relayHeardFromLinks.computeIfAbsent(msgId, k -> Collections.newSetFromMap(new ConcurrentHashMap<>())).add(fromTransportOrDevice);
                     }
-                    int kThreshold = (type == PKT_SOS || type == PKT_QUORUM_ALERT || type == PKT_CALL_REQ || type == PKT_CACHE_ACK) ? 3 : MANAGED_FLOOD_K;
+                    int kThreshold = (type == PKT_SOS || type == PKT_QUORUM_ALERT || type == PKT_CALL_REQ || type == PKT_CACHE_ACK || type == PKT_CACHE_CLEAR) ? 3 : MANAGED_FLOOD_K;
                     // Only suppress when we have dense surroundings (>= 4 active links); edge/bridge nodes always relay!
                     if (heard >= kThreshold && getConnectedLinkCount() >= 4) {
                         Runnable pending = pendingManagedRelays.remove(msgId);
@@ -3099,6 +3118,34 @@ public class NeerNetraNativeMeshManager {
                 break;
             }
 
+            case PKT_SAFE: {
+                if (!senderId.isEmpty()) {
+                    activeSosIds.remove(senderId);
+                    for (Map<String, SensorReportEntry> m : tremorReportsBySector.values()) {
+                        m.remove(senderId);
+                    }
+                    for (Map<String, SensorReportEntry> m : collapseReportsBySector.values()) {
+                        m.remove(senderId);
+                    }
+                    MeshRoute dr = routingTable.get(senderId);
+                    if (dr != null) {
+                        dr.status = "SAFE";
+                    }
+                    Log.i(TAG, "[QuorumEngine] PKT_SAFE received from " + senderId + " — cleared SOS/sensor report");
+                }
+                break;
+            }
+
+            case PKT_CACHE_CLEAR: {
+                if (payloadObj != null) {
+                    long remoteEpoch = payloadObj.optLong("clearEpoch", 0L);
+                    if (remoteEpoch > dtnClearEpochMs) {
+                        applyRemoteCacheClear(remoteEpoch);
+                    }
+                }
+                break;
+            }
+
             case PKT_CACHE_ACK: {
                 if (payloadObj != null) {
                     handleIncomingCacheAck(payloadObj);
@@ -3336,7 +3383,7 @@ public class NeerNetraNativeMeshManager {
             JSONObject env = new JSONObject();
             env.put("t", PKT_QUORUM_ALERT);
             env.put("type", "QUORUM_ALERT");
-            env.put("m", "qrm_" + alertType + "_" + sectorId + "_" + (System.currentTimeMillis() / 10_000L));
+            env.put("m", "qrm_" + alertType + "_" + sectorId + "_" + (System.currentTimeMillis() / 60_000L));
             env.put("s", myNodeId);
             env.put("sn", getLocalNodeName(appContext, myNodeId));
             env.put("d", "BROADCAST");
@@ -3372,6 +3419,12 @@ public class NeerNetraNativeMeshManager {
 
         String key = "ALERT_" + alertType + "_" + sectorId;
         long now = System.currentTimeMillis();
+        Long silencedUntil = silencedAlertUntilByKey.get(key);
+        Long silencedTypeUntil = silencedAlertUntilByKey.get("TYPE_" + alertType);
+        if ((silencedUntil != null && now < silencedUntil) || (silencedTypeUntil != null && now < silencedTypeUntil)) {
+            Log.i(TAG, "[QuorumEngine] Suppressing recently dismissed QUORUM_ALERT " + key);
+            return;
+        }
         Long last = lastQuorumTriggerByKey.get(key);
         if (last != null && now - last < QUORUM_COOLDOWN_MS) return;
         lastQuorumTriggerByKey.put(key, now);
@@ -3406,7 +3459,52 @@ public class NeerNetraNativeMeshManager {
         } catch (Exception ignored) {}
     }
 
-    // ── Disaster-Gated DTN Location Cache Engine (t=15/16/17, Serval Rhizome style) ─
+    public synchronized void silenceAlertAndCooldown(String alertType, String sectorId, long cooldownMs) {
+        long safeMs = Math.max(60_000L, cooldownMs);
+        long until = System.currentTimeMillis() + safeMs;
+        String normType = (alertType != null && !alertType.trim().isEmpty())
+                ? alertType.trim().toUpperCase(Locale.US)
+                : "";
+        String normSec = (sectorId != null && !sectorId.trim().isEmpty()) ? sectorId.trim() : "";
+        if (!normType.isEmpty()) {
+            silencedAlertUntilByKey.put("TYPE_" + normType, until);
+            if (!normSec.isEmpty()) {
+                silencedAlertUntilByKey.put("ALERT_" + normType + "_" + normSec, until);
+            }
+        } else {
+            silencedAlertUntilByKey.put("TYPE_COLLAPSE", until);
+            silencedAlertUntilByKey.put("TYPE_LANDSLIDE", until);
+        }
+        // Clear auto-armed disaster cache if armed strictly by this alert/siren (keep manual DTN tests untouched)
+        if (!manualDisasterMode && zoneDisasterActive) {
+            String r = disasterReason != null ? disasterReason.toUpperCase(Locale.US) : "";
+            if (r.contains("COLLAPSE") || r.contains("TREMOR") || r.contains("LANDSLIDE") || r.contains("QUORUM") || r.contains("SIREN")) {
+                zoneDisasterActive = false;
+                disasterReason = "";
+            }
+        }
+        if ("COLLAPSE".equals(normType) || normType.isEmpty()) {
+            NeerNetraMeshService.extendCollapseCooldown(safeMs);
+        }
+        if ("LANDSLIDE".equals(normType) || normType.isEmpty()) {
+            NeerNetraMeshService.extendLandslideCooldown(safeMs);
+        }
+        NeerNetraMeshService.silenceCurrentSiren(appContext, normSec);
+        NeerNetraMeshService.stopEmergencyAlarm(appContext);
+        NeerNetraMeshService.cancelAllVibrations(appContext);
+        evaluateDtnState();
+        Log.i(TAG, "[QuorumEngine] Silenced alert type=" + normType + " sector=" + normSec + " cooldown=" + (safeMs / 1000L) + "s");
+    }
+
+    public synchronized String getDisasterReason() {
+        return this.disasterReason != null ? this.disasterReason : "";
+    }
+
+    public synchronized boolean isManualDisasterMode() {
+        return this.manualDisasterMode;
+    }
+
+    // ── Disaster-Gated DTN Location Cache Engine (t=15/16/17/18, Serval Rhizome style) ─
     public synchronized void setInternetValidated(boolean validated) {
         boolean prev = this.hasValidatedInternet;
         this.hasValidatedInternet = validated;
@@ -3465,14 +3563,21 @@ public class NeerNetraNativeMeshManager {
         this.manualDisasterMode = enabled;
         long now = System.currentTimeMillis();
         if (enabled) {
+            this.manualDisasterStartedMs = now;
             this.disasterReason = (reason != null && !reason.trim().isEmpty()) ? reason.trim() : "MANUAL_DEMO";
             this.disasterLastSignalMs = now;
-        } else if (!zoneDisasterActive) {
-            this.disasterReason = "";
+        } else {
+            this.manualDisasterStartedMs = 0L;
+            if (!zoneDisasterActive) {
+                this.disasterReason = "";
+            }
         }
         try {
             appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit().putBoolean("manual_disaster_cache_mode", enabled).apply();
+                .edit()
+                .putBoolean("manual_disaster_cache_mode", enabled)
+                .putLong("manual_disaster_started_ms", enabled ? now : 0L)
+                .apply();
         } catch (Exception ignored) {}
         Log.i(TAG, "[DTN] Manual Disaster Cache Mode=" + enabled + " reason=" + this.disasterReason);
         if (enabled) {
@@ -3486,11 +3591,27 @@ public class NeerNetraNativeMeshManager {
     }
 
     public boolean isZoneDisasterEffective() {
-        if (manualDisasterMode) return true;
-        if (!zoneDisasterActive) return false;
         long now = System.currentTimeMillis();
+        if (manualDisasterMode) {
+            if (manualDisasterStartedMs > 0L && (now - manualDisasterStartedMs) > DTN_MANUAL_EXPIRE_MS) {
+                manualDisasterMode = false;
+                manualDisasterStartedMs = 0L;
+                try {
+                    appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                        .edit()
+                        .putBoolean("manual_disaster_cache_mode", false)
+                        .putLong("manual_disaster_started_ms", 0L)
+                        .apply();
+                } catch (Exception ignored) {}
+                Log.i(TAG, "[DTN] Manual demo cache mode auto-expired after 15 min");
+            } else {
+                return true;
+            }
+        }
+        if (!zoneDisasterActive) return false;
         if (now - disasterLastSignalMs > DTN_ZONE_DISASTER_EXPIRE_MS) {
             zoneDisasterActive = false;
+            disasterReason = "";
             return false;
         }
         return true;
@@ -3579,9 +3700,15 @@ public class NeerNetraNativeMeshManager {
         long nowSec = System.currentTimeMillis() / 1000L;
 
         DtnCacheEntry existing = dtnCache.get(myNodeId);
-        // Avoid bumping seq/disk spam for non-SOS updates within 45s unless forceRecord
-        if (!isSos && !forceRecord && existing != null && (nowSec - existing.ts < 45L)) {
-            return false;
+        // Stop continuous background snapshots: throttle offline non-SOS refresh to 3 min AND skip if phone hasn't moved >= 20m!
+        if (!isSos && !forceRecord && existing != null) {
+            if (nowSec - existing.ts < DTN_OFFLINE_REFRESH_SEC) {
+                return false;
+            }
+            if (hasLocalGps && (Math.abs(existing.la) > 0.001 || Math.abs(existing.ln) > 0.001)
+                    && isWithinMeters(existing.la, existing.ln, localLat, localLng, 20.0)) {
+                return false;
+            }
         }
 
         double useLat = hasLocalGps ? localLat : 0.0;
@@ -3630,7 +3757,9 @@ public class NeerNetraNativeMeshManager {
         entry.la = useLat;
         entry.ln = useLng;
         entry.acc = useAcc;
-        entry.ts = nowSec;
+        // Ensure explicit user/SOS snapshots created right after a clear sit strictly past the clear watermark
+        long minTsAfterClear = dtnClearEpochMs > 0L ? (dtnClearEpochMs / 1000L) + 1L : 0L;
+        entry.ts = Math.max(nowSec, minTsAfterClear);
         entry.seq = localDtnSeq;
         entry.st = finalIsSos ? "SOS" : "SAFE";
         entry.sos = finalReason;
@@ -3709,6 +3838,8 @@ public class NeerNetraNativeMeshManager {
         if (isRawMacAddress(inc.id) || isTestOrSimulatedPeer(inc.id, inc.nm)) return false;
 
         long nowSec = System.currentTimeMillis() / 1000L;
+        // Reject entries captured before the most recent portal/mesh CACHE_CLEAR watermark
+        if (dtnClearEpochMs > 0L && (inc.ts * 1000L) <= dtnClearEpochMs) return false;
         // Reject future (> +600s tolerance for Airplane-mode clock skew) or stale (> 24h) timestamps
         if (inc.ts > nowSec + 600L || inc.ts < nowSec - (DTN_MAX_AGE_MS / 1000L)) return false;
         // Reject invalid lat/lng
@@ -3847,10 +3978,12 @@ public class NeerNetraNativeMeshManager {
         try {
             p.put("maxTs", maxTs);
             p.put("count", dtnCache.size());
+            p.put("dirty", countDirtyEntries());
             p.put("dirtySos", dirtySos);
+            p.put("clr", dtnClearEpochMs);
             p.put("hash8", hash8);
             p.put("b", bucketsArr); // 8-bucket Merkle-style summary (cuts re-sync up to 87.5% for 500-node circles!)
-            if (!disasterReason.isEmpty()) p.put("reason", disasterReason);
+            if (!disasterReason.isEmpty() && countDirtyEntries() > 0) p.put("reason", disasterReason);
         } catch (Exception ignored) {}
         return p;
     }
@@ -3903,12 +4036,17 @@ public class NeerNetraNativeMeshManager {
 
     public synchronized WritableMap simulateFloodCache(boolean includeSos) {
         String myNodeId = getOrCreateLocalNodeId(appContext);
+        long nowMs = System.currentTimeMillis();
         this.manualDisasterMode = true;
+        this.manualDisasterStartedMs = nowMs;
         this.disasterReason = includeSos ? "SIM_FLOOD_SOS" : "SIM_FLOOD_DEMO";
-        this.disasterLastSignalMs = System.currentTimeMillis();
+        this.disasterLastSignalMs = nowMs;
         try {
             appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit().putBoolean("manual_disaster_cache_mode", true).apply();
+                .edit()
+                .putBoolean("manual_disaster_cache_mode", true)
+                .putLong("manual_disaster_started_ms", nowMs)
+                .apply();
         } catch (Exception ignored) {}
 
         // Use real GPS (or OS last-known fix) — NEVER invent fake Mathura coordinates!
@@ -3942,29 +4080,92 @@ public class NeerNetraNativeMeshManager {
     }
 
     public synchronized WritableMap clearDtnCache() {
+        long nowMs = System.currentTimeMillis();
+        dtnClearEpochMs = Math.max(dtnClearEpochMs + 1L, nowMs);
+        resetLocalDtnStateLocked(dtnClearEpochMs);
+        broadcastCacheClear(dtnClearEpochMs);
+        // When online, also clear the cloud portal so cleared entries never bounce back!
+        if (hasReachableNetworkForUpload()) {
+            dtnUploadExecutor.execute(() -> {
+                String base = (lastWorkingGatewayUrl != null && !lastWorkingGatewayUrl.isEmpty())
+                        ? lastWorkingGatewayUrl
+                        : "https://data-sih-three.vercel.app";
+                HttpURLConnection conn = null;
+                try {
+                    URL url = new URL(base + "/api/mesh/sync-cache");
+                    conn = (HttpURLConnection) url.openConnection();
+                    conn.setRequestMethod("DELETE");
+                    conn.setConnectTimeout(3000);
+                    conn.setReadTimeout(4000);
+                    int code = conn.getResponseCode();
+                    Log.i(TAG, "[DTN] Propagated portal DELETE /api/mesh/sync-cache -> HTTP " + code);
+                } catch (Exception e) {
+                    Log.w(TAG, "[DTN] Portal DELETE failed: " + e.getMessage());
+                } finally {
+                    if (conn != null) conn.disconnect();
+                }
+            });
+        }
+        Log.i(TAG, "[DTN] Cleared local DTN cache & broadcast CACHE_CLEAR epoch=" + dtnClearEpochMs);
+        return getDtnCacheStatusMap();
+    }
+
+    private synchronized void applyRemoteCacheClear(long remoteEpochMs) {
+        if (remoteEpochMs <= dtnClearEpochMs) return;
+        dtnClearEpochMs = remoteEpochMs;
+        resetLocalDtnStateLocked(remoteEpochMs);
+        Log.i(TAG, "[DTN] Applied remote CACHE_CLEAR epoch=" + remoteEpochMs + " (cache wiped & disarmed)");
+    }
+
+    private void resetLocalDtnStateLocked(long epochMs) {
         dtnCache.clear();
         activeSosIds.clear();
         neighborNewIdQuota.clear();
         lastDigestReplyByPeer.clear();
         manualDisasterMode = false;
+        manualDisasterStartedMs = 0L;
         zoneDisasterActive = false;
         disasterReason = "";
+        disasterLastSignalMs = 0L;
         lastDtnUploadAtMs = 0L;
         lastDtnUploadedCount = 0;
         lastDtnUploadError = "";
         lastGatewayId = "";
         consecutiveUploadFailures.set(0);
+        dtnNextUploadAllowedMs = 0L;
         dtnTrickleIntervalMs = TRICKLE_IMIN_MS;
         dtnTrickleMatchCount.set(0);
         try {
             appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit().putBoolean("manual_disaster_cache_mode", false).apply();
+                .edit()
+                .putBoolean("manual_disaster_cache_mode", false)
+                .putLong("manual_disaster_started_ms", 0L)
+                .putLong("dtn_clear_epoch_ms", epochMs)
+                .apply();
         } catch (Exception ignored) {}
         persistDtnCacheAtomic();
         evaluateDtnState();
         emitDtnCacheUpdated();
-        Log.i(TAG, "[DTN] Cleared local DTN cache for fresh test run");
-        return getDtnCacheStatusMap();
+    }
+
+    private void broadcastCacheClear(long epochMs) {
+        try {
+            String myNodeId = getOrCreateLocalNodeId(appContext);
+            JSONObject p = new JSONObject();
+            p.put("clearEpoch", epochMs);
+            JSONObject env = new JSONObject();
+            env.put("t", PKT_CACHE_CLEAR);
+            env.put("type", "CACHE_CLEAR");
+            env.put("m", "ccl_" + epochMs + "_" + rollingDtnMsgSeq.incrementAndGet() + "_" + pathToken(myNodeId));
+            env.put("s", myNodeId);
+            env.put("sn", getLocalNodeName(appContext, myNodeId));
+            env.put("d", "BROADCAST");
+            env.put("ttl", 24);
+            env.put("p", p.toString());
+            sendBytesToAllTransports(env.toString().getBytes(StandardCharsets.UTF_8), null, null);
+        } catch (Exception e) {
+            Log.w(TAG, "[DTN] broadcastCacheClear error: " + e.getMessage());
+        }
     }
 
     private byte[] buildCacheDigestBytes() {
@@ -3997,11 +4198,24 @@ public class NeerNetraNativeMeshManager {
 
     private void handleIncomingCacheDigest(String fromTransport, String senderId, JSONObject peerDigest) {
         if (peerDigest == null) return;
+        // Synchronize clear epoch FIRST so cleared caches stay cleared across the entire mesh!
+        long peerClr = peerDigest.optLong("clr", 0L);
+        if (peerClr > dtnClearEpochMs) {
+            applyRemoteCacheClear(peerClr);
+        }
+        int peerCount = peerDigest.optInt("count", 0);
+        long peerMaxTs = peerDigest.optLong("maxTs", 0L);
+        if (dtnClearEpochMs > peerClr && peerCount > 0 && (peerMaxTs * 1000L) <= dtnClearEpochMs) {
+            // Peer still holds deleted pre-clear data — tell it to wipe!
+            broadcastCacheClear(dtnClearEpochMs);
+            return;
+        }
+
         JSONObject local = computeDtnDigestObj();
         String peerHash = peerDigest.optString("hash8", "");
         String localHash = local.optString("hash8", "");
-        int peerCount = peerDigest.optInt("count", 0);
         int localCount = local.optInt("count", 0);
+        int peerDirty = peerDigest.optInt("dirty", peerDigest.optInt("dirtySos", 0));
         int peerDirtySos = peerDigest.optInt("dirtySos", 0);
         int localDirtySos = local.optInt("dirtySos", 0);
 
@@ -4010,20 +4224,21 @@ public class NeerNetraNativeMeshManager {
             dtnTrickleMatchCount.incrementAndGet();
             return;
         }
-        // Inconsistency detected — reset Trickle interval immediately so 4-phone demo & 500-node circle converge fast!
+        // Inconsistency detected — reset Trickle interval immediately so demos & 500-node circles converge fast!
         dtnTrickleIntervalMs = localBatteryPct < DTN_BATTERY_LOW_PCT ? 60_000L : TRICKLE_IMIN_MS;
         dtnTrickleMatchCount.set(0);
 
-        // Auto-join emergency cache tree if an offline neighbor carries an active emergency cache
+        // ONLY auto-join emergency cache tree if neighbor holds TRULY UNSYNCED emergency entries newer than clear epoch!
         String peerReason = peerDigest.optString("reason", "").trim();
-        if (peerCount > 0 && !peerReason.isEmpty() && !"NORMAL".equalsIgnoreCase(peerReason) && !hasValidatedInternet) {
+        if (peerDirty > 0 && peerCount > 0 && (peerMaxTs * 1000L) > dtnClearEpochMs
+                && !peerReason.isEmpty() && !"NORMAL".equalsIgnoreCase(peerReason) && !hasValidatedInternet) {
             setZoneDisasterActive(true, peerReason);
         }
 
-        // Reply whenever peer holds entries & hashes differ (catches equal-count newer-seq updates too, not just peerCount > localCount!)
-        long peerMaxTs = peerDigest.optLong("maxTs", 0L);
+        // Only pull entries newer than our clear epoch!
         long localMaxTs = local.optLong("maxTs", 0L);
-        if (peerCount > 0 && (localCount == 0 || peerCount > localCount || peerDirtySos > localDirtySos || peerMaxTs > localMaxTs)) {
+        boolean peerHasFreshData = (peerMaxTs * 1000L) > dtnClearEpochMs;
+        if (peerCount > 0 && peerHasFreshData && (localCount == 0 || peerCount > localCount || peerDirtySos > localDirtySos || peerMaxTs > localMaxTs)) {
             String peerKey = (senderId != null && !senderId.isEmpty()) ? senderId : (fromTransport != null ? fromTransport : "unknown");
             long now = System.currentTimeMillis();
             Long lastReply = lastDigestReplyByPeer.get(peerKey);
@@ -4263,6 +4478,15 @@ public class NeerNetraNativeMeshManager {
                             while ((line = br.readLine()) != null) sb.append(line);
                             br.close();
                             JSONObject resp = new JSONObject(sb.toString());
+                            long serverClearEpoch = resp.optLong("clear_epoch_ms", 0L);
+                            if (serverClearEpoch > dtnClearEpochMs) {
+                                applyRemoteCacheClear(serverClearEpoch);
+                                broadcastCacheClear(serverClearEpoch);
+                                lastWorkingGatewayUrl = base;
+                                uploaded = true;
+                                Log.i(TAG, "[DTN Gateway] Portal clear_epoch_ms=" + serverClearEpoch + " — wiped local cache & flooded CACHE_CLEAR!");
+                                break;
+                            }
                             JSONArray acks = resp.optJSONArray("accepted_acks");
                             JSONArray broadcastAcks = new JSONArray();
                             int syncedCount = 0;

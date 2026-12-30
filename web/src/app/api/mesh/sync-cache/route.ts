@@ -46,6 +46,7 @@ declare global {
   var __NEERNETRA_CITIZENS__: CitizenLocation[] | undefined;
   var __NEERNETRA_DTN_CACHE__: Map<string, any> | undefined;
   var __NEERNETRA_DTN_UPLOADS__: any[] | undefined;
+  var __NEERNETRA_DTN_CLEAR_EPOCH_MS__: number | undefined;
   var __NEERNETRA_DTN_LOADED_DISK__: boolean | undefined;
 }
 
@@ -57,6 +58,9 @@ if (!global.__NEERNETRA_DTN_CACHE__) {
 }
 if (!global.__NEERNETRA_DTN_UPLOADS__) {
   global.__NEERNETRA_DTN_UPLOADS__ = [];
+}
+if (!global.__NEERNETRA_DTN_CLEAR_EPOCH_MS__) {
+  global.__NEERNETRA_DTN_CLEAR_EPOCH_MS__ = 0;
 }
 
 const MAX_AGE_MS = 24 * 60 * 60 * 1000; // 24 hours
@@ -76,9 +80,16 @@ function loadDiskCacheOnce() {
     if (!fs.existsSync(DISK_CACHE_FILE)) return;
     const raw = JSON.parse(fs.readFileSync(DISK_CACHE_FILE, "utf-8"));
     const cutoff = Date.now() - MAX_AGE_MS;
+    const clearEpoch = Math.max(global.__NEERNETRA_DTN_CLEAR_EPOCH_MS__ || 0, Number(raw?.clear_epoch_ms) || 0);
+    global.__NEERNETRA_DTN_CLEAR_EPOCH_MS__ = clearEpoch;
     if (Array.isArray(raw?.entries)) {
       for (const rec of raw.entries) {
-        if (rec?.device_uuid && rec.captured_at_ms >= cutoff && isGenuineDevice(rec.device_uuid, rec.name)) {
+        if (
+          rec?.device_uuid &&
+          rec.captured_at_ms >= cutoff &&
+          rec.captured_at_ms > clearEpoch &&
+          isGenuineDevice(rec.device_uuid, rec.name)
+        ) {
           global.__NEERNETRA_DTN_CACHE__!.set(rec.device_uuid, rec);
         }
       }
@@ -94,6 +105,7 @@ function saveDiskCacheSafe() {
     const tmp = `${DISK_CACHE_FILE}.tmp`;
     const data = JSON.stringify({
       updated_at: Date.now(),
+      clear_epoch_ms: global.__NEERNETRA_DTN_CLEAR_EPOCH_MS__ || 0,
       entries: Array.from(global.__NEERNETRA_DTN_CACHE__?.values() || []),
       uploads: (global.__NEERNETRA_DTN_UPLOADS__ || []).slice(0, 50),
     });
@@ -117,25 +129,53 @@ function parseDtnNotes(notes?: string): Record<string, string> {
   return out;
 }
 
-async function mergeSupabaseDtnRows(): Promise<string | null> {
+async function mergeSupabaseDtnRows(bypassCache = false): Promise<string | null> {
   // Fast 1-read Firestore state doc path (immune to sos_alerts query fan-out / 429 bursts!)
   if (isFirestoreConfigured()) {
-    const stateRes = await loadFirestoreStateDoc<{ entries?: DTNCacheRecord[]; uploads?: GatewayUploadEvent[] }>("dtn_cache");
-    if (stateRes.data && Array.isArray(stateRes.data.entries)) {
+    const stateRes = await loadFirestoreStateDoc<{
+      entries?: DTNCacheRecord[];
+      uploads?: GatewayUploadEvent[];
+      clear_epoch_ms?: number;
+    }>("dtn_cache", bypassCache);
+    if (stateRes.data) {
       const store = global.__NEERNETRA_DTN_CACHE__! as Map<string, DTNCacheRecord>;
-      for (const rec of stateRes.data.entries) {
-        if (!rec?.device_uuid || !isValidGps(rec.lat, rec.lng) || !isGenuineDevice(rec.device_uuid, rec.name)) continue;
-        const existing = store.get(rec.device_uuid);
-        if (!existing || rec.seq > existing.seq || (rec.seq === existing.seq && rec.status === "SOS" && existing.status !== "SOS")) {
-          if (existing?.status === "SOS" && rec.status !== "SOS" && !String(rec.sos_type || "").toUpperCase().includes("SAFE_CONFIRM")) {
-            store.set(rec.device_uuid, { ...rec, status: "SOS", sos_type: existing.sos_type });
-          } else {
-            store.set(rec.device_uuid, rec);
+      const remoteClearEpoch = Number(stateRes.data.clear_epoch_ms) || 0;
+      if (remoteClearEpoch > (global.__NEERNETRA_DTN_CLEAR_EPOCH_MS__ || 0)) {
+        global.__NEERNETRA_DTN_CLEAR_EPOCH_MS__ = remoteClearEpoch;
+        // Purge anything captured at or before the clear watermark
+        for (const [key, rec] of Array.from(store.entries())) {
+          if (!rec || rec.captured_at_ms <= remoteClearEpoch) store.delete(key);
+        }
+        if (global.__NEERNETRA_CITIZENS__) {
+          global.__NEERNETRA_CITIZENS__ = global.__NEERNETRA_CITIZENS__.filter(
+            (c) => !c.is_cached_dtn || ((Date.parse(String(c.captured_at_iso || "")) || 0) > remoteClearEpoch)
+          );
+        }
+      }
+      const clearEpoch = global.__NEERNETRA_DTN_CLEAR_EPOCH_MS__ || 0;
+      if (Array.isArray(stateRes.data.entries)) {
+        for (const rec of stateRes.data.entries) {
+          if (
+            !rec?.device_uuid ||
+            rec.captured_at_ms <= clearEpoch ||
+            !isValidGps(rec.lat, rec.lng) ||
+            !isGenuineDevice(rec.device_uuid, rec.name)
+          ) {
+            continue;
+          }
+          const existing = store.get(rec.device_uuid);
+          if (!existing || rec.seq > existing.seq || (rec.seq === existing.seq && rec.status === "SOS" && existing.status !== "SOS")) {
+            if (existing?.status === "SOS" && rec.status !== "SOS" && !String(rec.sos_type || "").toUpperCase().includes("SAFE_CONFIRM")) {
+              store.set(rec.device_uuid, { ...rec, status: "SOS", sos_type: existing.sos_type });
+            } else {
+              store.set(rec.device_uuid, rec);
+            }
           }
         }
       }
-      if (Array.isArray(stateRes.data.uploads) && stateRes.data.uploads.length > 0) {
-        global.__NEERNETRA_DTN_UPLOADS__ = stateRes.data.uploads.slice(0, 20);
+      if (Array.isArray(stateRes.data.uploads)) {
+        const filteredUploads = stateRes.data.uploads.filter((u) => (Number(u?.uploaded_at_ms) || 0) > clearEpoch);
+        global.__NEERNETRA_DTN_UPLOADS__ = filteredUploads.slice(0, 20);
       }
       return null;
     }
@@ -297,8 +337,9 @@ function pruneDtnStore() {
   const store = global.__NEERNETRA_DTN_CACHE__;
   if (!store) return;
   const cutoff = Date.now() - MAX_AGE_MS;
+  const clearEpoch = global.__NEERNETRA_DTN_CLEAR_EPOCH_MS__ || 0;
   for (const [key, rec] of Array.from(store.entries())) {
-    if (!rec || rec.captured_at_ms < cutoff || !isGenuineDevice(rec.device_uuid, rec.name)) {
+    if (!rec || rec.captured_at_ms < cutoff || rec.captured_at_ms <= clearEpoch || !isGenuineDevice(rec.device_uuid, rec.name)) {
       store.delete(key);
     }
   }
@@ -327,6 +368,7 @@ export async function GET() {
       success: true,
       total_cached: entries.length,
       sos_count: sosCount,
+      clear_epoch_ms: global.__NEERNETRA_DTN_CLEAR_EPOCH_MS__ || 0,
       entries,
       recent_uploads: recentUploads,
       ...(cloudErr ? { cloud_error: cloudErr } : {}),
@@ -336,6 +378,8 @@ export async function GET() {
 }
 
 export async function DELETE() {
+  const clearEpochMs = Date.now();
+  global.__NEERNETRA_DTN_CLEAR_EPOCH_MS__ = clearEpochMs;
   global.__NEERNETRA_DTN_CACHE__ = new Map<string, any>();
   global.__NEERNETRA_DTN_UPLOADS__ = [];
   if (global.__NEERNETRA_CITIZENS__) {
@@ -345,7 +389,11 @@ export async function DELETE() {
 
   let cloudCleared = false;
   if (isFirestoreConfigured()) {
-    const saved = await saveFirestoreStateDoc("dtn_cache", { entries: [], uploads: [] });
+    const saved = await saveFirestoreStateDoc("dtn_cache", {
+      entries: [],
+      uploads: [],
+      clear_epoch_ms: clearEpochMs,
+    });
     cloudCleared = saved.ok;
   }
   try {
@@ -356,7 +404,6 @@ export async function DELETE() {
     if (!delErr) {
       cloudCleared = true;
     } else if (!cloudCleared) {
-      // RLS fallback: append a timestamp watermark so cold-started lambdas ignore older DTN rows
       const { error: markerErr } = await supabase.from("sos_alerts").insert([
         {
           device_id: "ADMIN_DTN_CLEAR",
@@ -365,20 +412,23 @@ export async function DELETE() {
           status: "CLEARED",
           sos_type: "DTN_CACHE_CLEAR",
           battery_level: 100,
-          notes: `DTN cache cleared at ${new Date().toISOString()}`,
+          notes: `DTN cache cleared at ${new Date(clearEpochMs).toISOString()}`,
         },
       ]);
       cloudCleared = !markerErr;
     }
   } catch {}
 
-  return NextResponse.json({ success: true, cleared: true, cloud_cleared: cloudCleared }, { headers: corsHeaders });
+  return NextResponse.json(
+    { success: true, cleared: true, cloud_cleared: cloudCleared, clear_epoch_ms: clearEpochMs },
+    { headers: corsHeaders }
+  );
 }
 
 export async function POST(req: NextRequest) {
   try {
     loadDiskCacheOnce();
-    await mergeSupabaseDtnRows();
+    await mergeSupabaseDtnRows(true);
     const body = await req.json();
     const gatewayId = String(body.gateway_device_id || "").trim() || "unknown_gateway";
     const gatewayName = String(body.gateway_name || `Gateway [${gatewayId.slice(-4)}]`).trim();
@@ -386,6 +436,7 @@ export async function POST(req: NextRequest) {
     const rawEntries = Array.isArray(body.entries) ? body.entries.slice(0, 1500) : [];
     const nowMs = Date.now();
     const syncedAtIso = new Date(nowMs).toISOString();
+    const clearEpochMs = global.__NEERNETRA_DTN_CLEAR_EPOCH_MS__ || 0;
 
     pruneDtnStore();
     const store = global.__NEERNETRA_DTN_CACHE__! as Map<string, DTNCacheRecord>;
@@ -423,6 +474,10 @@ export async function POST(req: NextRequest) {
       }
       if (capturedMs < nowMs - MAX_AGE_MS) {
         rejected.push({ id, reason: "expired_older_than_24h" });
+        continue;
+      }
+      if (clearEpochMs > 0 && capturedMs <= clearEpochMs) {
+        rejected.push({ id, reason: "cleared_before_epoch" });
         continue;
       }
 
@@ -517,11 +572,11 @@ export async function POST(req: NextRequest) {
         accuracy_radius_m: finalAcc,
         drift_radius_m: finalStale ? Math.max(30, finalAcc) : 0,
         battery_pct: bat,
-        status,
-        sos_type: status === "SOS" ? `DTN_CACHED_SOS (${sosType})` : "DTN_CACHED_LOCATION",
+        status: finalStatus,
+        sos_type: finalStatus === "SOS" ? `DTN_CACHED_SOS (${finalSosType})` : "DTN_CACHED_LOCATION",
         mesh_hops: hops,
         mesh_relay_chain: [...rec.relay_path, `GW:${gatewayId.slice(-4)}`],
-        medical_distress: status === "SOS" ? "WATER_RISING" : "NONE",
+        medical_distress: finalStatus === "SOS" ? "WATER_RISING" : "NONE",
         is_cached_dtn: true,
         relayed_via_gateway: gatewayId,
         relayed_by_gateways: rec.relayed_by_gateways,
@@ -564,13 +619,15 @@ export async function POST(req: NextRequest) {
       saveDiskCacheSafe();
     }
 
-    // Persist 1-doc Firestore snapshot (1 read/write, zero quota fan-out!) + sos_alerts audit rows
+    // Also persist citizenObj with finalStatus/finalSosType (fixes sticky SOS mismatch in global citizens list!)
+    // Persist 1-doc Firestore snapshot ONLY when entries actually changed (1 write, zero wasted quota!)
     let supabasePersisted = 0;
     let supabaseError: string | null = null;
-    if (isFirestoreConfigured()) {
+    if (updatedRecords.length > 0 && isFirestoreConfigured()) {
       const snap = await saveFirestoreStateDoc("dtn_cache", {
         entries: Array.from(store.values()),
         uploads: (global.__NEERNETRA_DTN_UPLOADS__ || []).slice(0, 20),
+        clear_epoch_ms: clearEpochMs,
       });
       if (snap.ok) {
         supabasePersisted = updatedRecords.length;
@@ -610,6 +667,7 @@ export async function POST(req: NextRequest) {
         success: true,
         batch_id: batchId,
         gateway_device_id: gatewayId,
+        clear_epoch_ms: clearEpochMs,
         accepted_acks: acceptedAcks,
         rejected_count: rejected.length,
         rejected,

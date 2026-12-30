@@ -112,7 +112,7 @@ export default function DTNMeshCachePanel({ onFocusCoordinates, onDispatchRescue
 
   useEffect(() => {
     poll();
-    const timer = setInterval(poll, 7000);
+    const timer = setInterval(poll, 12000);
     return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);

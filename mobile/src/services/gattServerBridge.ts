@@ -811,6 +811,19 @@ export const setZoneDisasterActive = async (active: boolean, reason: string = ''
   }
 };
 
+export const silenceAlertAndCooldown = async (
+  alertType: '' | 'COLLAPSE' | 'LANDSLIDE' | 'SIREN' = '',
+  sectorId: string = '',
+  cooldownMinutes: number = 10
+): Promise<boolean> => {
+  if (Platform.OS !== 'android' || !NeerNetraGatt?.silenceAlertAndCooldown) return false;
+  try {
+    return Boolean(await NeerNetraGatt.silenceAlertAndCooldown(alertType, sectorId, cooldownMinutes));
+  } catch {
+    return false;
+  }
+};
+
 export const getDtnCacheStatus = async (): Promise<DtnCacheStatus | null> => {
   if (Platform.OS !== 'android' || !NeerNetraGatt?.getDtnCacheStatus) return null;
   try {

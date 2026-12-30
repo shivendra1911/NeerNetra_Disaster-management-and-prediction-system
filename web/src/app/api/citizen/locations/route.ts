@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { CitizenLocation } from "@/lib/types";
 import { supabase } from "@/lib/supabase";
 import { proxyToBackend, isValidGps } from "@/lib/sentinelState";
+import { isFirestoreConfigured, loadFirestoreStateDoc } from "@/lib/firestoreStore";
 
 export const dynamic = "force-dynamic";
 
@@ -47,7 +48,25 @@ export async function GET(req: NextRequest) {
 
   let result = [...(global.__NEERNETRA_CITIZENS__ || [])];
 
-  // 0. Always merge persisted in-memory DTN Cache entries (24h retention) with refreshed ages
+  // 0. Always merge persisted DTN Cache (1-read Firestore state doc!) with refreshed ages
+  if (isFirestoreConfigured()) {
+    try {
+      const dtnState = await loadFirestoreStateDoc<{ entries?: any[]; clear_epoch_ms?: number }>("dtn_cache");
+      const clearEpoch = Number(dtnState.data?.clear_epoch_ms) || 0;
+      if (!global.__NEERNETRA_DTN_CACHE__) global.__NEERNETRA_DTN_CACHE__ = new Map<string, any>();
+      if (dtnState.data && Array.isArray(dtnState.data.entries)) {
+        for (const [k, v] of Array.from(global.__NEERNETRA_DTN_CACHE__.entries())) {
+          if (!v || v.captured_at_ms <= clearEpoch) global.__NEERNETRA_DTN_CACHE__.delete(k);
+        }
+        for (const rec of dtnState.data.entries) {
+          if (rec?.device_uuid && rec.captured_at_ms > clearEpoch && isValidGps(rec.lat, rec.lng)) {
+            global.__NEERNETRA_DTN_CACHE__.set(rec.device_uuid, rec);
+          }
+        }
+      }
+    } catch {}
+  }
+
   if (global.__NEERNETRA_DTN_CACHE__) {
     const nowMs = Date.now();
     for (const rec of Array.from(global.__NEERNETRA_DTN_CACHE__.values())) {
@@ -135,7 +154,7 @@ export async function GET(req: NextRequest) {
       .from("sos_alerts")
       .select("*")
       .order("created_at", { ascending: false })
-      .limit(500);
+      .limit(40);
     const timeoutPromise = new Promise<{ data: null }>((resolve) =>
       setTimeout(() => resolve({ data: null }), 3500)
     );

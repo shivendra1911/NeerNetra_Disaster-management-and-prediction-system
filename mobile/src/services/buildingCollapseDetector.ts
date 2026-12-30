@@ -6,8 +6,9 @@ import { getCurrentDeviceLocation } from './locationService';
 import { getLastKnownLocation } from './locationTracker';
 import { getDeviceModelName } from './api';
 import { saveSOSToOfflineQueue } from './offlineStorage';
-import { subscribeToNativeCollapse, setZoneDisasterActive } from './gattServerBridge';
+import { subscribeToNativeCollapse, setZoneDisasterActive, silenceAlertAndCooldown, cancelAllVibrations } from './gattServerBridge';
 import { postJsonParallel } from './endpointConfig';
+import { mobileSirenListener } from './mobileSirenListener';
 
 async function postCollapseApi(endpoint: string, bodyObj: any) {
   return await postJsonParallel(endpoint, bodyObj, 4500);
@@ -56,10 +57,14 @@ class BuildingCollapseDetector {
   private stillnessStartTime: number = 0;
   private currentGyroOmega: number = 0;
 
-  // 60-Second Inverted Countdown
+  // 60-Second Inverted Countdown + 10-min SAFE cooldown
   private countdownTimer: any = null;
   private secondsRemaining: number = 60;
   private lastTriggeredData: CollapseEventData | null = null;
+  private activeClusterId: string = '';
+  private activeSectorId: string = '';
+  private isSimulatedCluster: boolean = false;
+  private safeCooldownUntilMs: number = 0;
 
   // Spatiotemporal Quorum Consensus (3+ phones within 100m and 15s)
   private recentPeerReports: PeerCollapseReport[] = [];
@@ -240,8 +245,12 @@ class BuildingCollapseDetector {
   /**
    * Triggers the 60-second inverted safety confirmation modal and alarms
    */
-  public async triggerInvertedSafetyCountdown(simulatedPeakG?: number, customCoords?: { lat: number; lng: number }) {
+  public async triggerInvertedSafetyCountdown(simulatedPeakG?: number, customCoords?: { lat: number; lng: number }, forceExplicitSim: boolean = false) {
     if (this.phase === 'COUNTDOWN_ACTIVE' || this.phase === 'DISPATCHED') return;
+    if (!forceExplicitSim && Date.now() < this.safeCooldownUntilMs) {
+      console.log('[CollapseDetector] Suppressing collapse alert during active SAFE cooldown.');
+      return;
+    }
 
     const peak = simulatedPeakG || Math.max(3.5, this.peakG);
     // Confidence formula: C = min(0.98, 0.70 + (Peak_g / 15.0))
@@ -291,7 +300,8 @@ class BuildingCollapseDetector {
     // Broadcast t=13 COLLAPSE_REPORT over offline dual-role mesh AND report to backend quorum API
     const deviceId = meshManager.getMyDeviceId();
     const activeNodes = Math.max(3, meshManager.getActivePeersCount() + 1);
-    const sectorId = `sector_${coords.lat.toFixed(2).replace('.', '_')}_${coords.lng.toFixed(2).replace('.', '_')}`;
+    const sectorId = `sector_${coords.lat.toFixed(2).replace(/[.-]/g, '_')}_${coords.lng.toFixed(2).replace(/[.-]/g, '_')}`;
+    this.activeSectorId = sectorId;
     meshManager.broadcastCollapseReport(peak, Math.max(280, this.freeFallDurationMs), sectorId, activeNodes, false, false).catch(() => {});
 
     postCollapseApi('/api/collapse/report', {
@@ -309,6 +319,9 @@ class BuildingCollapseDetector {
       timestamp: new Date().toISOString(),
       notes: `Single Phone Fall detected at ${coords.lat.toFixed(4)}°N, ${coords.lng.toFixed(4)}°E (Free-fall: ${Math.max(280, this.freeFallDurationMs)}ms, Peak: ${peak.toFixed(1)}g)`,
     }).then((res) => {
+      if (res?.data?.cluster_id) {
+        this.activeClusterId = String(res.data.cluster_id);
+      }
       if (res?.data && (res.data.quorum_reached || res.data.is_confirmed)) {
         const affected = Number(res.data.affected_count || 3);
         const total = Number(res.data.total_active_phones || activeNodes);
@@ -328,13 +341,9 @@ class BuildingCollapseDetector {
       }
     }).catch(() => {});
 
-    // Trigger SOS Haptic pulse: S.O.S (... --- ...)
+    // Finite non-repeating SOS vibration pulse (never buzzes endlessly!)
     try {
-      Vibration.vibrate([0, 400, 200, 400, 200, 400, 400, 900, 300, 900, 300, 900, 400, 400, 200, 400, 200, 400], true);
-      // Auto-cancel vibration after 15 seconds to prevent endless buzzing
-      setTimeout(() => {
-        try { Vibration.cancel(); } catch {}
-      }, 15000);
+      Vibration.vibrate([0, 400, 200, 400, 200, 400, 400, 800, 250, 800], false);
     } catch {}
 
     // Audible TTS alert
@@ -364,31 +373,48 @@ class BuildingCollapseDetector {
    * User confirms "I AM SAFE": Immediately cancels alarm, sends cancellation to cloud,
    * broadcasts SAFE on mesh, and resets.
    */
-  public async confirmUserSafe(): Promise<void> {
+  public async confirmUserSafe(cancelWholeCluster: boolean = false): Promise<void> {
     clearInterval(this.countdownTimer);
+    this.safeCooldownUntilMs = Date.now() + 10 * 60_000; // 10-min cooldown!
     try { Vibration.cancel(); } catch {}
+    cancelAllVibrations().catch(() => {});
     try { Speech.stop(); } catch {}
 
     const deviceId = meshManager.getMyDeviceId();
     const loc = this.lastTriggeredData?.location;
+    const cid = this.activeClusterId;
+    const sid = this.activeSectorId;
+    const shouldCancelCluster = cancelWholeCluster || this.isSimulatedCluster;
 
-    // 1. Broadcast "I AM SAFE" across offline BLE mesh
+    // 1. Silence native siren, extend native accelerometer cooldown & disarm auto-armed DTN cache
+    silenceAlertAndCooldown('COLLAPSE', sid, 10).catch(() => {});
+    mobileSirenListener.silenceEntityType('COLLAPSE');
+    if (cid) {
+      mobileSirenListener.markSirenSilenced(undefined, `cluster_${cid}`);
+    }
+
+    // 2. Broadcast "I AM SAFE" across offline BLE mesh (now handled by native PKT_SAFE!)
     meshManager.broadcastSafe().catch(() => {});
 
-    // 2. Transmit cancellation to Backend API
+    // 3. Transmit cancellation to Backend API (cancels simulated PEER_NODE_* cluster too!)
     postCollapseApi('/api/collapse/cancel', {
       device_uuid: deviceId,
+      cluster_id: cid || undefined,
+      cancel_cluster: shouldCancelCluster,
       lat: loc?.lat,
       lng: loc?.lng,
       timestamp: new Date().toISOString(),
     }).catch(() => {});
+
+    this.activeClusterId = '';
+    this.isSimulatedCluster = false;
 
     if (this.callbacks.onAlarmCancelled) {
       this.callbacks.onAlarmCancelled();
     }
 
     this.resetStateMachine('IDLE');
-    console.log('[CollapseDetector] User verified SAFE. Alarm disarmed and cancelled.');
+    console.log('[CollapseDetector] User verified SAFE. Alarm & cooldown armed (10 min).');
   }
 
   /**
@@ -479,13 +505,17 @@ class BuildingCollapseDetector {
    * ADB / Testing Simulator Hook
    */
   public async simulateCollapseEvent(peakG: number = 4.8, customCoords?: { lat: number; lng: number }) {
+    this.safeCooldownUntilMs = 0;
+    this.isSimulatedCluster = false;
     this.resetStateMachine('IDLE');
     this.peakG = peakG;
     this.freeFallDurationMs = 350;
-    await this.triggerInvertedSafetyCountdown(peakG, customCoords);
+    await this.triggerInvertedSafetyCountdown(peakG, customCoords, true);
   }
 
   public async simulateQuorumConsensus(peerCount: number = 3, peakG: number = 4.8, customCoords?: { lat: number; lng: number }) {
+    this.safeCooldownUntilMs = 0;
+    this.isSimulatedCluster = true;
     this.resetStateMachine('IDLE');
     this.peakG = peakG;
     this.freeFallDurationMs = 350;
@@ -542,13 +572,14 @@ class BuildingCollapseDetector {
     }
 
     const activeNodes = Math.max(3, count, meshManager.getActivePeersCount() + 1);
-    const sectorId = `sector_${coords.lat.toFixed(2).replace('.', '_')}_${coords.lng.toFixed(2).replace('.', '_')}`;
+    const sectorId = `sector_${coords.lat.toFixed(2).replace(/[.-]/g, '_')}_${coords.lng.toFixed(2).replace(/[.-]/g, '_')}`;
+    this.activeSectorId = sectorId;
     const thr = Math.max(3, Math.ceil(activeNodes / 3));
 
-    // Broadcast offline mesh collapse quorum + area-wide alert (TTL=32) immediately!
+    // Broadcast offline mesh collapse quorum + area-wide alert (TTL=40) immediately!
     meshManager.broadcastCollapseReport(peakG, 350, sectorId, activeNodes, true, true).catch(() => {});
 
-    await Promise.allSettled(
+    const results = await Promise.allSettled(
       this.recentPeerReports.map((p) =>
         postCollapseApi('/api/collapse/report', {
           device_uuid: p.deviceId,
@@ -567,6 +598,12 @@ class BuildingCollapseDetector {
         })
       )
     );
+    for (const r of results) {
+      if (r.status === 'fulfilled' && r.value?.data?.cluster_id) {
+        this.activeClusterId = String(r.value.data.cluster_id);
+        break;
+      }
+    }
 
     meshManager.broadcastQuorumAlert(
       'COLLAPSE',
@@ -584,7 +621,7 @@ class BuildingCollapseDetector {
     if (this.callbacks.onQuorumConfirmed) {
       this.callbacks.onQuorumConfirmed(count, peerIds);
     }
-    await this.triggerInvertedSafetyCountdown(peakG, coords);
+    await this.triggerInvertedSafetyCountdown(peakG, coords, true);
   }
 
   private resetStateMachine(targetPhase: CollapsePhase = 'IDLE') {

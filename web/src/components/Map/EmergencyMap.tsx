@@ -658,6 +658,7 @@ export default function EmergencyMap({
   useEffect(() => {
     let isMounted = true;
     const fetchCollapse = async () => {
+      if (typeof document !== "undefined" && document.hidden) return;
       try {
         const res = await fetch("/api/collapse/active-clusters");
         if (res.ok) {
@@ -676,7 +677,7 @@ export default function EmergencyMap({
       } catch {}
     };
     fetchCollapse();
-    const pollInterval = setInterval(fetchCollapse, 2000);
+    const pollInterval = setInterval(fetchCollapse, 12000);
     return () => {
       isMounted = false;
       clearInterval(pollInterval);
@@ -686,6 +687,7 @@ export default function EmergencyMap({
   useEffect(() => {
     let isMounted = true;
     const fetchStorms = async () => {
+      if (typeof document !== "undefined" && document.hidden) return;
       try {
         const res = await fetch("/api/storm/active-alerts");
         if (res.ok) {
@@ -697,7 +699,7 @@ export default function EmergencyMap({
       } catch {}
     };
     fetchStorms();
-    const interval = setInterval(fetchStorms, 3000);
+    const interval = setInterval(fetchStorms, 15000);
     return () => {
       isMounted = false;
       clearInterval(interval);
@@ -707,6 +709,7 @@ export default function EmergencyMap({
   useEffect(() => {
     let isMounted = true;
     const fetchLandslides = async () => {
+      if (typeof document !== "undefined" && document.hidden) return;
       try {
         const res = await fetch("/api/landslide/active-sectors");
         if (res.ok) {
@@ -718,7 +721,7 @@ export default function EmergencyMap({
       } catch {}
     };
     fetchLandslides();
-    const pollInterval = setInterval(fetchLandslides, 3500);
+    const pollInterval = setInterval(fetchLandslides, 12000);
     return () => {
       isMounted = false;
       clearInterval(pollInterval);

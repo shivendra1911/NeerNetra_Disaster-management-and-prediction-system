@@ -59,7 +59,7 @@ export async function GET(req: NextRequest) {
       .from("sos_alerts")
       .select("*")
       .order("created_at", { ascending: false })
-      .limit(150);
+      .limit(40);
     const timeoutPromise = new Promise<{ data: null }>((resolve) =>
       setTimeout(() => resolve({ data: null }), 3500)
     );

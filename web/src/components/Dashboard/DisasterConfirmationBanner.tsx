@@ -56,7 +56,7 @@ export default function DisasterConfirmationBanner({
     const timer = setInterval(() => {
       if (typeof document !== "undefined" && document.hidden) return;
       fetchActiveDisasters();
-    }, 7000);
+    }, 12000);
     return () => clearInterval(timer);
   }, []);
 

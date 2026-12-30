@@ -94,10 +94,16 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  // Return all active dispatches across India
+  // Return all active dispatches across India (skip expired > 15m so old sirens never haunt phones!)
+  const cutoffMs = Date.now() - 15 * 60_000;
   const allActive: MobileSirenRecord[] = [];
   dispatches.forEach((rec) => {
-    if (rec.is_active) allActive.push(rec);
+    const ts = Date.parse(rec.dispatched_at || "") || 0;
+    if (rec.is_active && ts >= cutoffMs) {
+      allActive.push(rec);
+    } else if (rec.is_active && ts < cutoffMs) {
+      rec.is_active = false;
+    }
   });
 
   // Sort descending by dispatched_at so latest dispatch is always index 0

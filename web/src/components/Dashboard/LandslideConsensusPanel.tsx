@@ -49,7 +49,7 @@ export default function LandslideConsensusPanel({
     const timer = setInterval(() => {
       if (typeof document !== "undefined" && document.hidden) return;
       fetchSectors();
-    }, 7000);
+    }, 12000);
     return () => clearInterval(timer);
   }, []);
 

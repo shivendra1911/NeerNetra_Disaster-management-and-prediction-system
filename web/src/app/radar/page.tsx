@@ -188,7 +188,10 @@ export default function TacticalRadarPage() {
       } catch {}
     };
     fetchCit();
-    const interval = setInterval(fetchCit, 3000);
+    const interval = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      fetchCit();
+    }, 10000);
     return () => clearInterval(interval);
   }, [selectedZone.id]);
 

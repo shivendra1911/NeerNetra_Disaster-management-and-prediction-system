@@ -170,8 +170,42 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback dtnNetworkCallback;
 
-    private static final String SUPABASE_REST_URL = "https://nratutjgjodkbysxyxem.supabase.co/rest/v1";
-    private static final String SUPABASE_ANON_KEY = "sb_publishable_sqCaR-QnTPSE2PVW3FmCtg_AKwBWJpN";
+    private static final String PORTAL_BASE_URL = "https://data-sih-three.vercel.app";
+    private static volatile long collapseCooldownUntilMs = 0L;
+    private static volatile long landslideCooldownUntilMs = 0L;
+
+    public static void extendCollapseCooldown(long ms) {
+        long until = System.currentTimeMillis() + Math.max(60_000L, ms);
+        if (until > collapseCooldownUntilMs) collapseCooldownUntilMs = until;
+    }
+
+    public static void extendLandslideCooldown(long ms) {
+        long until = System.currentTimeMillis() + Math.max(60_000L, ms);
+        if (until > landslideCooldownUntilMs) landslideCooldownUntilMs = until;
+    }
+
+    public static void silenceCurrentSiren(Context context, String keyOrZone) {
+        if (!lastHandledSirenTimestamp.isEmpty()) {
+            silencedSirenIds.add(lastHandledSirenTimestamp);
+            lastSilencedSirenTimestamp = lastHandledSirenTimestamp;
+        }
+        if (keyOrZone != null && !keyOrZone.trim().isEmpty()) {
+            silencedSirenIds.add(keyOrZone.trim());
+        }
+        isNativeSirenSounding = false;
+        try {
+            if (context != null) {
+                android.content.SharedPreferences sp = context.getSharedPreferences("neernetra_siren_prefs", Context.MODE_PRIVATE);
+                java.util.Set<String> persisted = new java.util.HashSet<>(sp.getStringSet("silenced_ids", new java.util.HashSet<>()));
+                persisted.addAll(silencedSirenIds);
+                if (persisted.size() > 60) {
+                    persisted.clear();
+                    if (!lastHandledSirenTimestamp.isEmpty()) persisted.add(lastHandledSirenTimestamp);
+                }
+                sp.edit().putStringSet("silenced_ids", persisted).apply();
+            }
+        } catch (Exception ignored) {}
+    }
 
     // ── Native Hardware Sensor Sentinel Subsystem ──────────────────────────
     private SensorManager sensorManager;
@@ -1462,8 +1496,8 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
     public void onAccuracyChanged(Sensor sensor, int accuracy) {}
 
     private void processNativeCollapseKinematics(float vm, long now) {
-        // Debounce: prevent duplicate triggers within 60s
-        if (now - lastCollapseTriggerTime < 60000) return;
+        // Debounce + honor explicit user "I AM SAFE" cooldown (10 min!)
+        if (now - lastCollapseTriggerTime < 60000 || System.currentTimeMillis() < collapseCooldownUntilMs) return;
 
         // Phase 1: Free fall detection (< 0.35g for >= 280ms)
         if (collapsePhase == 0) {
@@ -1541,8 +1575,8 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
     }
 
     private void processNativeLandslideTremors(float vm, long now) {
-        // Cooldown: prevent duplicate triggers within 180s (3 minutes)
-        if (now - lastLandslideTriggerTime < 180000) return;
+        // Cooldown: prevent duplicate triggers within 180s + honor explicit user dismiss cooldown!
+        if (now - lastLandslideTriggerTime < 180000 || System.currentTimeMillis() < landslideCooldownUntilMs) return;
 
         // Relax gyro cutoff to 0.80 rad/s so subtle ground seismic vibrations do not reset the timer
         if (isGyroscopeAvailable && lastGyroOmega >= 0.80f) {
@@ -1585,12 +1619,17 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
                 NeerNetraNativeMeshManager mesh = NeerNetraNativeMeshManager.getInstance(this);
                 String nodeId = NeerNetraNativeMeshManager.getOrCreateLocalNodeId(this);
                 double[] loc = mesh.getLocalLocation();
-                double lat = loc[2] > 0.5 ? loc[0] : 27.6015;
-                double lng = loc[2] > 0.5 ? loc[1] : 77.5975;
+                if (loc[2] <= 0.5 || (Math.abs(loc[0]) < 0.001 && Math.abs(loc[1]) < 0.001)) {
+                    Log.w(TAG, "[NativeSensorHTTP] Skipping post — no real GPS fix yet (zero fake Mathura coords).");
+                    return;
+                }
+                double lat = loc[0];
+                double lng = loc[1];
                 String sectorId = NeerNetraNativeMeshManager.deriveSectorId(lat, lng, "");
                 int activeNodes = mesh.countNearbyActiveNodes(lat, lng, isCollapse ? 1500.0 : 2500.0);
 
                 JSONObject body = new JSONObject();
+                body.put("device_uuid", nodeId);
                 body.put("device_id", nodeId);
                 body.put("lat", lat);
                 body.put("lng", lng);
@@ -1605,6 +1644,7 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
                 } else {
                     body.put("tremor_g", metricValue);
                     body.put("duration_ms", durationMs);
+                    body.put("duration_s", Math.max(1, Math.round(durationMs / 1000.0)));
                     body.put("source", "native_background_service");
                 }
                 String payload = body.toString();
@@ -1612,10 +1652,7 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
                 List<String> bases = new ArrayList<>();
                 String custom = mesh.getBackendGatewayUrl();
                 if (custom != null && !custom.isEmpty()) bases.add(custom.replaceAll("/+$", ""));
-                bases.add("http://192.168.31.205:3000");
-                bases.add("http://127.0.0.1:3000");
-                bases.add("https://data-sih.vercel.app");
-                bases.add("https://data-sih-three.vercel.app");
+                if (!bases.contains(PORTAL_BASE_URL)) bases.add(PORTAL_BASE_URL);
 
                 for (String base : bases) {
                     HttpURLConnection conn = null;
@@ -1728,7 +1765,7 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
                     }
 
                     try {
-                        Thread.sleep(3000); // Poll every 3.0 seconds
+                        Thread.sleep(10000); // Calm 10s poll (saves battery & server quota!)
                     } catch (InterruptedException ie) {
                         break;
                     }
@@ -1742,25 +1779,32 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
 
     private void pollSirenEndpoints() {
         boolean activeSirenFound = false;
+        // Load persisted silenced IDs on first run
+        if (silencedSirenIds.isEmpty()) {
+            try {
+                android.content.SharedPreferences sp = getSharedPreferences("neernetra_siren_prefs", Context.MODE_PRIVATE);
+                java.util.Set<String> saved = sp.getStringSet("silenced_ids", null);
+                if (saved != null) silencedSirenIds.addAll(saved);
+            } catch (Exception ignored) {}
+        }
 
-        // 1. Try custom gateway + local Wi-Fi / ADB Reverse endpoints (port 3000)
-        List<String> localUrls = new ArrayList<>();
+        // Poll live portal (plus custom gateway if explicitly configured) — dead Supabase & stale LAN IPs removed!
+        List<String> urls = new ArrayList<>();
         String customGw = NeerNetraNativeMeshManager.getInstance(this).getBackendGatewayUrl();
         if (customGw != null && !customGw.isEmpty()) {
-            localUrls.add(customGw.replaceAll("/+$", "") + "/api/mobile/siren-dispatch");
+            urls.add(customGw.replaceAll("/+$", "") + "/api/mobile/siren-dispatch");
         }
-        localUrls.add("http://127.0.0.1:3000/api/mobile/siren-dispatch");
-        localUrls.add("http://localhost:3000/api/mobile/siren-dispatch");
-        localUrls.add("http://192.168.31.205:3000/api/mobile/siren-dispatch");
+        String prodUrl = PORTAL_BASE_URL + "/api/mobile/siren-dispatch";
+        if (!urls.contains(prodUrl)) urls.add(prodUrl);
 
-        for (String localUrl : localUrls) {
+        for (String targetUrl : urls) {
             HttpURLConnection conn = null;
             try {
-                URL url = new URL(localUrl);
+                URL url = new URL(targetUrl);
                 conn = (HttpURLConnection) url.openConnection();
                 conn.setRequestMethod("GET");
-                conn.setConnectTimeout(800);
-                conn.setReadTimeout(800);
+                conn.setConnectTimeout(2500);
+                conn.setReadTimeout(3000);
                 conn.setRequestProperty("Accept", "application/json");
 
                 int code = conn.getResponseCode();
@@ -1791,12 +1835,14 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
                             String msg = latest.optString("emergency_message", "EMERGENCY CIVIL DEFENSE ALARM ACTIVATED! Evacuate immediately uphill!");
 
                             if (!dispatchedAt.isEmpty() && isTimestampRecent(dispatchedAt, 10 * 60 * 1000L)) {
-                                if (!dispatchedAt.equals(lastSilencedSirenTimestamp) && !silencedSirenIds.contains(dispatchedAt)) {
+                                if (!dispatchedAt.equals(lastSilencedSirenTimestamp)
+                                        && !silencedSirenIds.contains(dispatchedAt)
+                                        && !silencedSirenIds.contains(zoneId)) {
                                     activeSirenFound = true;
                                     if (!dispatchedAt.equals(lastHandledSirenTimestamp) || !isNativeSirenSounding) {
                                         lastHandledSirenTimestamp = dispatchedAt;
                                         isNativeSirenSounding = true;
-                                        Log.i(TAG, "🚨 [Native Siren Poller] Triggering alert from local gateway: " + localUrl);
+                                        Log.i(TAG, "🚨 [Native Siren Poller] Triggering alert from portal: " + targetUrl);
                                         triggerNativeEmergencySiren(zoneName, msg, zoneId, dispatchedAt);
                                     }
                                     break;
@@ -1811,82 +1857,14 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
             }
         }
 
-        if (activeSirenFound) return;
-
-        // 2. Online Cellular / Internet Supabase Cloud REST API (limit=10 so one sector's HALTED_SIREN never masks another sector's ACTIVE_SIREN!)
-        HttpURLConnection supaConn = null;
-        try {
-            URL url = new URL(SUPABASE_REST_URL + "/sos_alerts?device_id=eq.ADMIN_SIREN_DISPATCH&order=created_at.desc&limit=10");
-            supaConn = (HttpURLConnection) url.openConnection();
-            supaConn.setRequestMethod("GET");
-            supaConn.setConnectTimeout(2500);
-            supaConn.setReadTimeout(2500);
-            supaConn.setRequestProperty("apikey", SUPABASE_ANON_KEY);
-            supaConn.setRequestProperty("Authorization", "Bearer " + SUPABASE_ANON_KEY);
-            supaConn.setRequestProperty("Accept", "application/json");
-
-            int code = supaConn.getResponseCode();
-            if (code == 200) {
-                BufferedReader br = new BufferedReader(new InputStreamReader(supaConn.getInputStream()));
-                StringBuilder sb = new StringBuilder();
-                String line;
-                while ((line = br.readLine()) != null) {
-                    sb.append(line);
-                }
-                br.close();
-
-                JSONArray arr = new JSONArray(sb.toString());
-                java.util.Set<String> resolvedZones = new java.util.HashSet<>();
-                for (int i = 0; i < arr.length(); i++) {
-                    JSONObject row = arr.getJSONObject(i);
-                    String status = row.optString("status", "");
-                    String createdAt = row.optString("created_at", "");
-                    if (createdAt.isEmpty() || !isTimestampRecent(createdAt, 10 * 60 * 1000L)) continue;
-
-                    String zoneName = "Emergency Zone";
-                    String zoneId = "universal";
-                    String msg = "EMERGENCY CIVIL DEFENSE ALARM ACTIVATED! Evacuate immediately uphill!";
-                    String notesStr = row.optString("notes", "");
-                    if (!notesStr.isEmpty()) {
-                        try {
-                            JSONObject nObj = new JSONObject(notesStr);
-                            zoneName = nObj.optString("zone_name", zoneName);
-                            zoneId = nObj.optString("zone_id", zoneId);
-                            msg = nObj.optString("message", msg);
-                        } catch (Exception ignored) {}
-                    }
-
-                    // Only inspect the newest record per zone_id
-                    if (resolvedZones.contains(zoneId)) continue;
-                    resolvedZones.add(zoneId);
-
-                    if ("ACTIVE_SIREN".equalsIgnoreCase(status) || "ACTIVE".equalsIgnoreCase(status)) {
-                        if (!createdAt.equals(lastSilencedSirenTimestamp) && !silencedSirenIds.contains(createdAt)) {
-                            activeSirenFound = true;
-                            if (!createdAt.equals(lastHandledSirenTimestamp) || !isNativeSirenSounding) {
-                                lastHandledSirenTimestamp = createdAt;
-                                isNativeSirenSounding = true;
-                                Log.i(TAG, "🚨 [Native Siren Poller] Triggering alert from Supabase Cloud zone=" + zoneId + " (" + zoneName + ")");
-                                triggerNativeEmergencySiren(zoneName, msg, zoneId, createdAt);
-                            }
-                            break;
-                        }
-                    }
-                }
-            } else {
-                Log.w(TAG, "[Native Siren Poller] Supabase REST response code: " + code);
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "[Native Siren Poller] Supabase poll error: " + e.getMessage());
-        } finally {
-            if (supaConn != null) supaConn.disconnect();
-        }
-
-        // 3. If neither local nor Supabase reports any active siren, cease alarm if sounding
+        // If no active siren, cease alarm ONLY if siren was sounding (never clobber manual DTN tests!)
         if (!activeSirenFound && isNativeSirenSounding) {
             isNativeSirenSounding = false;
             try {
-                NeerNetraNativeMeshManager.getInstance(this).setZoneDisasterActive(false, "");
+                NeerNetraNativeMeshManager mm = NeerNetraNativeMeshManager.getInstance(this);
+                if (!mm.isManualDisasterMode() && mm.getDisasterReason().startsWith("ACTIVE_SIREN")) {
+                    mm.setZoneDisasterActive(false, "");
+                }
             } catch (Exception ignored) {}
             stopEmergencyAlarm(this);
             stopIncomingCallRingtone(this);

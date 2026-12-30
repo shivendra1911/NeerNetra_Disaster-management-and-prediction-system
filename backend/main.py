@@ -469,17 +469,20 @@ class CollapseEventPayload(BaseModel):
     total_active_phones: Optional[int] = None
 
 class CollapseCancelPayload(BaseModel):
-    device_uuid: str = Field(..., min_length=1, max_length=128)
+    device_uuid: Optional[str] = None
+    cluster_id: Optional[str] = None
+    cancel_cluster: bool = False
+    reset: bool = False
     lat: Optional[float] = None
     lng: Optional[float] = None
     timestamp: Optional[str] = None
 
 class LandslideReportPayload(BaseModel):
     device_uuid: str = Field(..., min_length=1, max_length=128)
-    sector_id: str = Field(default="sector_wayanad_04")
+    sector_id: str = Field(default="")
     sector_name: Optional[str] = None
-    lat: float = Field(default=11.5273, ge=-90.0, le=90.0)
-    lng: float = Field(default=76.1242, ge=-180.0, le=180.0)
+    lat: float = Field(..., ge=-90.0, le=90.0)
+    lng: float = Field(..., ge=-180.0, le=180.0)
     tremor_g: float = Field(default=0.18, ge=0.0)
     frequency_hz: float = Field(default=18.5, ge=0.0)
     duration_s: float = Field(default=30.0, ge=0.0)
@@ -489,12 +492,14 @@ class LandslideReportPayload(BaseModel):
     total_active_phones: Optional[int] = None
 
 class LandslideCancelPayload(BaseModel):
-    sector_id: str = Field(default="sector_wayanad_04")
+    sector_id: str = Field(default="")
     device_uuid: Optional[str] = None
+    cancel_sector: bool = False
+    reset: bool = False
     notes: Optional[str] = None
 
 class LandslideDirectivePayload(BaseModel):
-    sector_id: str = Field(default="sector_wayanad_04")
+    sector_id: str = Field(default="")
     message: Optional[str] = None
     authorized_by: str = Field(default="COMMAND_CENTER_PORTAL")
 
@@ -1047,40 +1052,54 @@ def report_collapse_event(payload: CollapseEventPayload, background_tasks: Backg
 @app.post("/api/collapse/cancel")
 def cancel_collapse_alarm(payload: CollapseCancelPayload):
     """
-    Handles user "I AM SAFE" confirmations within the 60-second grace window,
-    auto-downgrading or resolving false-alarm clusters.
+    Handles user "I AM SAFE" confirmations, cluster cancellations, and resets,
+    auto-downgrading or resolving false-alarm clusters and silencing sirens.
     """
     now_iso = datetime.now(timezone.utc).isoformat()
     affected_clusters = []
+    dev_id = (payload.device_uuid or "").strip()
+    cid_target = (payload.cluster_id or "").strip()
 
     with db_lock:
-        # Mark SAFE in location_history_db
-        if payload.device_uuid in location_history_db:
-            location_history_db[payload.device_uuid]["status"] = "SAFE"
-            location_history_db[payload.device_uuid]["last_synced_at"] = now_iso
+        if payload.reset:
+            affected_clusters = list(collapse_clusters_db.keys())
+            collapse_clusters_db.clear()
+            for b in active_broadcasts_db:
+                if b.get("type") == "STRUCTURAL_COLLAPSE_QUORUM":
+                    b["status"] = "SILENCED"
+        else:
+            if dev_id and dev_id in location_history_db:
+                location_history_db[dev_id]["status"] = "SAFE"
+                location_history_db[dev_id]["last_synced_at"] = now_iso
 
-        # Remove from active collapse clusters
-        for cid, cl in collapse_clusters_db.items():
-            if payload.device_uuid in cl["reporting_devices"]:
-                cl["reporting_devices"].remove(payload.device_uuid)
-                cl["reports"] = [r for r in cl["reports"] if r["device_uuid"] != payload.device_uuid]
-                cl["trapped_headcount"] = len(cl["reporting_devices"])
-                if len(cl["reporting_devices"]) < cl.get("quorum_threshold", 3) and cl["status"] == "CONFIRMED_COLLAPSE":
-                    cl["status"] = "PENDING_QUORUM"
-                if len(cl["reporting_devices"]) == 0:
+            for cid, cl in list(collapse_clusters_db.items()):
+                match_cluster = cid_target and cid == cid_target
+                match_device = dev_id and dev_id in cl["reporting_devices"]
+                if not match_cluster and not match_device:
+                    continue
+                if payload.cancel_cluster or (match_cluster and not dev_id):
                     cl["status"] = "RESOLVED_SAFE"
+                    cl["reporting_devices"] = []
+                    cl["reports"] = []
+                    cl["trapped_headcount"] = 0
+                else:
+                    cl["reporting_devices"] = [d for d in cl["reporting_devices"] if d != dev_id]
+                    cl["reports"] = [r for r in cl["reports"] if r["device_uuid"] != dev_id]
+                    cl["trapped_headcount"] = len(cl["reporting_devices"])
+                    if len(cl["reporting_devices"]) == 0:
+                        cl["status"] = "RESOLVED_SAFE"
+                    elif len(cl["reporting_devices"]) < cl.get("quorum_threshold", 3):
+                        cl["status"] = "PENDING_QUORUM"
                 affected_clusters.append(cid)
                 if cl["status"] != "CONFIRMED_COLLAPSE":
                     for b in active_broadcasts_db:
                         if b.get("cluster_id") == cid:
                             b["status"] = "SILENCED"
 
-    print(f"[Collapse Cancel] User {payload.device_uuid[:8]} confirmed SAFE. Disarmed from clusters: {affected_clusters}")
-
     return {
         "success": True,
         "status": "CANCELLED",
-        "message": "Collapse alarm safely cancelled by user",
+        "message": "Collapse alarm safely cancelled",
         "affected_clusters": affected_clusters
     }
 
@@ -1376,26 +1395,50 @@ def broadcast_landslide_directive(payload: LandslideDirectivePayload):
 @app.post("/api/landslide/cancel")
 def cancel_landslide_sector(payload: LandslideCancelPayload):
     """
-    Disarms a landslide sector alarm after rescue verification or simulation.
+    Disarms a landslide sector alarm or removes a single user's tremor report and re-checks 1/3rd quorum.
     """
-    sector_id = payload.sector_id or "sector_wayanad_04"
+    sector_id = (payload.sector_id or "").strip()
+    dev_id = (payload.device_uuid or "").strip()
+    affected = []
     with db_lock:
-        if sector_id in landslide_sectors_db:
-            sec = landslide_sectors_db[sector_id]
-            sec["status"] = "MONITORING"
-            sec["reports"] = []
-            sec["reporting_devices"] = []
-            sec["confirmed_at"] = None
-
-        # Deactivate corresponding broadcasts
-        for b in active_broadcasts_db:
-            if b.get("sector_id") == sector_id and b.get("type") == "LANDSLIDE_1_3RD_CONSENSUS":
-                b["status"] = "SILENCED"
+        if payload.reset:
+            affected = list(landslide_sectors_db.keys())
+            landslide_sectors_db.clear()
+            for b in active_broadcasts_db:
+                if b.get("type") == "LANDSLIDE_1_3RD_CONSENSUS":
+                    b["status"] = "SILENCED"
+        else:
+            for sid, sec in list(landslide_sectors_db.items()):
+                match_sec = sector_id and sid == sector_id
+                match_dev = dev_id and dev_id in sec.get("reporting_devices", [])
+                if not match_sec and not match_dev:
+                    continue
+                if payload.cancel_sector or (match_sec and not dev_id):
+                    sec["status"] = "MONITORING"
+                    sec["reports"] = []
+                    sec["reporting_devices"] = []
+                    sec["confirmed_at"] = None
+                else:
+                    sec["reports"] = [r for r in sec.get("reports", []) if r.get("device_uuid") != dev_id]
+                    sec["reporting_devices"] = list(set(r["device_uuid"] for r in sec["reports"]))
+                    thr = max(2, math.ceil(max(3, int(sec.get("total_active_phones") or 3)) / 3.0))
+                    if len(sec["reporting_devices"]) == 0:
+                        sec["status"] = "MONITORING"
+                        sec["confirmed_at"] = None
+                    elif len(sec["reporting_devices"]) < thr:
+                        sec["status"] = "PENDING_QUORUM"
+                        sec["confirmed_at"] = None
+                affected.append(sid)
+                if sec["status"] != "CONFIRMED_LANDSLIDE":
+                    for b in active_broadcasts_db:
+                        if b.get("sector_id") == sid and b.get("type") == "LANDSLIDE_1_3RD_CONSENSUS":
+                            b["status"] = "SILENCED"
 
     return {
         "success": True,
-        "sector_id": sector_id,
-        "message": f"Landslide alert cancelled and sector {sector_id} restored to MONITORING"
+        "sector_id": sector_id or "ALL",
+        "affected_sectors": affected,
+        "message": "Landslide alert cancelled cleanly"
     }
 
 @app.post("/api/landslide/simulate-quorum")

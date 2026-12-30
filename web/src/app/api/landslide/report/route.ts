@@ -5,12 +5,17 @@ import {
   isValidGps,
   haversineMeters,
   computeLandslideThreshold,
+  isCountableActiveDevice,
+  normalizeSectorId,
 } from "@/lib/sentinelState";
-import { supabase } from "@/lib/supabase";
+import { loadLandslideState, saveLandslideState } from "@/lib/sentinelStateStore";
+import { isFirestoreConfigured, loadFirestoreStateDoc } from "@/lib/firestoreStore";
 import { resolveAreaName } from "@/lib/areaResolver";
 import { checkRateLimit } from "@/lib/security";
 import { CitizenLocation } from "@/lib/types";
 import type { MobileSirenRecord } from "@/app/api/mobile/siren-dispatch/route";
+
+export const dynamic = "force-dynamic";
 
 declare global {
   var __NEERNETRA_MOBILE_SIREN_DISPATCHES__: Map<string, MobileSirenRecord> | undefined;
@@ -19,7 +24,6 @@ declare global {
 
 const SECTOR_RADIUS_M = 2500;
 const QUORUM_WINDOW_MS = 900_000; // 15 minutes
-const ACTIVE_DEVICE_WINDOW_MS = 30 * 60_000;
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -57,206 +61,170 @@ export async function POST(req: NextRequest) {
 
   const lat = Number(body.lat);
   const lng = Number(body.lng);
+  // Accept both device_uuid and device_id (fixes native Android background service!)
   const deviceUuid =
-    String(body.device_uuid || "").trim() ||
+    String(body.device_uuid || body.device_id || "").trim() ||
     `dev_ls_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
   const tremorG = Number.isFinite(Number(body.tremor_g)) ? Number(body.tremor_g) : 0.22;
   const frequencyHz = Number.isFinite(Number(body.frequency_hz)) ? Number(body.frequency_hz) : 18.5;
-  const durationS = Number.isFinite(Number(body.duration_s)) ? Number(body.duration_s) : 30;
+  const durationS = Number.isFinite(Number(body.duration_s))
+    ? Number(body.duration_s)
+    : Number.isFinite(Number(body.duration_ms))
+    ? Math.round(Number(body.duration_ms) / 1000)
+    : 30;
+  const isSimulated = Boolean(body.simulate) || !isCountableActiveDevice(deviceUuid);
   const nowMs = Date.now();
   const nowTs = nowMs / 1000;
   const nowIso = new Date(nowMs).toISOString();
 
-  const state = getGlobalState();
+  const persisted = await loadLandslideState(true);
 
-  // 1. Find existing nearby sector within 2.5km (avoids grid-line splits!)
-  let matchedSectorId: string | null = body.sector_id ? String(body.sector_id).trim() : null;
+  // Respect recent safe/cancel cooldown on real devices
+  const devSafeAt = persisted.resolved_devices[deviceUuid] || 0;
+  if (!isSimulated && devSafeAt > 0 && nowMs - devSafeAt < 10_000) {
+    return NextResponse.json(
+      { success: true, ignored: true, reason: "recent_safe_confirmation" },
+      { headers: corsHeaders }
+    );
+  }
+
+  // Prune old / reset rows
+  const resetAllMs = persisted.reset_all_ms || 0;
+  persisted.reports = (persisted.reports || []).filter((r) => {
+    if (resetAllMs > 0 && r.row_ms <= resetAllMs) return false;
+    if ((persisted.reset_by_sector[r.sector_id] || 0) >= r.row_ms) return false;
+    if ((persisted.resolved_devices[r.device_id] || 0) >= r.row_ms) return false;
+    return nowMs - r.row_ms <= QUORUM_WINDOW_MS;
+  });
+
+  // Spatial 2.5km matching prevents grid-border splits
+  let matchedSectorId = body.sector_id ? normalizeSectorId(lat, lng, String(body.sector_id)) : "";
   if (!matchedSectorId) {
-    for (const [sid, s] of Object.entries(state.sectors)) {
-      if (isValidGps(s.lat, s.lng) && haversineMeters(s.lat, s.lng, lat, lng) <= SECTOR_RADIUS_M) {
-        matchedSectorId = sid;
+    for (const r of persisted.reports) {
+      if (isValidGps(r.lat, r.lng) && haversineMeters(lat, lng, r.lat, r.lng) <= SECTOR_RADIUS_M) {
+        matchedSectorId = r.sector_id;
         break;
       }
     }
   }
-
-  // 2. Query recent Supabase LANDSLIDE rows + reset markers + active nearby devices
-  const deviceSet = new Set<string>([deviceUuid]);
-  const nearbyActiveIds = new Set<string>([deviceUuid]);
-  const resetBySector = new Map<string, number>();
-  let resetAllMs = 0;
-
-  try {
-    const windowCutoffIso = new Date(nowMs - QUORUM_WINDOW_MS).toISOString();
-    const activeCutoffIso = new Date(nowMs - ACTIVE_DEVICE_WINDOW_MS).toISOString();
-    const [resetRes, tremorRes, activeRes] = await Promise.all([
-      supabase
-        .from("sos_alerts")
-        .select("created_at, notes")
-        .eq("sos_type", "CIVIL_DEFENSE_SIREN")
-        .eq("status", "HALTED_SIREN")
-        .gte("created_at", activeCutoffIso)
-        .order("created_at", { ascending: false })
-        .limit(30),
-      supabase
-        .from("sos_alerts")
-        .select("device_id, lat, lng, notes, created_at")
-        .eq("sos_type", "LANDSLIDE")
-        .neq("status", "RESOLVED_SAFE")
-        .gte("created_at", windowCutoffIso)
-        .order("created_at", { ascending: false })
-        .limit(300),
-      supabase
-        .from("sos_alerts")
-        .select("device_id, lat, lng, sos_type")
-        .gte("created_at", activeCutoffIso)
-        .limit(500),
-    ]);
-
-    if (Array.isArray(resetRes.data)) {
-      for (const r of resetRes.data) {
-        const ms = Date.parse(r.created_at) || 0;
-        try {
-          const parsed = typeof r.notes === "string" ? JSON.parse(r.notes) : r.notes;
-          if (parsed?.action === "RESET_ALL_LANDSLIDE") {
-            if (ms > resetAllMs) resetAllMs = ms;
-          } else if (parsed?.zone_id) {
-            const z = String(parsed.zone_id);
-            if (!resetBySector.has(z) || ms > (resetBySector.get(z) || 0)) {
-              resetBySector.set(z, ms);
-            }
-          }
-        } catch {}
-      }
-    }
-
-    if (Array.isArray(tremorRes.data)) {
-      for (const row of tremorRes.data) {
-        const rowMs = Date.parse(row.created_at) || 0;
-        if (resetAllMs > 0 && rowMs <= resetAllMs) continue;
-        if (!isValidGps(row.lat, row.lng)) continue;
-        let meta: any = {};
-        try {
-          if (row.notes) meta = typeof row.notes === "string" ? JSON.parse(row.notes) : row.notes;
-        } catch {}
-        const rowSecId = meta?.sector_id ? String(meta.sector_id) : "";
-        const sectorResetMs = rowSecId ? resetBySector.get(rowSecId) || 0 : 0;
-        if (sectorResetMs > 0 && rowMs <= sectorResetMs) continue;
-        if (matchedSectorId && (resetBySector.get(matchedSectorId) || 0) >= rowMs) continue;
-
-        const sameSpatialSector = haversineMeters(lat, lng, Number(row.lat), Number(row.lng)) <= SECTOR_RADIUS_M;
-        const sameExplicitId = Boolean(matchedSectorId && rowSecId === matchedSectorId);
-        if (!sameSpatialSector && !sameExplicitId) continue;
-
-        if (!matchedSectorId && rowSecId) matchedSectorId = rowSecId;
-        if (row.device_id) {
-          deviceSet.add(String(row.device_id));
-          nearbyActiveIds.add(String(row.device_id));
-        }
-      }
-    }
-
-    if (Array.isArray(activeRes.data)) {
-      for (const row of activeRes.data) {
-        if (
-          row.sos_type === "CIVIL_DEFENSE_SIREN" ||
-          row.sos_type === "DTN_CACHE_CLEAR" ||
-          row.sos_type === "COLLAPSE_DISPATCH"
-        ) {
-          continue;
-        }
-        const did = String(row.device_id || "").trim();
-        if (!did || did.startsWith("ADMIN_") || !isValidGps(row.lat, row.lng)) continue;
-        if (haversineMeters(lat, lng, Number(row.lat), Number(row.lng)) <= SECTOR_RADIUS_M) {
-          nearbyActiveIds.add(did);
-        }
-      }
-    }
-  } catch {}
-
-  const sectorId =
-    matchedSectorId ||
-    `sector_${lat.toFixed(2).replace(/[.-]/g, "_")}_${lng.toFixed(2).replace(/[.-]/g, "_")}`;
+  const sectorId = matchedSectorId || normalizeSectorId(lat, lng);
   const sectorName = String(body.sector_name || "").trim() || resolveAreaName(lat, lng);
 
-  // Merge in-memory live citizens within 2.5km
-  for (const c of global.__NEERNETRA_CITIZENS__ || []) {
-    if (c?.device_uuid && isValidGps(c.lat, c.lng) && haversineMeters(lat, lng, Number(c.lat), Number(c.lng)) <= SECTOR_RADIUS_M) {
-      if (!String(c.device_uuid).startsWith("ADMIN_")) nearbyActiveIds.add(String(c.device_uuid));
+  // Deduplicate same device within sector
+  persisted.reports = persisted.reports.filter(
+    (r) => !(r.device_id === deviceUuid && (r.sector_id === sectorId || haversineMeters(lat, lng, r.lat, r.lng) <= SECTOR_RADIUS_M))
+  );
+
+  // Count unique devices in this sector within 15m
+  const sectorDevices = new Set<string>([deviceUuid]);
+  for (const r of persisted.reports) {
+    if (r.sector_id === sectorId || haversineMeters(lat, lng, r.lat, r.lng) <= SECTOR_RADIUS_M) {
+      sectorDevices.add(r.device_id);
     }
   }
 
-  if (!state.sectors[sectorId]) {
-    state.sectors[sectorId] = {
-      sector_id: sectorId,
-      sector_name: sectorName,
-      lat,
-      lng,
-      total_active_phones: 3,
-      quorum_threshold: 2,
-      status: "MONITORING",
-      reporting_devices: [],
-      reports: [],
-      first_detected_at: nowIso,
-      last_report_at: nowIso,
-      latest_tremor_g: tremorG,
-      latest_frequency_hz: frequencyHz,
-      confirmed_at: null,
-      has_active_directive: false,
-    };
+  // Count genuine nearby active devices (excluding ADMIN_/PEER_/sim_/cleared DTN)
+  const nearbyActiveIds = new Set<string>();
+  for (const c of global.__NEERNETRA_CITIZENS__ || []) {
+    if (
+      !c.is_cached_dtn &&
+      isCountableActiveDevice(c.device_uuid) &&
+      isValidGps(c.lat, c.lng) &&
+      haversineMeters(lat, lng, Number(c.lat), Number(c.lng)) <= SECTOR_RADIUS_M
+    ) {
+      nearbyActiveIds.add(c.device_uuid);
+    }
   }
+  if (isFirestoreConfigured()) {
+    try {
+      const dtn = await loadFirestoreStateDoc<{ entries?: any[]; clear_epoch_ms?: number }>("dtn_cache");
+      const clearEp = Number(dtn.data?.clear_epoch_ms) || 0;
+      for (const e of dtn.data?.entries || []) {
+        if (
+          e?.device_uuid &&
+          e.captured_at_ms > clearEp &&
+          nowMs - e.captured_at_ms <= 30 * 60_000 &&
+          isCountableActiveDevice(e.device_uuid) &&
+          isValidGps(e.lat, e.lng) &&
+          haversineMeters(lat, lng, Number(e.lat), Number(e.lng)) <= SECTOR_RADIUS_M
+        ) {
+          nearbyActiveIds.add(String(e.device_uuid));
+        }
+      }
+    } catch {}
+  }
+  for (const d of Array.from(sectorDevices)) nearbyActiveIds.add(d);
 
-  const sec = state.sectors[sectorId];
-  sec.reports = (sec.reports || []).filter((r) => nowTs - r.timestamp_sec <= QUORUM_WINDOW_MS / 1000);
-  // Deduplicate same device within sector (prevents single-phone spam inflating quorum!)
-  sec.reports = sec.reports.filter((r) => r.device_uuid !== deviceUuid);
-  sec.reports.push({
-    id: `rep_${nowMs}_${deviceUuid.slice(-4)}`,
-    device_uuid: deviceUuid,
-    tremor_g: tremorG,
-    frequency_hz: frequencyHz,
-    duration_s: durationS,
-    timestamp_sec: nowTs,
-    received_at: nowIso,
-  });
-  for (const r of sec.reports) deviceSet.add(r.device_uuid);
-
-  const uniqueDevices = Array.from(deviceSet);
+  const uniqueDevices = Array.from(sectorDevices);
   const suppliedActive = Number(body.total_active_phones || body.active_sector_nodes || 0);
   const totalPhones = Math.max(
     3,
     uniqueDevices.length,
     nearbyActiveIds.size,
-    Number.isFinite(suppliedActive) ? suppliedActive : 0
+    Number.isFinite(suppliedActive) ? Math.floor(suppliedActive) : 0
   );
   const quorumThreshold = computeLandslideThreshold(totalPhones);
-
-  sec.sector_name = sectorName;
-  sec.lat = lat;
-  sec.lng = lng;
-  sec.first_detected_at = sec.first_detected_at || nowIso;
-  sec.last_report_at = nowIso;
-  sec.latest_tremor_g = Math.max(sec.latest_tremor_g || 0, tremorG);
-  sec.latest_frequency_hz = frequencyHz;
-  sec.reporting_devices = uniqueDevices;
-  sec.total_active_phones = totalPhones;
-  sec.quorum_threshold = quorumThreshold;
-
   const isConfirmed = uniqueDevices.length >= quorumThreshold;
   const consensusRatioPercent = Math.round((uniqueDevices.length / totalPhones) * 1000) / 10;
-  const emergencyMessage = `LANDSLIDE CONFIRMED in ${sectorName} (${uniqueDevices.length}/${totalPhones} active phones, ${consensusRatioPercent}%) — evacuate to high ground.`;
 
-  if (isConfirmed) {
-    sec.status = "CONFIRMED_LANDSLIDE";
-    if (!sec.confirmed_at) sec.confirmed_at = nowIso;
-    sec.has_active_directive = true;
+  persisted.reports.push({
+    device_id: deviceUuid,
+    sector_id: sectorId,
+    sector_name: sectorName,
+    lat,
+    lng,
+    tremor_g: tremorG,
+    frequency_hz: frequencyHz,
+    duration_s: durationS,
+    timestamp: nowIso,
+    row_ms: nowMs,
+    total_active_phones: totalPhones,
+    simulated: isSimulated,
+  });
+  if (persisted.reset_by_sector[sectorId] && nowMs > persisted.reset_by_sector[sectorId]) {
+    delete persisted.reset_by_sector[sectorId];
+  }
+  const savedOk = await saveLandslideState(persisted);
 
+  const state = getGlobalState();
+  const wasConfirmed = state.sectors[sectorId]?.status === "CONFIRMED_LANDSLIDE";
+  state.sectors[sectorId] = {
+    sector_id: sectorId,
+    sector_name: sectorName,
+    lat,
+    lng,
+    total_active_phones: totalPhones,
+    quorum_threshold: quorumThreshold,
+    status: isConfirmed ? "CONFIRMED_LANDSLIDE" : "PENDING_QUORUM",
+    reporting_devices: uniqueDevices,
+    reports: [
+      ...(state.sectors[sectorId]?.reports || []).filter((r) => r.device_uuid !== deviceUuid),
+      {
+        id: `rep_${nowMs}_${deviceUuid.slice(-4)}`,
+        device_uuid: deviceUuid,
+        tremor_g: tremorG,
+        frequency_hz: frequencyHz,
+        duration_s: durationS,
+        timestamp_sec: nowTs,
+        received_at: nowIso,
+      },
+    ],
+    first_detected_at: state.sectors[sectorId]?.first_detected_at || nowIso,
+    last_report_at: nowIso,
+    latest_tremor_g: Math.max(state.sectors[sectorId]?.latest_tremor_g || 0, tremorG),
+    latest_frequency_hz: frequencyHz,
+    confirmed_at: isConfirmed ? (state.sectors[sectorId]?.confirmed_at || nowIso) : null,
+    has_active_directive: isConfirmed,
+  };
+
+  if (isConfirmed && !wasConfirmed) {
+    const emergencyMessage = `LANDSLIDE CONFIRMED in ${sectorName} (${uniqueDevices.length}/${totalPhones} active phones, ${consensusRatioPercent}%) — evacuate to high ground.`;
     if (!global.__NEERNETRA_MOBILE_SIREN_DISPATCHES__) {
       global.__NEERNETRA_MOBILE_SIREN_DISPATCHES__ = new Map();
     }
     global.__NEERNETRA_MOBILE_SIREN_DISPATCHES__.set(sectorId, {
       zone_id: sectorId,
-      zone_name: sec.sector_name,
+      zone_name: sectorName,
       is_active: true,
       dispatched_at: nowIso,
       authorized_by: "1/3rd Sector Quorum Consensus Engine",
@@ -266,69 +234,20 @@ export async function POST(req: NextRequest) {
       vibration_pattern: [1000, 400, 1000, 400, 1500],
       emergency_message: emergencyMessage,
     });
-
-    try {
-      await supabase.from("sos_alerts").insert([
-        {
-          device_id: "ADMIN_SIREN_DISPATCH",
-          lat,
-          lng,
-          sos_type: "CIVIL_DEFENSE_SIREN",
-          status: "ACTIVE_SIREN",
-          battery_level: 100,
-          notes: JSON.stringify({
-            zone_id: sectorId,
-            zone_name: sec.sector_name,
-            action: "BROADCAST_ALL",
-            message: emergencyMessage,
-            created_at: nowIso,
-          }),
-        },
-      ]);
-    } catch {}
-  } else {
-    sec.status = "PENDING_QUORUM";
-    sec.has_active_directive = false;
   }
-
-  // Persist SINGLE canonical LANDSLIDE row to Supabase with dynamic counts inside notes
-  let supabasePersisted = false;
-  try {
-    const { error } = await supabase.from("sos_alerts").insert([
-      {
-        device_id: deviceUuid,
-        lat,
-        lng,
-        sos_type: "LANDSLIDE",
-        status: isConfirmed ? "CONFIRMED_LANDSLIDE" : "PENDING_QUORUM",
-        battery_level: Number.isFinite(Number(body.battery_pct)) ? Number(body.battery_pct) : 85,
-        notes: JSON.stringify({
-          sector_id: sectorId,
-          sector_name: sec.sector_name,
-          tremor_g: tremorG,
-          frequency_hz: frequencyHz,
-          duration_s: durationS,
-          total_active_phones: totalPhones,
-          quorum_threshold: quorumThreshold,
-          timestamp: nowIso,
-        }),
-      },
-    ]);
-    supabasePersisted = !error;
-  } catch {}
 
   proxyToBackend<any>("/api/landslide/report", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
+    body: JSON.stringify({ ...body, device_uuid: deviceUuid, sector_id: sectorId }),
   }).catch(() => {});
 
   return NextResponse.json(
     {
       success: true,
       sector_id: sectorId,
-      sector_name: sec.sector_name,
-      status: sec.status,
+      sector_name: sectorName,
+      status: state.sectors[sectorId].status,
       reporting_count: uniqueDevices.length,
       tremor_device_count: uniqueDevices.length,
       reporting_devices: uniqueDevices,
@@ -339,8 +258,8 @@ export async function POST(req: NextRequest) {
       is_confirmed: isConfirmed,
       directive_broadcast_active: isConfirmed,
       latest_frequency_hz: frequencyHz,
-      latest_tremor_g: sec.latest_tremor_g,
-      supabase_persisted: supabasePersisted,
+      latest_tremor_g: state.sectors[sectorId].latest_tremor_g,
+      supabase_persisted: savedOk,
     },
     { headers: corsHeaders }
   );

@@ -6,12 +6,16 @@ import {
   isValidGps,
   haversineMeters,
   computeCollapseThreshold,
+  isCountableActiveDevice,
 } from "@/lib/sentinelState";
-import { supabase } from "@/lib/supabase";
+import { loadCollapseState, saveCollapseState } from "@/lib/sentinelStateStore";
+import { isFirestoreConfigured, loadFirestoreStateDoc } from "@/lib/firestoreStore";
 import { CitizenLocation } from "@/lib/types";
 import { resolveAreaName } from "@/lib/areaResolver";
 import { checkRateLimit } from "@/lib/security";
 import type { MobileSirenRecord } from "@/app/api/mobile/siren-dispatch/route";
+
+export const dynamic = "force-dynamic";
 
 declare global {
   var __NEERNETRA_MOBILE_SIREN_DISPATCHES__: Map<string, MobileSirenRecord> | undefined;
@@ -21,7 +25,6 @@ declare global {
 const CLUSTER_RADIUS_M = 100;
 const SIMULTANEOUS_WINDOW_MS = 120_000; // 2 min window to correlate simultaneous drops
 const ACTIVE_SCAN_RADIUS_M = 1500;
-const ACTIVE_DEVICE_WINDOW_MS = 30 * 60_000;
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -57,19 +60,63 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  // Accept both device_uuid (RN/web) and device_id (native Android background service)
   const deviceUuid =
-    String(body.device_uuid || "").trim() ||
+    String(body.device_uuid || body.device_id || "").trim() ||
     `col_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
   const lat = Number(body.lat);
   const lng = Number(body.lng);
   const peakG = Number.isFinite(Number(body.peak_g)) ? Number(body.peak_g) : 4.5;
   const freeFallMs = Number.isFinite(Number(body.free_fall_ms)) ? Number(body.free_fall_ms) : 350;
   const confidence = Number.isFinite(Number(body.confidence)) ? Math.min(1, Math.max(0, Number(body.confidence))) : 0.94;
+  const isSimulated = Boolean(body.simulate) || !isCountableActiveDevice(deviceUuid);
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const phoneModel =
     String(body.phone_model || body.device_model || "").trim() ||
     `Device [${deviceUuid.slice(-6).toUpperCase()}]`;
+
+  const persisted = await loadCollapseState(true);
+
+  // Respect recent device safe-cancellation cooldown (avoid immediate re-trigger loops from stray sensor echo)
+  const deviceSafeAt = persisted.resolved_devices[deviceUuid] || 0;
+  if (!isSimulated && deviceSafeAt > 0 && nowMs - deviceSafeAt < 10_000) {
+    return NextResponse.json(
+      { success: true, ignored: true, reason: "recent_safe_confirmation" },
+      { headers: corsHeaders }
+    );
+  }
+
+  // Drop expired reports & collect nearby real active devices for 1/3rd population denominator
+  const resetAllMs = persisted.reset_all_ms || 0;
+  persisted.reports = persisted.reports.filter((r) => {
+    if (resetAllMs > 0 && r.row_ms <= resetAllMs) return false;
+    if (r.cluster_id && (persisted.resolved_clusters[r.cluster_id] || 0) >= r.row_ms) return false;
+    if ((persisted.resolved_devices[r.device_id] || 0) >= r.row_ms) return false;
+    return nowMs - r.row_ms <= 30 * 60_000;
+  });
+
+  // Check if this report joins an existing active cluster within 100m & 2 min window (or confirmed cluster within 30 min)
+  let existingClusterId: string | null = body.cluster_id ? String(body.cluster_id).trim() : null;
+  const matchingReportsMap = new Map<string, DeviceFallReport>();
+  let wasAlreadyConfirmed = false;
+
+  for (const r of persisted.reports) {
+    if (haversineMeters(lat, lng, r.lat, r.lng) > CLUSTER_RADIUS_M) continue;
+    if (nowMs - r.row_ms > SIMULTANEOUS_WINDOW_MS) continue;
+    if (!existingClusterId && r.cluster_id) existingClusterId = r.cluster_id;
+    matchingReportsMap.set(r.device_id, {
+      device_id: r.device_id,
+      phone_model: r.phone_model,
+      peak_g: r.peak_g,
+      free_fall_ms: r.free_fall_ms,
+      confidence: r.confidence,
+      timestamp: r.timestamp,
+      lat: r.lat,
+      lng: r.lng,
+      notes: r.notes,
+    });
+  }
 
   const deviceReport: DeviceFallReport = {
     device_id: deviceUuid,
@@ -82,142 +129,9 @@ export async function POST(req: NextRequest) {
     lng,
     notes: body.notes || `Kinetic impact (${peakG.toFixed(1)}g, free-fall ${freeFallMs}ms)`,
   };
+  matchingReportsMap.set(deviceUuid, deviceReport);
 
-  // 1. Read recent Supabase COLLAPSE rows + active devices within 1.5km for cross-lambda quorum
-  const clusterRows: DeviceFallReport[] = [deviceReport];
-  const nearbyActiveIds = new Set<string>([deviceUuid]);
-  let existingClusterId: string | null = null;
-  let globalResetMs = 0;
-
-  try {
-    const activeCutoffIso = new Date(nowMs - ACTIVE_DEVICE_WINDOW_MS).toISOString();
-    const [resetRes, collapseRes, activeRes] = await Promise.all([
-      supabase
-        .from("sos_alerts")
-        .select("created_at, notes")
-        .eq("sos_type", "CIVIL_DEFENSE_SIREN")
-        .eq("status", "HALTED_SIREN")
-        .gte("created_at", activeCutoffIso)
-        .order("created_at", { ascending: false })
-        .limit(10),
-      supabase
-        .from("sos_alerts")
-        .select("device_id, lat, lng, status, notes, created_at")
-        .eq("sos_type", "COLLAPSE")
-        .neq("status", "RESOLVED_SAFE")
-        .gte("created_at", activeCutoffIso)
-        .order("created_at", { ascending: false })
-        .limit(200),
-      supabase
-        .from("sos_alerts")
-        .select("device_id, lat, lng, sos_type")
-        .gte("created_at", activeCutoffIso)
-        .limit(500),
-    ]);
-
-    if (Array.isArray(resetRes.data)) {
-      for (const r of resetRes.data) {
-        try {
-          const parsed = typeof r.notes === "string" ? JSON.parse(r.notes) : r.notes;
-          if (parsed?.action === "RESET_ALL" || parsed?.zone_id === "collapse_sectors") {
-            const ms = Date.parse(r.created_at) || 0;
-            if (ms > globalResetMs) globalResetMs = ms;
-          }
-        } catch {}
-      }
-    }
-
-    if (Array.isArray(collapseRes.data)) {
-      const seenDevices = new Set<string>([deviceUuid]);
-      for (const row of collapseRes.data) {
-        const rowMs = Date.parse(row.created_at) || 0;
-        if (globalResetMs > 0 && rowMs <= globalResetMs) continue;
-        if (nowMs - rowMs > SIMULTANEOUS_WINDOW_MS && row.status !== "CONFIRMED_COLLAPSE") continue;
-        if (!isValidGps(row.lat, row.lng)) continue;
-        const rLat = Number(row.lat);
-        const rLng = Number(row.lng);
-        if (haversineMeters(lat, lng, rLat, rLng) > CLUSTER_RADIUS_M) continue;
-
-        let meta: any = {};
-        try {
-          if (row.notes) meta = typeof row.notes === "string" ? JSON.parse(row.notes) : row.notes;
-        } catch {}
-        if (!existingClusterId && meta?.cluster_id) existingClusterId = String(meta.cluster_id);
-
-        const rid = String(row.device_id || "").trim();
-        if (!rid || seenDevices.has(rid)) continue;
-        seenDevices.add(rid);
-        clusterRows.push({
-          device_id: rid,
-          phone_model: meta?.phone_model || `Device [${rid.slice(-6).toUpperCase()}]`,
-          peak_g: Number(meta?.peak_g) || 4.5,
-          free_fall_ms: Number(meta?.free_fall_ms) || 350,
-          confidence: Number(meta?.confidence) || 0.9,
-          timestamp: row.created_at || nowIso,
-          lat: rLat,
-          lng: rLng,
-          notes: meta?.notes || undefined,
-        });
-      }
-    }
-
-    if (Array.isArray(activeRes.data)) {
-      for (const row of activeRes.data) {
-        if (
-          row.sos_type === "CIVIL_DEFENSE_SIREN" ||
-          row.sos_type === "DTN_CACHE_CLEAR" ||
-          row.sos_type === "COLLAPSE_DISPATCH"
-        ) {
-          continue;
-        }
-        const did = String(row.device_id || "").trim();
-        if (!did || did.startsWith("ADMIN_")) continue;
-        if (!isValidGps(row.lat, row.lng)) continue;
-        if (haversineMeters(lat, lng, Number(row.lat), Number(row.lng)) <= ACTIVE_SCAN_RADIUS_M) {
-          nearbyActiveIds.add(did);
-        }
-      }
-    }
-  } catch {}
-
-  // Merge in-memory live citizens within 1.5km & in-memory collapse clusters within 100m
-  for (const c of global.__NEERNETRA_CITIZENS__ || []) {
-    if (isValidGps(c.lat, c.lng) && haversineMeters(lat, lng, Number(c.lat), Number(c.lng)) <= ACTIVE_SCAN_RADIUS_M) {
-      if (c.device_uuid && !c.device_uuid.startsWith("ADMIN_")) nearbyActiveIds.add(c.device_uuid);
-    }
-  }
-
-  const state = getGlobalState();
-  for (const [cid, cl] of Object.entries(state.collapseClusters)) {
-    if (cl.status === "RESOLVED_SAFE") continue;
-    if (haversineMeters(cl.centroid_lat, cl.centroid_lng, lat, lng) <= CLUSTER_RADIUS_M) {
-      const lastMs = Date.parse(cl.last_report_at) || 0;
-      if (cl.status === "CONFIRMED_COLLAPSE" || nowMs - lastMs <= SIMULTANEOUS_WINDOW_MS) {
-        if (!existingClusterId) existingClusterId = cid;
-        for (const det of cl.reporting_devices_details || []) {
-          if (!clusterRows.some((r) => r.device_id === det.device_id)) {
-            clusterRows.push(det);
-          }
-        }
-        for (const did of cl.reporting_devices) {
-          nearbyActiveIds.add(did);
-          if (!clusterRows.some((r) => r.device_id === did)) {
-            clusterRows.push({
-              device_id: did,
-              phone_model: `Device [${did.slice(-6).toUpperCase()}]`,
-              peak_g: cl.max_peak_g || 4.5,
-              confidence: cl.average_confidence || 0.9,
-              timestamp: cl.last_report_at,
-              lat: cl.centroid_lat,
-              lng: cl.centroid_lng,
-            });
-          }
-        }
-      }
-    }
-  }
-
-  // Exact centroid computed from actual fallen phone positions
+  const clusterRows = Array.from(matchingReportsMap.values());
   const validReports = clusterRows.filter((r) => isValidGps(r.lat, r.lng));
   const centroidLat = Number(
     (validReports.reduce((s, r) => s + Number(r.lat), 0) / Math.max(1, validReports.length)).toFixed(6)
@@ -229,23 +143,90 @@ export async function POST(req: NextRequest) {
     existingClusterId ||
     `clp_${centroidLat.toFixed(4).replace(/[.-]/g, "_")}_${centroidLng.toFixed(4).replace(/[.-]/g, "_")}`;
 
+  const state = getGlobalState();
+  wasAlreadyConfirmed = Boolean(
+    state.collapseClusters[clusterId]?.status === "CONFIRMED_COLLAPSE" ||
+      global.__NEERNETRA_MOBILE_SIREN_DISPATCHES__?.get(clusterId)?.is_active
+  );
+
+  // Genuine active device denominator (never inflated by ADMIN_, PEER_NODE_, sim_ls_, or cleared DTN!)
+  const nearbyActiveIds = new Set<string>();
+  for (const c of global.__NEERNETRA_CITIZENS__ || []) {
+    if (
+      !c.is_cached_dtn &&
+      isCountableActiveDevice(c.device_uuid) &&
+      isValidGps(c.lat, c.lng) &&
+      haversineMeters(centroidLat, centroidLng, Number(c.lat), Number(c.lng)) <= ACTIVE_SCAN_RADIUS_M
+    ) {
+      nearbyActiveIds.add(c.device_uuid);
+    }
+  }
+  if (isFirestoreConfigured()) {
+    try {
+      const dtn = await loadFirestoreStateDoc<{ entries?: any[]; clear_epoch_ms?: number }>("dtn_cache");
+      const clearEp = Number(dtn.data?.clear_epoch_ms) || 0;
+      for (const e of dtn.data?.entries || []) {
+        if (
+          e?.device_uuid &&
+          e.captured_at_ms > clearEp &&
+          nowMs - e.captured_at_ms <= 30 * 60_000 &&
+          isCountableActiveDevice(e.device_uuid) &&
+          isValidGps(e.lat, e.lng) &&
+          haversineMeters(centroidLat, centroidLng, Number(e.lat), Number(e.lng)) <= ACTIVE_SCAN_RADIUS_M
+        ) {
+          nearbyActiveIds.add(String(e.device_uuid));
+        }
+      }
+    } catch {}
+  }
+  for (const r of clusterRows) {
+    nearbyActiveIds.add(r.device_id);
+  }
+
   const reportingDevices = clusterRows.map((r) => r.device_id);
   const quorumCount = reportingDevices.length;
+  const suppliedActive = Number(body.active_sector_nodes || body.total_active_phones || 0);
+  const activeSectorNodes = Math.max(
+    3,
+    quorumCount,
+    nearbyActiveIds.size,
+    Number.isFinite(suppliedActive) ? Math.floor(suppliedActive) : 0
+  );
+  const quorumThreshold = computeCollapseThreshold(activeSectorNodes);
+  const isConfirmed = quorumCount >= quorumThreshold;
   const maxPeakG = Math.max(...clusterRows.map((r) => Number(r.peak_g) || 0));
   const avgConfidence = Number(
     (clusterRows.reduce((s, r) => s + (Number(r.confidence) || 0.9), 0) / Math.max(1, clusterRows.length)).toFixed(2)
   );
-  const suppliedActive = Number(body.active_sector_nodes || body.total_active_phones || 0);
-  const activeSectorNodes = Math.max(3, quorumCount, nearbyActiveIds.size, Number.isFinite(suppliedActive) ? suppliedActive : 0);
-  const quorumThreshold = computeCollapseThreshold(activeSectorNodes);
-  const isConfirmed = quorumCount >= quorumThreshold;
   const areaName = String(body.area_name || body.zone_name || "").trim() || resolveAreaName(centroidLat, centroidLng);
 
-  const firstDetectedAt = clusterRows
-    .map((r) => r.timestamp)
-    .filter(Boolean)
-    .sort()[0] || nowIso;
+  // Replace previous report from same device inside persisted state (prevents duplicate spam!)
+  persisted.reports = persisted.reports.filter(
+    (r) => !(r.device_id === deviceUuid && haversineMeters(centroidLat, centroidLng, r.lat, r.lng) <= CLUSTER_RADIUS_M)
+  );
+  persisted.reports.push({
+    device_id: deviceUuid,
+    phone_model: phoneModel,
+    lat,
+    lng,
+    peak_g: peakG,
+    free_fall_ms: freeFallMs,
+    confidence,
+    timestamp: nowIso,
+    row_ms: nowMs,
+    cluster_id: clusterId,
+    area_name: areaName,
+    total_active_phones: activeSectorNodes,
+    simulated: isSimulated,
+    notes: deviceReport.notes,
+  });
+  // Un-mark this cluster from resolved if a brand-new report arrives after resolve
+  if (persisted.resolved_clusters[clusterId] && nowMs > persisted.resolved_clusters[clusterId]) {
+    delete persisted.resolved_clusters[clusterId];
+  }
+  const savedOk = await saveCollapseState(persisted);
 
+  const firstDetectedAt = clusterRows.map((r) => r.timestamp).filter(Boolean).sort()[0] || nowIso;
   const clRecord = {
     cluster_id: clusterId,
     status: (isConfirmed ? "CONFIRMED_COLLAPSE" : "PENDING_QUORUM") as "CONFIRMED_COLLAPSE" | "PENDING_QUORUM",
@@ -263,8 +244,8 @@ export async function POST(req: NextRequest) {
     max_peak_g: maxPeakG,
     average_confidence: avgConfidence,
     elapsed_seconds: Math.max(0, Math.round((nowMs - (Date.parse(firstDetectedAt) || nowMs)) / 1000)),
-    dispatched: state.collapseClusters[clusterId]?.dispatched || false,
-    dispatched_at: state.collapseClusters[clusterId]?.dispatched_at || null,
+    dispatched: Boolean(persisted.dispatches[clusterId]),
+    dispatched_at: persisted.dispatches[clusterId] || null,
     area_name: areaName,
     disaster_type: "STRUCTURAL_COLLAPSE",
     disaster_title: isConfirmed
@@ -278,65 +259,8 @@ export async function POST(req: NextRequest) {
   };
   state.collapseClusters[clusterId] = clRecord;
 
-  // Mirror real device into citizen radar (no fake phone number!)
-  if (!global.__NEERNETRA_CITIZENS__) {
-    global.__NEERNETRA_CITIZENS__ = [];
-  }
-  const existingCitIdx = global.__NEERNETRA_CITIZENS__.findIndex((c) => c.device_uuid === deviceUuid);
-  const collCit: CitizenLocation = {
-    id: `cit-${deviceUuid.replace(/[^a-zA-Z0-9_-]/g, "")}`,
-    device_uuid: deviceUuid,
-    name: phoneModel,
-    phone: body.phone ? String(body.phone).trim() : "",
-    lat,
-    lng,
-    is_live: true,
-    last_seen_minutes_ago: 0,
-    accuracy_radius_m: Number(body.accuracy) || 10,
-    drift_radius_m: 0,
-    battery_pct: Number.isFinite(Number(body.battery_pct)) ? Number(body.battery_pct) : 85,
-    status: "SOS",
-    sos_type: "COLLAPSE",
-    mesh_hops: 0,
-    zone_id: clusterId,
-    medical_distress: "CRITICAL_INJURY",
-  };
-  if (existingCitIdx >= 0) {
-    global.__NEERNETRA_CITIZENS__[existingCitIdx] = { ...global.__NEERNETRA_CITIZENS__[existingCitIdx], ...collCit };
-  } else {
-    global.__NEERNETRA_CITIZENS__.unshift(collCit);
-  }
-
-  // Persist SINGLE canonical COLLAPSE row to Supabase (awaited for Vercel reliability)
-  let supabasePersisted = false;
-  try {
-    const { error } = await supabase.from("sos_alerts").insert([
-      {
-        device_id: deviceUuid,
-        lat,
-        lng,
-        sos_type: "COLLAPSE",
-        status: isConfirmed ? "CONFIRMED_COLLAPSE" : "PENDING_QUORUM",
-        battery_level: collCit.battery_pct,
-        notes: JSON.stringify({
-          cluster_id: clusterId,
-          phone_model: phoneModel,
-          peak_g: peakG,
-          confidence,
-          free_fall_ms: freeFallMs,
-          area_name: areaName,
-          total_active_phones: activeSectorNodes,
-          quorum_threshold: quorumThreshold,
-          notes: deviceReport.notes,
-          timestamp: nowIso,
-        }),
-      },
-    ]);
-    supabasePersisted = !error;
-  } catch {}
-
-  // If quorum confirmed, broadcast emergency siren (awaited!)
-  if (isConfirmed) {
+  // Only emit/update siren when transitioning to CONFIRMED_COLLAPSE (never re-timestamp on 4th/5th report!)
+  if (isConfirmed && !wasAlreadyConfirmed) {
     const emergencyMessage = `STRUCTURAL COLLAPSE CONFIRMED in ${areaName}: ${quorumCount}/${activeSectorNodes} phones dropped simultaneously within 100m (${centroidLat.toFixed(5)}°N, ${centroidLng.toFixed(5)}°E). Evacuate vicinity immediately.`;
     if (!global.__NEERNETRA_MOBILE_SIREN_DISPATCHES__) {
       global.__NEERNETRA_MOBILE_SIREN_DISPATCHES__ = new Map();
@@ -353,34 +277,12 @@ export async function POST(req: NextRequest) {
       vibration_pattern: [1000, 400, 1000, 400, 1500],
       emergency_message: emergencyMessage,
     });
-
-    try {
-      await supabase.from("sos_alerts").insert([
-        {
-          device_id: "ADMIN_SIREN_DISPATCH",
-          lat: centroidLat,
-          lng: centroidLng,
-          sos_type: "CIVIL_DEFENSE_SIREN",
-          status: "ACTIVE_SIREN",
-          battery_level: 100,
-          notes: JSON.stringify({
-            zone_id: clusterId,
-            zone_name: areaName,
-            action: "BROADCAST_ALL",
-            is_universal: true,
-            authorized_by: "Structural Collapse Quorum Engine",
-            message: emergencyMessage,
-            dispatched_at: nowIso,
-          }),
-        },
-      ]);
-    } catch {}
   }
 
   proxyToBackend<any>("/api/collapse/event", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
+    body: JSON.stringify({ ...body, device_uuid: deviceUuid }),
   }).catch(() => {});
 
   return NextResponse.json(
@@ -409,7 +311,7 @@ export async function POST(req: NextRequest) {
       reporting_devices_details: clusterRows,
       peak_g: maxPeakG,
       free_fall_ms: freeFallMs,
-      supabase_persisted: supabasePersisted,
+      supabase_persisted: savedOk,
       message: clRecord.disaster_description,
     },
     { headers: corsHeaders }

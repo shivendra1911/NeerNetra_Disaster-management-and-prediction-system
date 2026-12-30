@@ -1334,6 +1334,18 @@ public class NeerNetraGattModule extends ReactContextBaseJavaModule {
     }
 
     @ReactMethod
+    public void silenceAlertAndCooldown(String alertType, String sectorId, int cooldownMinutes, Promise promise) {
+        try {
+            long ms = Math.max(1, cooldownMinutes) * 60_000L;
+            NeerNetraNativeMeshManager.getInstance(getReactApplicationContext())
+                .silenceAlertAndCooldown(alertType, sectorId, ms);
+            promise.resolve(true);
+        } catch (Exception e) {
+            promise.resolve(false);
+        }
+    }
+
+    @ReactMethod
     public void requestIgnoreBatteryOptimizations(Promise promise) {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {

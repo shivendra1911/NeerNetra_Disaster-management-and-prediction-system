@@ -4,13 +4,11 @@ import * as Notifications from 'expo-notifications';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { getLastKnownLocation } from './locationTracker';
 import { cancelAllVibrations } from './gattServerBridge';
+import { getPrioritizedEndpoints } from './endpointConfig';
 
-const SUPABASE_REST_URL = 'https://nratutjgjodkbysxyxem.supabase.co/rest/v1';
-const SUPABASE_ANON_KEY = 'sb_publishable_sqCaR-QnTPSE2PVW3FmCtg_AKwBWJpN';
 const SILENCED_SIRENS_KEY = '@neernetra_silenced_sirens_v1';
-
-// Only treat sirens issued within the last 10 minutes as "active"
 const SIREN_RECENCY_MS = 10 * 60 * 1000;
+const ENTITY_SILENCE_COOLDOWN_MS = 15 * 60 * 1000; // 15 min silence after user taps SAFE
 
 let sirenNotificationId: string | null = null;
 let webAudioCtx: any = null;
@@ -202,11 +200,22 @@ class MobileSirenListener {
   private lastProcessedTimestamp: string = '';
   private processedSirenTimestamps: Set<string> = new Set();
   private silencedSirenTimestamps: Set<string> = new Set();
+  private silencedEntityUntil: Map<string, number> = new Map();
+  private lastActiveEntityKey: string = '';
   private callback: SirenCallback | null = null;
   private speechInterval: any = null;
 
   constructor() {
     this.loadSilencedState();
+  }
+
+  private isEntitySilenced(key?: string): boolean {
+    if (!key) return false;
+    const until = this.silencedEntityUntil.get(key);
+    if (!until) return false;
+    if (Date.now() < until) return true;
+    this.silencedEntityUntil.delete(key);
+    return false;
   }
 
   private async loadSilencedState() {
@@ -231,12 +240,12 @@ class MobileSirenListener {
 
     this.checkSirenStatus();
 
-    // Poll every 4 seconds
+    // Poll every 10 seconds (calm quota-friendly & battery-safe!)
     this.timer = setInterval(() => {
       this.checkSirenStatus();
-    }, 4000);
+    }, 10000);
 
-    console.log('[MobileSirenListener] ✅ Emergency siren listener active.');
+    console.log('[MobileSirenListener] ✅ Emergency siren listener active (10s).');
   }
 
   public stop() {
@@ -248,20 +257,13 @@ class MobileSirenListener {
   }
 
   private async checkSirenStatus() {
+    const endpoints = getPrioritizedEndpoints();
     try {
-      // 1. Check Web Portal Command Siren Dispatches directly (/api/mobile/siren-dispatch)
-      const webPortalUrls = [
-        'http://192.168.31.205:3000',
-        'http://127.0.0.1:3000',
-        'http://localhost:3000',
-        'http://10.0.2.2:3000',
-        'https://data-sih.vercel.app',
-        'https://data-sih-three.vercel.app',
-      ];
-      for (const base of webPortalUrls) {
+      // 1. Check Web Portal Command Siren Dispatches (/api/mobile/siren-dispatch)
+      for (const base of endpoints) {
         try {
           const controller = new AbortController();
-          const tId = setTimeout(() => controller.abort(), 1200);
+          const tId = setTimeout(() => controller.abort(), 2500);
           const portalRes = await fetch(`${base}/api/mobile/siren-dispatch`, { signal: controller.signal });
           clearTimeout(tId);
           if (portalRes.ok) {
@@ -273,15 +275,20 @@ class MobileSirenListener {
               ];
               for (const activeDispatch of candidates) {
                 const createdAt = activeDispatch.dispatched_at || '';
+                const zoneKey = `zone_${activeDispatch.zone_id || ''}`;
                 const sirenId = `siren_${activeDispatch.zone_id}_${createdAt}`;
-                if (!this.silencedSirenTimestamps.has(createdAt) && !this.silencedSirenTimestamps.has(sirenId)) {
+                if (
+                  !this.silencedSirenTimestamps.has(createdAt) &&
+                  !this.silencedSirenTimestamps.has(sirenId) &&
+                  !this.isEntitySilenced(zoneKey)
+                ) {
                   const sirenAge = Date.now() - new Date(createdAt).getTime();
                   if (sirenAge < SIREN_RECENCY_MS) {
                     if (!this.processedSirenTimestamps.has(createdAt) && !this.processedSirenTimestamps.has(sirenId)) {
                       this.processedSirenTimestamps.add(createdAt);
                       this.processedSirenTimestamps.add(sirenId);
                       this.lastProcessedTimestamp = createdAt;
-                      console.log('[MobileSirenListener] 🚨 Fresh ACTIVE_SIREN broadcast detected from Web Portal Gateway!');
+                      this.lastActiveEntityKey = zoneKey;
                       this.triggerAlarm(
                         activeDispatch.emergency_message || '🚨 EMERGENCY CIVIL DEFENSE ALARM ACTIVATED! Evacuate immediately uphill!',
                         activeDispatch.zone_name || 'Emergency Zone',
@@ -294,7 +301,6 @@ class MobileSirenListener {
                 }
               }
             } else if (this.isAlarmActive && portalData.status === 'success' && (!portalData.active_dispatches || portalData.active_dispatches.length === 0)) {
-              console.log('[MobileSirenListener] Web Portal reports no active sirens — silencing alarm.');
               this.silenceAlarm(false);
             }
             break;
@@ -302,33 +308,28 @@ class MobileSirenListener {
         } catch {}
       }
 
-      // 2. Check local/portal Landslide 1/3rd Quorum Broadcast Directives
-      const landslideUrls = [
-        'http://192.168.31.205:3000',
-        'http://192.168.31.205:8000',
-        'http://127.0.0.1:3000',
-        'http://127.0.0.1:8000',
-        'http://localhost:3000',
-        'http://localhost:8000',
-        'http://10.0.2.2:3000',
-        'http://10.0.2.2:8000',
-        'https://data-sih.vercel.app',
-        'https://data-sih-three.vercel.app',
-      ];
-      for (const base of landslideUrls) {
+      // 2. Check Landslide 1/3rd Quorum Sectors (respecting silenced sector cooldown!)
+      for (const base of endpoints) {
         try {
           const controller = new AbortController();
-          const tId = setTimeout(() => controller.abort(), 1200);
+          const tId = setTimeout(() => controller.abort(), 2500);
           const bRes = await fetch(`${base}/api/landslide/active-sectors`, { signal: controller.signal });
           clearTimeout(tId);
           if (bRes.ok) {
             const bData = await bRes.json();
             const confirmedSector = (bData.sectors || []).find((s: any) => s.status === 'CONFIRMED_LANDSLIDE');
             if (confirmedSector) {
-              const bCreatedAt = confirmedSector.confirmed_at || confirmedSector.last_report_at || `landslide_${confirmedSector.sector_id}`;
-              if (!this.processedSirenTimestamps.has(bCreatedAt) && !this.silencedSirenTimestamps.has(bCreatedAt)) {
+              const secKey = `sector_${confirmedSector.sector_id}`;
+              const bCreatedAt = confirmedSector.confirmed_at || confirmedSector.last_report_at || secKey;
+              if (
+                !this.processedSirenTimestamps.has(bCreatedAt) &&
+                !this.silencedSirenTimestamps.has(bCreatedAt) &&
+                !this.isEntitySilenced(secKey) &&
+                !this.isEntitySilenced('TYPE_LANDSLIDE')
+              ) {
                 this.processedSirenTimestamps.add(bCreatedAt);
                 this.lastProcessedTimestamp = bCreatedAt;
+                this.lastActiveEntityKey = secKey;
                 this.triggerAlarm(
                   '⛰️ LANDSLIDE CONFIRMED BY 1/3RD SECTOR CONSENSUS — EVACUATE NOW',
                   confirmedSector.sector_name || 'Landslide Danger Sector',
@@ -343,37 +344,32 @@ class MobileSirenListener {
         } catch {}
       }
 
-      // 3. Check local/portal Structural Collapse Quorum Directives
-      const collapseUrls = [
-        'http://192.168.31.205:3000',
-        'http://192.168.31.205:8000',
-        'http://127.0.0.1:3000',
-        'http://127.0.0.1:8000',
-        'http://localhost:3000',
-        'http://localhost:8000',
-        'http://10.0.2.2:3000',
-        'http://10.0.2.2:8000',
-        'https://data-sih.vercel.app',
-        'https://data-sih-three.vercel.app',
-      ];
-      for (const base of collapseUrls) {
+      // 3. Check Structural Collapse Quorum Clusters (respecting silenced cluster cooldown!)
+      for (const base of endpoints) {
         try {
           const controller = new AbortController();
-          const tId = setTimeout(() => controller.abort(), 1200);
+          const tId = setTimeout(() => controller.abort(), 2500);
           const cRes = await fetch(`${base}/api/collapse/active-clusters`, { signal: controller.signal });
           clearTimeout(tId);
           if (cRes.ok) {
             const cData = await cRes.json();
             const confirmedCluster = (cData.clusters || []).find((c: any) => c.status === 'CONFIRMED_COLLAPSE');
             if (confirmedCluster) {
-              const cCreatedAt = confirmedCluster.last_report_at || confirmedCluster.first_detected_at || `collapse_${confirmedCluster.cluster_id}`;
-              if (!this.processedSirenTimestamps.has(cCreatedAt) && !this.silencedSirenTimestamps.has(cCreatedAt)) {
+              const clpKey = `cluster_${confirmedCluster.cluster_id}`;
+              const cCreatedAt = confirmedCluster.first_detected_at || confirmedCluster.last_report_at || clpKey;
+              if (
+                !this.processedSirenTimestamps.has(cCreatedAt) &&
+                !this.silencedSirenTimestamps.has(cCreatedAt) &&
+                !this.isEntitySilenced(clpKey) &&
+                !this.isEntitySilenced('TYPE_COLLAPSE')
+              ) {
                 this.processedSirenTimestamps.add(cCreatedAt);
                 this.lastProcessedTimestamp = cCreatedAt;
+                this.lastActiveEntityKey = clpKey;
                 this.triggerAlarm(
-                  '🏛️ STRUCTURAL COLLAPSE CONFIRMED BY 3+ PHONES — USAR RESCUE DISPATCHED — EVACUATE VICINITY',
-                  'Structural Collapse Hazard Vicinity',
-                  '3+ Phone USAR Structural Collapse Quorum Engine',
+                  '🏛️ STRUCTURAL COLLAPSE CONFIRMED — EVACUATE VICINITY',
+                  confirmedCluster.area_name || 'Structural Collapse Vicinity',
+                  'Structural Collapse Quorum Engine',
                   cCreatedAt
                 );
                 return;
@@ -382,108 +378,6 @@ class MobileSirenListener {
             break;
           }
         } catch {}
-      }
-
-      // 4. Fallback check to Supabase Cloud (1500ms timeout)
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 1500);
-
-      const res = await fetch(
-        `${SUPABASE_REST_URL}/sos_alerts?device_id=eq.ADMIN_SIREN_DISPATCH&order=created_at.desc&limit=1`,
-        {
-          headers: {
-            apikey: SUPABASE_ANON_KEY,
-            Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
-          },
-          signal: controller.signal,
-        }
-      );
-      clearTimeout(timeoutId);
-
-      if (!res.ok) return;
-
-      const data = await res.json();
-      if (Array.isArray(data) && data.length > 0) {
-        const latest = data[0];
-        const createdAt = latest.created_at || '';
-        const sirenId = latest.id || createdAt;
-
-        // 1. If this siren was already silenced by the citizen, DO NOT re-trigger!
-        if (this.silencedSirenTimestamps.has(createdAt) || this.silencedSirenTimestamps.has(sirenId)) {
-          return;
-        }
-
-        // 2. Recency guard: Ignore sirens older than 10 minutes
-        const sirenAge = Date.now() - new Date(createdAt).getTime();
-        const isFresh = sirenAge < SIREN_RECENCY_MS;
-
-        if (latest.status === 'ACTIVE_SIREN') {
-          if (!isFresh) {
-            if (this.isAlarmActive && this.lastProcessedTimestamp === createdAt) {
-              this.silenceAlarm(false);
-            }
-            return;
-          }
-
-          let noteObj: any = {};
-          try {
-            noteObj = latest.notes ? JSON.parse(latest.notes) : {};
-          } catch {
-            noteObj = { message: latest.notes };
-          }
-
-          // Proximity guard: Don't sound alarms on citizens who are far from the disaster zone (> 40km)
-          if (latest.lat && latest.lng) {
-            try {
-              const loc = await getLastKnownLocation();
-              if (loc && loc.lat && loc.lng) {
-                const dLat = (latest.lat - loc.lat) * (Math.PI / 180);
-                const dLng = (latest.lng - loc.lng) * (Math.PI / 180);
-                const a =
-                  Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-                  Math.cos(loc.lat * (Math.PI / 180)) *
-                    Math.cos(latest.lat * (Math.PI / 180)) *
-                    Math.sin(dLng / 2) *
-                    Math.sin(dLng / 2);
-                const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-                const distKm = 6371 * c;
-
-                const isUniversal =
-                  noteObj.action === 'BROADCAST_ALL' ||
-                  noteObj.zone_id === 'all_sectors' ||
-                  noteObj.is_universal === true ||
-                  latest.device_id === 'ADMIN_SIREN_DISPATCH';
-
-                if (distKm > 40 && !isUniversal) {
-                  // The siren is in another district / valley. Citizen in safe zone should not receive false alarms.
-                  return;
-                }
-              }
-            } catch {}
-          }
-
-          // 3. ONLY trigger once for this specific siren dispatch!
-          if (!this.processedSirenTimestamps.has(createdAt) && !this.processedSirenTimestamps.has(sirenId)) {
-            this.processedSirenTimestamps.add(createdAt);
-            this.processedSirenTimestamps.add(sirenId);
-            this.lastProcessedTimestamp = createdAt;
-
-            console.log('[MobileSirenListener] 🚨 Fresh ACTIVE_SIREN broadcast detected from Web!');
-            this.triggerAlarm(
-              noteObj.message || '🚨 EMERGENCY CIVIL DEFENSE ALARM ACTIVATED! Evacuate immediately uphill!',
-              noteObj.zone_name || 'Danger Zone',
-              noteObj.authorized_by || 'NDRF / SDMA Command',
-              createdAt
-            );
-          }
-          return;
-        } else if (latest.status === 'HALTED_SIREN') {
-          if (this.isAlarmActive) {
-            console.log('[MobileSirenListener] HALTED_SIREN received — silencing alarm.');
-            this.silenceAlarm(false);
-          }
-          return;
-        }
       }
     } catch {}
   }
@@ -497,11 +391,9 @@ class MobileSirenListener {
       startWebSiren();
     }
 
+    // Finite non-repeating vibration pattern (never buzzes endlessly!)
     try {
-      Vibration.vibrate([0, 1000, 400, 1000, 400, 1500], true);
-      setTimeout(() => {
-        try { Vibration.cancel(); } catch {}
-      }, 15000);
+      Vibration.vibrate([0, 600, 300, 600, 300, 900], false);
     } catch {}
 
     const speakAlert = () => {
@@ -517,7 +409,19 @@ class MobileSirenListener {
 
     speakAlert();
     if (this.speechInterval) clearInterval(this.speechInterval);
-    this.speechInterval = setInterval(speakAlert, 9000);
+    // Speak at most twice (never nag forever if dismissed/unseen)
+    let speakCount = 1;
+    this.speechInterval = setInterval(() => {
+      if (speakCount >= 2 || !this.isAlarmActive) {
+        if (this.speechInterval) {
+          clearInterval(this.speechInterval);
+          this.speechInterval = null;
+        }
+        return;
+      }
+      speakCount += 1;
+      speakAlert();
+    }, 10000);
 
     if (this.callback) {
       this.callback({
@@ -530,19 +434,32 @@ class MobileSirenListener {
     }
   }
 
-  public async markSirenSilenced(dispatchedAt?: string) {
+  public async markSirenSilenced(dispatchedAt?: string, entityKey?: string) {
+    const now = Date.now();
+    const until = now + ENTITY_SILENCE_COOLDOWN_MS;
     if (dispatchedAt) {
       this.silencedSirenTimestamps.add(dispatchedAt);
     }
     if (this.lastProcessedTimestamp) {
       this.silencedSirenTimestamps.add(this.lastProcessedTimestamp);
     }
+    if (entityKey) {
+      this.silencedEntityUntil.set(entityKey, until);
+    }
+    if (this.lastActiveEntityKey) {
+      this.silencedEntityUntil.set(this.lastActiveEntityKey, until);
+    }
     try {
       await AsyncStorage.setItem(
         SILENCED_SIRENS_KEY,
-        JSON.stringify(Array.from(this.silencedSirenTimestamps))
+        JSON.stringify(Array.from(this.silencedSirenTimestamps).slice(-80))
       );
     } catch {}
+    this.silenceAlarm(false);
+  }
+
+  public silenceEntityType(alertType: 'COLLAPSE' | 'LANDSLIDE') {
+    this.silencedEntityUntil.set(`TYPE_${alertType}`, Date.now() + ENTITY_SILENCE_COOLDOWN_MS);
     this.silenceAlarm(false);
   }
 

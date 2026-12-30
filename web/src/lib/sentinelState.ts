@@ -102,6 +102,34 @@ export function computeLandslideThreshold(activeNodes: number): number {
   return Math.max(2, Math.ceil(Math.max(3, activeNodes) / 3));
 }
 
+/** Excludes synthetic/admin/simulated IDs from contaminating real active-node denominators. */
+export function isCountableActiveDevice(id: unknown): boolean {
+  const s = String(id || "").trim().toLowerCase();
+  if (!s) return false;
+  if (
+    s.startsWith("admin_") ||
+    s.startsWith("peer_node_") ||
+    s.startsWith("peer_ls_") ||
+    s.startsWith("sim_ls_") ||
+    s.startsWith("sim_") ||
+    s.includes("mock") ||
+    s.includes("dummy") ||
+    s.includes("synthetic") ||
+    s.includes("test_")
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function normalizeSectorId(lat: number, lng: number, explicit?: string): string {
+  const trimmed = String(explicit || "").trim();
+  if (trimmed) {
+    return trimmed.replace(/[.\-\s]/g, "_");
+  }
+  return `sector_${lat.toFixed(2).replace(/[.-]/g, "_")}_${lng.toFixed(2).replace(/[.-]/g, "_")}`;
+}
+
 export interface StormAlertState {
   id: string;
   device_uuid: string;

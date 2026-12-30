@@ -8,20 +8,10 @@ export const SUPABASE_ANON_KEY = 'sb_publishable_sqCaR-QnTPSE2PVW3FmCtg_AKwBWJpN
 
 export const CLOUD_ENDPOINTS: string[] = [
   'https://data-sih-three.vercel.app',
-  'https://data-sih.vercel.app',
 ];
 
-// Current host LAN IP first, then localhost (adb reverse), then Android emulator loopback
-export const LOCAL_ENDPOINTS: string[] = [
-  'http://192.168.31.205:3000',
-  'http://127.0.0.1:3000',
-  'http://localhost:3000',
-  'http://10.0.2.2:3000',
-  'http://192.168.31.205:8000',
-  'http://127.0.0.1:8000',
-  'http://localhost:8000',
-  'http://10.0.2.2:8000',
-];
+// Local dev endpoints only used when explicitly configured via customGatewayUrl (prevents dead IP spam on phones!)
+export const LOCAL_ENDPOINTS: string[] = [];
 
 export const ALL_CANDIDATE_ENDPOINTS: string[] = [
   ...CLOUD_ENDPOINTS,

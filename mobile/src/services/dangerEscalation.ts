@@ -7,6 +7,7 @@ import { motionSafetyDetector } from './motionSafetyDetector';
 
 const SAFE_CONFIRMED_KEY = '@neernetra_safe_confirmed_v1';
 const DANGER_TIMER_KEY = '@neernetra_danger_timer_start_v1';
+const SAFE_COOLDOWN_MS = 15 * 60 * 1000; // 15-minute grace window after citizen taps SAFE
 
 let countdownInterval: any = null;
 let recurringCheckTimeout: any = null;
@@ -16,7 +17,7 @@ export const markUserAsSafeConfirmed = async (deviceUuid: string): Promise<void>
     await AsyncStorage.setItem(SAFE_CONFIRMED_KEY, new Date().toISOString());
     await AsyncStorage.removeItem(DANGER_TIMER_KEY);
     stopDangerTimer();
-    console.log('[DangerEscalation] Citizen confirmed SAFE ("YES I AM OKAY"). Next safety check in 1 minute.');
+    console.log('[DangerEscalation] Citizen confirmed SAFE. Alert disarmed for 15 minutes.');
   } catch (err) {
     console.error('[DangerEscalation] Error saving safe status:', err);
   }
@@ -26,10 +27,9 @@ export const isUserSafeConfirmed = async (): Promise<boolean> => {
   try {
     const data = await AsyncStorage.getItem(SAFE_CONFIRMED_KEY);
     if (!data) return false;
-    // Safe confirmation valid for 60 seconds during active disaster check
     const confirmedTime = new Date(data).getTime();
-    const now = new Date().getTime();
-    return now - confirmedTime < 60 * 1000;
+    const now = Date.now();
+    return now - confirmedTime < SAFE_COOLDOWN_MS;
   } catch {
     return false;
   }
@@ -37,24 +37,22 @@ export const isUserSafeConfirmed = async (): Promise<boolean> => {
 
 export const startRedZoneDangerTimer = async (
   deviceUuid: string,
-  timeoutSeconds: number = 60, // 1-minute (60 seconds) recurring safety check
+  timeoutSeconds: number = 60,
   onTick?: (remainingSeconds: number) => void,
   onAutoEscalate?: () => void,
   onMotionSafeConfirmed?: () => void,
   force: boolean = false
 ) => {
-  if (!force) {
-    const isSafe = await isUserSafeConfirmed();
-    if (isSafe) {
-      console.log('[DangerEscalation] User recently confirmed SAFE. Scheduling next 1-minute check.');
-      if (recurringCheckTimeout) clearTimeout(recurringCheckTimeout);
-      recurringCheckTimeout = setTimeout(() => {
-        startRedZoneDangerTimer(deviceUuid, 60, onTick, onAutoEscalate, onMotionSafeConfirmed, true);
-      }, 60000);
-      return;
-    }
-  } else {
+  // Always honor an explicit recent "I AM SAFE" tap (never override user dismissal every 60s!)
+  const isSafe = await isUserSafeConfirmed();
+  if (isSafe && !force) {
+    console.log('[DangerEscalation] User confirmed SAFE recently — skipping danger countdown.');
+    return;
+  }
+  if (force && !isSafe) {
     await AsyncStorage.removeItem(SAFE_CONFIRMED_KEY);
+  } else if (force && isSafe) {
+    return;
   }
 
   // Trigger audio cue when Red Zone check activates
@@ -63,16 +61,11 @@ export const startRedZoneDangerTimer = async (
   // Start touch-free motion & gyroscope monitoring
   motionSafetyDetector.startMonitoring({
     onMotionConfirmed: async () => {
-      console.log('[DangerEscalation] Gyro/Motion sensor detected device move/shake — Auto-confirming "YES, I AM OKAY"!');
+      console.log('[DangerEscalation] Gyro/Motion sensor detected lift gesture — confirming SAFE.');
       await markUserAsSafeConfirmed(deviceUuid);
       if (onMotionSafeConfirmed) {
         onMotionSafeConfirmed();
       }
-      // Re-schedule next check after 60 seconds if danger continues
-      if (recurringCheckTimeout) clearTimeout(recurringCheckTimeout);
-      recurringCheckTimeout = setTimeout(() => {
-        startRedZoneDangerTimer(deviceUuid, 60, onTick, onAutoEscalate, onMotionSafeConfirmed, true);
-      }, 60000);
     },
   });
 
@@ -91,20 +84,23 @@ export const startRedZoneDangerTimer = async (
       clearInterval(countdownInterval);
       countdownInterval = null;
 
-      console.warn('[DangerEscalation] 🚨 1-MINUTE UNRESPONSIVE TIMEOUT ELAPSED! Escalating to CRITICAL DANGER SOS!');
+      console.warn('[DangerEscalation] Unresponsive timeout elapsed — escalating to SOS.');
 
       const lastLoc = await getLastKnownLocation();
-      const lat = lastLoc ? lastLoc.lat : 27.6015;
-      const lng = lastLoc ? lastLoc.lng : 77.5975;
+      if (!lastLoc || (Math.abs(lastLoc.lat) < 0.001 && Math.abs(lastLoc.lng) < 0.001)) {
+        console.warn('[DangerEscalation] Skipping auto-SOS post: no real GPS fix yet.');
+        if (onAutoEscalate) onAutoEscalate();
+        return;
+      }
 
       const autoSosPayload = {
         device_uuid: deviceUuid,
-        lat,
-        lng,
+        lat: lastLoc.lat,
+        lng: lastLoc.lng,
         status: 'SOS' as const,
         sos_type: 'TRAPPED' as const,
         is_mesh_relayed: true,
-        notes: 'AUTOMATIC DANGER ESCALATION: Citizen unresponsive after 1-min RED ZONE safety check.',
+        notes: 'AUTOMATIC DANGER ESCALATION: Citizen unresponsive after RED ZONE safety check.',
         timestamp: new Date().toISOString(),
       };
 

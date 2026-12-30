@@ -6,8 +6,9 @@ import { getCurrentDeviceLocation } from './locationService';
 import { getLastKnownLocation } from './locationTracker';
 import { getDeviceModelName } from './api';
 import { saveSOSToOfflineQueue } from './offlineStorage';
-import { subscribeToNativeLandslide, setZoneDisasterActive } from './gattServerBridge';
-import { postJsonParallel, getPrioritizedEndpoints } from './endpointConfig';
+import { subscribeToNativeLandslide, setZoneDisasterActive, silenceAlertAndCooldown, cancelAllVibrations } from './gattServerBridge';
+import { postJsonParallel } from './endpointConfig';
+import { mobileSirenListener } from './mobileSirenListener';
 
 export interface LandslideAlert {
   title: string;
@@ -37,6 +38,8 @@ class LandslideSentinel {
   private recentSampleDeltas: number[] = [];
   private alertActive: boolean = false;
   private activeAlert: LandslideAlert | null = null;
+  private alertCooldownUntilMs: number = 0;
+  private isSimulatedSector: boolean = false;
   private callbacks: LandslideCallbacks = {};
 
   public async startMonitoring(callbacks?: LandslideCallbacks): Promise<boolean> {
@@ -180,8 +183,17 @@ class LandslideSentinel {
   /**
    * High-urgency Landslide Wake Alarm
    */
-  public async triggerLandslideAlarm(durationSeconds: number = 30, isOneThirdConsensus: boolean = true) {
+  public async triggerLandslideAlarm(
+    durationSeconds: number = 30,
+    isOneThirdConsensus: boolean = true,
+    skipBackendReport: boolean = false,
+    forceExplicitSim: boolean = false
+  ) {
     if (this.alertActive) return;
+    if (!forceExplicitSim && Date.now() < this.alertCooldownUntilMs) {
+      console.log('[LandslideSentinel] Suppressing landslide alarm during active SAFE cooldown.');
+      return;
+    }
     this.alertActive = true;
 
     let loc: { lat: number; lng: number } | null = null;
@@ -215,13 +227,9 @@ class LandslideSentinel {
 
     this.activeAlert = alert;
 
-    // 1. High-intensity Haptic SOS Alarm
+    // 1. Finite non-repeating haptic SOS pulse (never buzzes endlessly!)
     try {
-      Vibration.vibrate([0, 800, 200, 800, 200, 800, 400, 1200, 300, 1200], true);
-      // Auto-cancel vibration after 15 seconds to avoid endless buzzing
-      setTimeout(() => {
-        try { Vibration.cancel(); } catch {}
-      }, 15000);
+      Vibration.vibrate([0, 700, 250, 700, 250, 900], false);
     } catch {}
 
     // 2. High-volume Text-to-Speech Wake Warning
@@ -247,7 +255,9 @@ class LandslideSentinel {
 
       saveSOSToOfflineQueue(landslidePayload).catch(() => {});
       meshManager.broadcastMultiHopSOS(landslidePayload).catch(() => {});
-      this.reportTremorToBackend(loc, 0.20, durationSeconds).catch(() => {});
+      if (!skipBackendReport) {
+        this.reportTremorToBackend(loc, 0.20, durationSeconds).catch(() => {});
+      }
     }
 
     if (this.callbacks.onLandslideTriggered) {
@@ -306,13 +316,28 @@ class LandslideSentinel {
   public cancelAlert() {
     this.alertActive = false;
     this.activeAlert = null;
+    this.alertCooldownUntilMs = Date.now() + 10 * 60_000; // 10-min cooldown!
     this.tremorStartTime = 0;
     this.lastSampleTime = 0;
     try { Vibration.cancel(); } catch {}
+    cancelAllVibrations().catch(() => {});
     try { Speech.stop(); } catch {}
 
+    const sid = this.currentSectorId;
+    const cancelSector = this.isSimulatedSector || Boolean(sid);
+    silenceAlertAndCooldown('LANDSLIDE', sid, 10).catch(() => {});
+    mobileSirenListener.silenceEntityType('LANDSLIDE');
+    if (sid) {
+      mobileSirenListener.markSirenSilenced(undefined, `sector_${sid}`);
+    }
+
     meshManager.broadcastSafe().catch(() => {});
-    postJsonParallel('/api/landslide/cancel', { sector_id: this.currentSectorId }, 3000).catch(() => {});
+    postJsonParallel('/api/landslide/cancel', {
+      sector_id: sid || undefined,
+      device_uuid: meshManager.getMyDeviceId(),
+      cancel_sector: cancelSector,
+    }, 3500).catch(() => {});
+    this.isSimulatedSector = false;
 
     if (this.callbacks.onAlertCancelled) {
       this.callbacks.onAlertCancelled();
@@ -342,8 +367,10 @@ class LandslideSentinel {
       return;
     }
 
-    const secLat = loc.lat.toFixed(2).replace('.', '_');
-    const secLng = loc.lng.toFixed(2).replace('.', '_');
+    this.alertCooldownUntilMs = 0;
+    this.isSimulatedSector = true;
+    const secLat = loc.lat.toFixed(2).replace(/[.-]/g, '_');
+    const secLng = loc.lng.toFixed(2).replace(/[.-]/g, '_');
     const dynamicSectorId = `sector_${secLat}_${secLng}`;
     const dynamicSectorName = `Sector [${loc.lat.toFixed(3)}°N, ${loc.lng.toFixed(3)}°E]`;
     this.currentSectorId = dynamicSectorId;
@@ -393,7 +420,7 @@ class LandslideSentinel {
       `${simPeers.length}/${Math.max(3, activeNodes)} devices in ${dynamicSectorName} confirmed tremors — EVACUATE NOW!`
     ).catch(() => {});
 
-    this.triggerLandslideAlarm(30, true);
+    this.triggerLandslideAlarm(30, true, true, true);
   }
 
   public simulateLandslideTremor(customLoc?: { lat: number; lng: number }) {

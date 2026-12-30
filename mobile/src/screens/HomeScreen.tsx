@@ -55,6 +55,7 @@ import {
   getLocalNodeId,
   setNativeLocalLocation,
   setZoneDisasterActive,
+  silenceAlertAndCooldown,
   recordLocalDtnSnapshot,
   subscribeToEmergencyWakeUp,
   getHardwareSensorStatus,
@@ -130,6 +131,8 @@ export const HomeScreen: React.FC = () => {
   }, [currentTab]);
   const meshInitPromiseRef = useRef<Promise<any> | null>(null);
   const meshSubsRef = useRef<Array<() => void>>([]);
+  const silencedQuorumUntilRef = useRef<Map<string, number>>(new Map());
+  const armedByDangerEffectRef = useRef<boolean>(false);
   const [targetHavenCoords, setTargetHavenCoords] = useState<{ lat: number; lng: number } | null>(null);
 
   // BLE Intercom / Calling States
@@ -161,13 +164,16 @@ export const HomeScreen: React.FC = () => {
     isUserInDangerZone ||
     sosStatus === 'SOS';
 
-  // Feed Lock 1 (Zone Disaster) into native DTN cache gate without caching on normal days
+  // Feed Lock 1 (Zone Disaster) into native DTN cache gate without clobbering manual DTN tests!
   useEffect(() => {
     if (forcedSiren?.active) {
+      armedByDangerEffectRef.current = true;
       setZoneDisasterActive(true, 'ACTIVE_SIREN').catch(() => {});
     } else if (isUserInDangerZone) {
+      armedByDangerEffectRef.current = true;
       setZoneDisasterActive(true, 'RED_FLOOD_PREDICTION').catch(() => {});
-    } else {
+    } else if (armedByDangerEffectRef.current) {
+      armedByDangerEffectRef.current = false;
       setZoneDisasterActive(false, '').catch(() => {});
     }
   }, [forcedSiren?.active, isUserInDangerZone]);
@@ -314,16 +320,25 @@ export const HomeScreen: React.FC = () => {
       });
     });
 
-    // 7. Listen for native/mesh area-wide QUORUM_ALERT (1/3rd landslide or 3+ collapse!)
+    // 7. Listen for native/mesh area-wide QUORUM_ALERT (respecting user SAFE/dismiss cooldown!)
     const subQuorumAlert = DeviceEventEmitter.addListener('NEERNETRA_QUORUM_ALERT', (ev: any) => {
       if (!ev) return;
       const alertType = String(ev.alertType || 'LANDSLIDE').toUpperCase();
+      const qKey = `${alertType}_${ev.sectorId || ''}`;
+      const typeKey = `TYPE_${alertType}`;
+      const now = Date.now();
+      if (
+        (silencedQuorumUntilRef.current.get(qKey) || 0) > now ||
+        (silencedQuorumUntilRef.current.get(typeKey) || 0) > now
+      ) {
+        return;
+      }
       setForcedSiren({
         active: true,
         zoneName: ev.sectorId || 'Affected Sector',
         message: ev.message || `${alertType} CONFIRMED BY SECTOR CONSENSUS — EVACUATE NOW!`,
         authorizedBy: 'NeerNetra 1/3rd Quorum Consensus',
-        timestamp: new Date().toISOString(),
+        dispatchedAt: `quorum_${qKey}_${Math.floor(now / 60000)}`,
       } as any);
       setShowRedAlertOverlay(true);
       setSosStatus('SOS');
@@ -333,7 +348,7 @@ export const HomeScreen: React.FC = () => {
           message: ev.message || 'Evacuate to high ground immediately!',
           tremorFrequencyHz: 18.5,
           durationSeconds: 30,
-          timestamp: Date.now(),
+          timestamp: now,
           location: { lat: Number(ev.lat || 0), lng: Number(ev.lng || 0) },
         });
       } else if (ev.affectedCount) {
@@ -521,12 +536,54 @@ export const HomeScreen: React.FC = () => {
     setLastLocation(await getLastKnownLocation());
   };
 
-  const handleConfirmSafe = async (isTouchFree: boolean = false) => {
-    await markUserAsSafeConfirmed(deviceUuid);
-    setRemainingCountdown(null);
+  const disarmAllAlertsLocally = (reason: 'SAFE' | 'COLLAPSE' | 'LANDSLIDE' | 'DISMISS' = 'SAFE') => {
+    const until = Date.now() + 10 * 60_000;
+    if (reason === 'COLLAPSE' || reason === 'SAFE' || reason === 'DISMISS') {
+      silencedQuorumUntilRef.current.set('TYPE_COLLAPSE', until);
+    }
+    if (reason === 'LANDSLIDE' || reason === 'SAFE' || reason === 'DISMISS') {
+      silencedQuorumUntilRef.current.set('TYPE_LANDSLIDE', until);
+    }
+    if (forcedSiren?.zoneName) {
+      silencedQuorumUntilRef.current.set(`COLLAPSE_${forcedSiren.zoneName}`, until);
+      silencedQuorumUntilRef.current.set(`LANDSLIDE_${forcedSiren.zoneName}`, until);
+    }
+    try { Vibration.cancel(); } catch {}
+    cancelAllVibrations().catch(() => {});
     stopDangerTimer();
     stop5SecDisasterLocationStream();
+    setRemainingCountdown(null);
+    setForcedSiren(null);
+    setShowRedAlertOverlay(false);
+    setShowCollapseModal(false);
+    setLandslideAlert(null);
+    setQuorumCount(0);
+    if (forcedSiren?.dispatchedAt) {
+      mobileSirenListener.markSirenSilenced(forcedSiren.dispatchedAt, forcedSiren.zoneName ? `zone_${forcedSiren.zoneName}` : undefined);
+    } else {
+      mobileSirenListener.silenceAlarm(true);
+    }
+    if (reason === 'COLLAPSE' || reason === 'SAFE' || reason === 'DISMISS') {
+      mobileSirenListener.silenceEntityType('COLLAPSE');
+      silenceAlertAndCooldown('COLLAPSE', forcedSiren?.zoneName || '', 10).catch(() => {});
+    }
+    if (reason === 'LANDSLIDE' || reason === 'SAFE' || reason === 'DISMISS') {
+      mobileSirenListener.silenceEntityType('LANDSLIDE');
+      silenceAlertAndCooldown('LANDSLIDE', forcedSiren?.zoneName || '', 10).catch(() => {});
+    }
+    if (armedByDangerEffectRef.current) {
+      armedByDangerEffectRef.current = false;
+      setZoneDisasterActive(false, '').catch(() => {});
+    }
+  };
+
+  const handleConfirmSafe = async (isTouchFree: boolean = false) => {
+    await markUserAsSafeConfirmed(deviceUuid);
+    disarmAllAlertsLocally('SAFE');
     setSosStatus('SAFE');
+    // Also cancel any active collapse/landslide detector state cleanly
+    buildingCollapseDetector.confirmUserSafe(true).catch(() => {});
+    landslideSentinel.cancelAlert();
     let lat = lastLocation?.lat;
     let lng = lastLocation?.lng;
     try {
@@ -725,13 +782,6 @@ export const HomeScreen: React.FC = () => {
             style={styles.silenceBtn}
             activeOpacity={0.8}
             onPress={() => {
-              if (forcedSiren?.dispatchedAt) {
-                mobileSirenListener.markSirenSilenced(forcedSiren.dispatchedAt);
-              } else {
-                mobileSirenListener.silenceAlarm(true);
-              }
-              setForcedSiren(null);
-              setShowRedAlertOverlay(false);
               handleConfirmSafe(false);
             }}
           >
@@ -775,7 +825,7 @@ export const HomeScreen: React.FC = () => {
               style={styles.landslideSafeBtn}
               activeOpacity={0.8}
               onPress={() => {
-                setLandslideAlert(null);
+                disarmAllAlertsLocally('LANDSLIDE');
                 landslideSentinel.cancelAlert();
               }}
             >
@@ -911,23 +961,10 @@ export const HomeScreen: React.FC = () => {
           setShowRedAlertOverlay(false);
         }}
         onConfirmSafe={() => {
-          if (forcedSiren?.dispatchedAt) {
-            mobileSirenListener.markSirenSilenced(forcedSiren.dispatchedAt);
-          } else {
-            mobileSirenListener.silenceAlarm(true);
-          }
-          setForcedSiren(null);
-          setShowRedAlertOverlay(false);
           handleConfirmSafe(false);
         }}
         onDismiss={() => {
-          if (forcedSiren?.dispatchedAt) {
-            mobileSirenListener.markSirenSilenced(forcedSiren.dispatchedAt);
-          } else {
-            mobileSirenListener.silenceAlarm(true);
-          }
-          setForcedSiren(null);
-          setShowRedAlertOverlay(false);
+          disarmAllAlertsLocally('DISMISS');
         }}
       />
 
@@ -937,7 +974,11 @@ export const HomeScreen: React.FC = () => {
         secondsRemaining={collapseCountdown}
         eventData={collapseEventData}
         quorumCount={quorumCount}
-        onConfirmSafe={() => buildingCollapseDetector.confirmUserSafe()}
+        onConfirmSafe={() => {
+          disarmAllAlertsLocally('COLLAPSE');
+          setSosStatus('SAFE');
+          buildingCollapseDetector.confirmUserSafe(true).catch(() => {});
+        }}
         onDispatchImmediately={() => buildingCollapseDetector.autoDispatchRescue()}
       />
     </View>

@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getGlobalState, proxyToBackend } from "@/lib/sentinelState";
-import { supabase } from "@/lib/supabase";
+import { loadCollapseState, saveCollapseState } from "@/lib/sentinelStateStore";
+
+export const dynamic = "force-dynamic";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -34,23 +36,9 @@ export async function POST(req: NextRequest) {
     cl.dispatched_at = nowIso;
   }
 
-  // Persist USAR dispatch event to Supabase so it survives reloads/cold starts
-  try {
-    await supabase.from("sos_alerts").insert([
-      {
-        device_id: "ADMIN_USAR_DISPATCH",
-        lat: cl?.centroid_lat || 0,
-        lng: cl?.centroid_lng || 0,
-        sos_type: "COLLAPSE_DISPATCH",
-        status: "DISPATCHED",
-        battery_level: 100,
-        notes: JSON.stringify({
-          cluster_id: clusterId,
-          dispatched_at: nowIso,
-        }),
-      },
-    ]);
-  } catch {}
+  const persisted = await loadCollapseState(true);
+  persisted.dispatches[clusterId] = nowIso;
+  const savedOk = await saveCollapseState(persisted);
 
   proxyToBackend("/api/collapse/dispatch-usar", {
     method: "POST",
@@ -62,6 +50,7 @@ export async function POST(req: NextRequest) {
     {
       success: true,
       cluster_id: clusterId,
+      persisted: savedOk,
       message: `USAR team dispatched to cluster ${clusterId}`,
       dispatched_at: nowIso,
     },
