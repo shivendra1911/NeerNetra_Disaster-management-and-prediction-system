@@ -773,18 +773,37 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
                 nm.notify(EMERGENCY_NOTIFICATION_ID, builder.build());
             }
 
-            // 6. Direct activity start fallback if Telecom did not present UI
-            if (!telecomHandled) {
+            // 6. ALWAYS launch WhatsApp-style full-screen IncomingCallActivity directly!
+            // Self-managed Telecom addNewIncomingCall() returns true on Android 10-16 even WITHOUT showing UI;
+            // skipping startActivity when telecomHandled==true caused calls to appear only as notifications!
+            if (!isVoiceCall || !IncomingCallActivity.isCurrentlyShowing) {
+                boolean launched = false;
                 try {
                     if (Build.VERSION.SDK_INT >= 34) {
                         ActivityOptions options = ActivityOptions.makeBasic();
                         options.setPendingIntentBackgroundActivityStartMode(ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED);
                         context.startActivity(callActivityIntent, options.toBundle());
+                        launched = true;
                     } else {
                         context.startActivity(callActivityIntent);
+                        launched = true;
                     }
+                    Log.i(TAG, "📲 Launched WhatsApp-style full-screen IncomingCallActivity directly");
                 } catch (Exception balErr) {
-                    Log.d(TAG, "Direct startActivity blocked by BAL, FullScreenIntent handles lockscreen: " + balErr.getMessage());
+                    Log.w(TAG, "Direct startActivity blocked by BAL, trying FullScreen PendingIntent: " + balErr.getMessage());
+                }
+                if (!launched) {
+                    try {
+                        if (Build.VERSION.SDK_INT >= 34) {
+                            ActivityOptions options = ActivityOptions.makeBasic();
+                            options.setPendingIntentBackgroundActivityStartMode(ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED);
+                            fullScreenPendingIntent.send(context, 0, null, null, null, null, options.toBundle());
+                        } else {
+                            fullScreenPendingIntent.send();
+                        }
+                    } catch (Exception piErr) {
+                        Log.d(TAG, "FullScreen PendingIntent send fallback handled by notification: " + piErr.getMessage());
+                    }
                 }
             }
 

@@ -209,10 +209,6 @@ export const HomeScreen: React.FC = () => {
       if (data.emergency_type === 'CALL_REQ' || data.emergency_type === 'GROUP_CALL' || data.caller_name) {
         if (data.auto_answer) {
           console.log('[HomeScreen] 📞 Auto-answering call accepted via WhatsApp-style incoming call screen!');
-          // Ensure bleEngine.init() has loaded native persistent nodeId BEFORE sending CALL_ACCEPT!
-          if (meshInitPromiseRef.current) {
-            try { await meshInitPromiseRef.current; } catch {}
-          }
           const caller = {
             id: data.caller_id || 'remote_node',
             name: data.caller_name || 'Emergency Node',
@@ -220,9 +216,14 @@ export const HomeScreen: React.FC = () => {
             isGroupCall: Boolean(data.is_group_call || data.emergency_type === 'GROUP_CALL'),
             status: 'CONNECTED' as const,
           };
+          // Show ActiveCallHUD (PTT + Hangup) IMMEDIATELY in 0ms before waiting on mesh init!
           setActiveCallPeer(caller);
           setIncomingCaller(null);
           markCallAnsweredNative().catch(() => {});
+          // Ensure bleEngine.init() has loaded native persistent nodeId BEFORE sending CALL_ACCEPT!
+          if (meshInitPromiseRef.current) {
+            try { await meshInitPromiseRef.current; } catch {}
+          }
           (meshEngine as any).acceptCall(data.caller_id || 'remote_node');
         } else {
           setIncomingCaller({
@@ -780,10 +781,12 @@ export const HomeScreen: React.FC = () => {
       )}
 
       {activeCallPeer && (
-        <ActiveCallHUD
-          peer={activeCallPeer}
-          onEndCall={handleEndActiveCall}
-        />
+        <View style={{ zIndex: 1000, elevation: 12 }}>
+          <ActiveCallHUD
+            peer={activeCallPeer}
+            onEndCall={handleEndActiveCall}
+          />
+        </View>
       )}
 
       <IncomingCallModal

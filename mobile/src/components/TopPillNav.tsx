@@ -98,7 +98,7 @@ export const TopPillNav: React.FC<TopPillNavProps> = ({
       {/* Center Branding & Sector Location */}
       <View style={styles.centerBlock}>
         <View style={styles.titleRow}>
-          <Text style={styles.brandTitle}>{screenTitle}</Text>
+          <Text style={styles.brandTitle} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.8}>{screenTitle}</Text>
           {isHome && <ShieldCheck size={15} color="#059669" style={styles.shieldIcon} />}
         </View>
         <TouchableOpacity
@@ -129,8 +129,9 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 16,
+    paddingHorizontal: 12,
     paddingBottom: 12,
+    gap: 6,
     backgroundColor: '#F8F9F5',
     borderBottomWidth: 1,
     borderBottomColor: '#EBEFE6',
@@ -138,12 +139,13 @@ const styles = StyleSheet.create({
   leftGroup: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+    gap: 6,
+    flexShrink: 0,
   },
   circleBtn: {
-    width: 42,
-    height: 42,
-    borderRadius: 21,
+    width: 38,
+    height: 38,
+    borderRadius: 19,
     backgroundColor: '#FFFFFF',
     borderWidth: 1,
     borderColor: '#E6EAE0',
@@ -160,6 +162,9 @@ const styles = StyleSheet.create({
     height: 26,
   },
   centerBlock: {
+    flex: 1,
+    minWidth: 0,
+    paddingHorizontal: 4,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -167,12 +172,14 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
+    maxWidth: '100%',
   },
   brandTitle: {
-    fontSize: 18,
+    fontSize: 16,
     fontWeight: '800',
     color: '#1C1F24',
     letterSpacing: -0.3,
+    flexShrink: 1,
   },
   shieldIcon: {
     marginLeft: 1,
@@ -181,15 +188,18 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     marginTop: 2,
+    maxWidth: '100%',
   },
   brandSubtitle: {
-    fontSize: 12,
+    fontSize: 11,
     fontWeight: '600',
     color: '#5A6570',
+    flexShrink: 1,
   },
   rightGroup: {
     flexDirection: 'row',
     alignItems: 'center',
+    flexShrink: 0,
   },
   statusDot: {
     position: 'absolute',

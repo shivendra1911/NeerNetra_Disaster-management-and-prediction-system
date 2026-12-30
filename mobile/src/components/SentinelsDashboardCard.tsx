@@ -135,7 +135,7 @@ export const SentinelsDashboardCard: React.FC<SentinelsDashboardCardProps> = ({
             <View style={styles.itemHeader}>
               <Text style={styles.itemName}>1/3rd Sector Landslide Sentinel</Text>
               <Text style={[styles.statusTag, { color: landslideAlertActive ? '#DC2626' : '#D97706', borderColor: '#FDE68A' }]}>
-                {landslideAlertActive ? '1/3RD QUORUM CONFIRMED' : '1/3RD CONSENSUS ARMED'}
+                {landslideAlertActive ? 'QUORUM HIT' : '1/3RD ARMED'}
               </Text>
             </View>
             <Text style={styles.itemSub}>
@@ -413,23 +413,27 @@ const styles = StyleSheet.create({
   },
   itemHeader: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     justifyContent: 'space-between',
     alignItems: 'center',
-    marginBottom: 3,
+    gap: 6,
+    marginBottom: 4,
   },
   itemName: {
     fontSize: 13,
     fontWeight: '700',
     color: '#1F2937',
+    flexShrink: 1,
   },
   statusTag: {
     fontSize: 9,
     fontWeight: '800',
     borderWidth: 1,
     paddingHorizontal: 6,
-    paddingVertical: 1,
+    paddingVertical: 2,
     borderRadius: 8,
-    letterSpacing: 0.4,
+    letterSpacing: 0.3,
+    flexShrink: 0,
   },
   itemSub: {
     fontSize: 11,

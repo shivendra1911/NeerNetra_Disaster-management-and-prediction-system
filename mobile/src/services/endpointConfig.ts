@@ -7,8 +7,8 @@ export const SUPABASE_REST_URL = 'https://nratutjgjodkbysxyxem.supabase.co/rest/
 export const SUPABASE_ANON_KEY = 'sb_publishable_sqCaR-QnTPSE2PVW3FmCtg_AKwBWJpN';
 
 export const CLOUD_ENDPOINTS: string[] = [
-  'https://data-sih.vercel.app',
   'https://data-sih-three.vercel.app',
+  'https://data-sih.vercel.app',
 ];
 
 // Current host LAN IP first, then localhost (adb reverse), then Android emulator loopback

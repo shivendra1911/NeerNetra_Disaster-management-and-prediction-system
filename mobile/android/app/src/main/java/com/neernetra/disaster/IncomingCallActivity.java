@@ -47,6 +47,7 @@ public class IncomingCallActivity extends Activity {
 
     private static final String TAG = "NeerNetraIncomingCall";
     public static final String ACTION_DISMISS_INCOMING_CALL = "com.neernetra.DISMISS_INCOMING_CALL";
+    public static volatile boolean isCurrentlyShowing = false;
 
 
     private MediaPlayer ringtonePlayer;
@@ -60,6 +61,7 @@ public class IncomingCallActivity extends Activity {
 
     private String callerName = "Nearby Citizen";
     private String callerId = "";
+    private String callId = "";
     private boolean isGroupCall = false;
     private String emergencyType = "CALL_REQ";
     private boolean isAnswered = false;
@@ -67,6 +69,7 @@ public class IncomingCallActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        isCurrentlyShowing = true;
 
         setupWindowFlags();
 
@@ -88,6 +91,8 @@ public class IncomingCallActivity extends Activity {
             }
             callerId = intent.getStringExtra("caller_id");
             if (callerId == null) callerId = "MESH_NODE";
+            callId = intent.getStringExtra("call_id");
+            if (callId == null) callId = "";
             isGroupCall = intent.getBooleanExtra("is_group_call", false);
             emergencyType = intent.getStringExtra("emergency_type");
             if (emergencyType == null) emergencyType = isGroupCall ? "GROUP_CALL" : "CALL_REQ";
@@ -525,6 +530,11 @@ public class IncomingCallActivity extends Activity {
         NeerNetraMeshService.markCallAnswered(this);
         if ("CALL_REQ".equalsIgnoreCase(emergencyType) || "GROUP_CALL".equalsIgnoreCase(emergencyType)) {
             NeerNetraConnectionService.answerCall();
+            // Send CALL_ACCEPT natively in 0ms so caller switches to CONNECTED immediately
+            try {
+                NeerNetraNativeMeshManager.getInstance(getApplicationContext())
+                    .sendCallSignalNative(callerId, NeerNetraNativeMeshManager.PKT_CALL_ACCEPT, callId);
+            } catch (Exception ignored) {}
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
@@ -558,6 +568,12 @@ public class IncomingCallActivity extends Activity {
             autoTimeoutHandler.removeCallbacks(autoTimeoutRunnable);
         }
         stopRinging();
+        if ("CALL_REQ".equalsIgnoreCase(emergencyType) || "GROUP_CALL".equalsIgnoreCase(emergencyType)) {
+            try {
+                NeerNetraNativeMeshManager.getInstance(getApplicationContext())
+                    .sendCallSignalNative(callerId, NeerNetraNativeMeshManager.PKT_CALL_DECLINE, callId);
+            } catch (Exception ignored) {}
+        }
         NeerNetraMeshService.clearActiveCallUIAndAudio(this);
         finish();
     }
@@ -597,7 +613,14 @@ public class IncomingCallActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        isCurrentlyShowing = true;
+    }
+
+    @Override
     protected void onDestroy() {
+        isCurrentlyShowing = false;
         stopRinging();
         if (!isAnswered && ("CALL_REQ".equalsIgnoreCase(emergencyType) || "GROUP_CALL".equalsIgnoreCase(emergencyType))) {
             NeerNetraConnectionService.rejectCall();

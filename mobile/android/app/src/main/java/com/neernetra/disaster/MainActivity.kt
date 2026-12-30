@@ -82,6 +82,13 @@ class MainActivity : ReactActivity() {
       NeerNetraMeshService.stopEmergencyAlarm(this)
       NeerNetraMeshService.stopIncomingCallRingtone(this)
       NeerNetraMeshService.cancelAllVibrations(this)
+      if (intent.getBooleanExtra("auto_answer", false)) {
+        NeerNetraMeshService.markCallAnswered(this)
+      }
+      try {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager
+        nm?.cancel(NeerNetraMeshService.EMERGENCY_NOTIFICATION_ID)
+      } catch (_: Exception) {}
     }
   }
 

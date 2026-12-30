@@ -256,9 +256,14 @@ public class NeerNetraNativeMeshManager {
     private final Map<String, Integer> peripheralFailCounts = new ConcurrentHashMap<>();
     private final Map<String, Runnable> pendingReverseConnects = new ConcurrentHashMap<>();
     private final Map<String, Runnable> pendingMtuFallbacks = new ConcurrentHashMap<>();
+    private final Map<String, Runnable> pendingCccdFallbacks = new ConcurrentHashMap<>();
     private final Set<String> pendingMacPeers = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private final Map<String, String> macToNodeId = new ConcurrentHashMap<>();
     private final Map<String, String> nodeIdToMac = new ConcurrentHashMap<>();
+    private volatile long lastTxTimestampMs = 0L;
+    private volatile long lastRxTimestampMs = 0L;
+    private volatile String lastTxStatus = "IDLE";
+    private volatile String lastConnectError = "";
 
     private final AtomicInteger rollingPacketId = new AtomicInteger(0);
 
@@ -1424,21 +1429,8 @@ public class NeerNetraNativeMeshManager {
                 peripheralMtus.put(addr, 23);
                 peripheralReady.put(addr, false);
 
-                // Probe BLE 5.0 LE Coded PHY (Long Range S=8) when supported; auto-falls back to 1M PHY if peer/OEM declines
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isLeCodedPhySupported()) {
-                    try {
-                        gatt.setPreferredPhy(
-                            BluetoothDevice.PHY_LE_CODED_MASK,
-                            BluetoothDevice.PHY_LE_CODED_MASK,
-                            BluetoothDevice.PHY_OPTION_S8
-                        );
-                        Log.i(TAG, "Requested BLE 5.0 LE Coded PHY (S=8 long-range) on " + addr);
-                    } catch (Throwable phyErr) {
-                        Log.d(TAG, "LE Coded PHY request ignored on " + addr + ": " + phyErr.getMessage());
-                    }
-                }
-
-                // Request MTU 512, with 1500ms fallback to discoverServices if OEM ignores callback
+                // Request MTU 512 first; defer optional LE Coded PHY upgrade until AFTER services & CCCD settle
+                // (calling setPreferredPhy immediately on STATE_CONNECTED stalls/disconnects some Android 14-16 OEM stacks!)
                 Runnable fallbackDiscover = () -> {
                     pendingMtuFallbacks.remove(addr);
                     try {
@@ -1454,14 +1446,23 @@ public class NeerNetraNativeMeshManager {
                     if (!requested) {
                         mainHandler.removeCallbacks(fallbackDiscover);
                         pendingMtuFallbacks.remove(addr);
-                        gatt.discoverServices();
+                        mainHandler.postDelayed(() -> {
+                            try {
+                                if (connectedPeripherals.get(addr) == gatt) gatt.discoverServices();
+                            } catch (Exception ignored) {}
+                        }, 200L);
                     }
                 } catch (Exception e) {
                     mainHandler.removeCallbacks(fallbackDiscover);
                     pendingMtuFallbacks.remove(addr);
-                    try { gatt.discoverServices(); } catch (Exception ignored) {}
+                    mainHandler.postDelayed(() -> {
+                        try {
+                            if (connectedPeripherals.get(addr) == gatt) gatt.discoverServices();
+                        } catch (Exception ignored) {}
+                    }, 200L);
                 }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
+                lastConnectError = "addr=" + addr + " status=" + status + " state=" + newState;
                 Log.i(TAG, "Native Central disconnected " + addr + " (status=" + status + ", state=" + newState + ")");
                 cleanupPeripheralLink(addr, gatt);
                 if (status != BluetoothGatt.GATT_SUCCESS) {
@@ -1478,18 +1479,25 @@ public class NeerNetraNativeMeshManager {
             int actualMtu = (status == BluetoothGatt.GATT_SUCCESS && mtu >= 23) ? mtu : 23;
             peripheralMtus.put(addr, actualMtu);
             Log.i(TAG, "Peripheral " + addr + " actual negotiated MTU=" + actualMtu + " (status=" + status + ")");
-            try { gatt.discoverServices(); } catch (Exception ignored) {}
+            // Short 200ms settle delay improves discoverServices reliability on Android 14-16 chipsets
+            mainHandler.postDelayed(() -> {
+                try {
+                    if (connectedPeripherals.get(addr) == gatt) gatt.discoverServices();
+                } catch (Exception ignored) {}
+            }, 200L);
         }
 
         @Override
         public void onServicesDiscovered(BluetoothGatt gatt, int status) {
             String addr = gatt.getDevice().getAddress();
             if (status != BluetoothGatt.GATT_SUCCESS) {
+                lastConnectError = "discoverServices status=" + status + " addr=" + addr;
                 Log.w(TAG, "discoverServices failed for " + addr + " status=" + status);
                 return;
             }
             BluetoothGattService svc = gatt.getService(NEERNETRA_SERVICE_UUID);
             if (svc == null) {
+                lastConnectError = "serviceMissing addr=" + addr;
                 Log.w(TAG, "NeerNetra service missing on " + addr);
                 cleanupPeripheralLink(addr, gatt);
                 scheduleConnectBackoff(addr);
@@ -1498,6 +1506,7 @@ public class NeerNetraNativeMeshManager {
             BluetoothGattCharacteristic writeChar = svc.getCharacteristic(WRITE_CHAR_UUID);
             BluetoothGattCharacteristic notifyChar = svc.getCharacteristic(NOTIFY_CHAR_UUID);
             if (writeChar == null) {
+                lastConnectError = "writeCharMissing addr=" + addr;
                 cleanupPeripheralLink(addr, gatt);
                 return;
             }
@@ -1508,25 +1517,47 @@ public class NeerNetraNativeMeshManager {
                     gatt.setCharacteristicNotification(notifyChar, true);
                     BluetoothGattDescriptor cccd = notifyChar.getDescriptor(CLIENT_CONFIG_UUID);
                     if (cccd != null) {
+                        // Safety timer: if OEM Android 16 swallows onDescriptorWrite, STILL mark peripheral ready so TX works!
+                        Runnable oldCccdFb = pendingCccdFallbacks.remove(addr);
+                        if (oldCccdFb != null) mainHandler.removeCallbacks(oldCccdFb);
+                        Runnable cccdFallback = () -> {
+                            pendingCccdFallbacks.remove(addr);
+                            if (connectedPeripherals.get(addr) == gatt && !Boolean.TRUE.equals(peripheralReady.get(addr))) {
+                                Log.w(TAG, "CCCD callback timeout on " + addr + " — marking peripheral ready for TX anyway!");
+                                markPeripheralReadyAndGreet(addr);
+                            }
+                        };
+                        pendingCccdFallbacks.put(addr, cccdFallback);
+                        mainHandler.postDelayed(cccdFallback, 1500L);
+
+                        boolean writeQueued;
                         if (Build.VERSION.SDK_INT >= 33) {
-                            gatt.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
+                            writeQueued = gatt.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == BluetoothStatusCodes.SUCCESS;
                         } else {
                             cccd.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
-                            gatt.writeDescriptor(cccd);
+                            writeQueued = gatt.writeDescriptor(cccd);
                         }
-                        return;
+                        if (writeQueued) {
+                            return;
+                        }
+                        // If writeDescriptor failed synchronously, cancel timer & mark ready immediately!
+                        mainHandler.removeCallbacks(cccdFallback);
+                        pendingCccdFallbacks.remove(addr);
+                        Log.w(TAG, "writeDescriptor returned non-success on " + addr + " — falling back to immediate TX ready");
                     }
                 } catch (Exception e) {
                     Log.w(TAG, "CCCD subscribe error for " + addr + ": " + e.getMessage());
                 }
             }
-            // Fallback if no CCCD descriptor present
+            // Fallback if no CCCD descriptor present or writeDescriptor failed
             markPeripheralReadyAndGreet(addr);
         }
 
         @Override
         public void onDescriptorWrite(BluetoothGatt gatt, BluetoothGattDescriptor descriptor, int status) {
             String addr = gatt.getDevice().getAddress();
+            Runnable cccdFb = pendingCccdFallbacks.remove(addr);
+            if (cccdFb != null) mainHandler.removeCallbacks(cccdFb);
             Log.i(TAG, "Subscribed to notifications on " + addr + " status=" + status);
             markPeripheralReadyAndGreet(addr);
         }
@@ -1584,6 +1615,8 @@ public class NeerNetraNativeMeshManager {
     private void cleanupPeripheralLink(String addr, BluetoothGatt gatt) {
         Runnable fb = pendingMtuFallbacks.remove(addr);
         if (fb != null) mainHandler.removeCallbacks(fb);
+        Runnable cccdFb = pendingCccdFallbacks.remove(addr);
+        if (cccdFb != null) mainHandler.removeCallbacks(cccdFb);
         Runnable wd = peripheralWriteWatchdogs.remove(addr);
         if (wd != null) mainHandler.removeCallbacks(wd);
         peripheralWriteTimeoutCounts.remove(addr);
@@ -1644,15 +1677,58 @@ public class NeerNetraNativeMeshManager {
 
             peripheralWriting.put(addr, true);
             boolean sent = false;
+            int props = writeChar.getProperties();
+            boolean preferNoResp = (props & BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0;
+            int writeType = preferNoResp
+                ? BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                : BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT;
             try {
                 if (Build.VERSION.SDK_INT >= 33) {
-                    sent = gatt.writeCharacteristic(writeChar, chunk, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothStatusCodes.SUCCESS;
+                    int rc = gatt.writeCharacteristic(writeChar, chunk, writeType);
+                    sent = (rc == BluetoothStatusCodes.SUCCESS);
+                    // Fallback to alternate write type if OEM rejects primary mode
+                    if (!sent) {
+                        int altType = preferNoResp
+                            ? BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                            : BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE;
+                        rc = gatt.writeCharacteristic(writeChar, chunk, altType);
+                        sent = (rc == BluetoothStatusCodes.SUCCESS);
+                    }
                 } else {
-                    writeChar.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
+                    writeChar.setWriteType(writeType);
                     writeChar.setValue(chunk);
                     sent = gatt.writeCharacteristic(writeChar);
+                    if (!sent) {
+                        int altType = preferNoResp
+                            ? BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                            : BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE;
+                        writeChar.setWriteType(altType);
+                        writeChar.setValue(chunk);
+                        sent = gatt.writeCharacteristic(writeChar);
+                    }
+                }
+                if (sent) {
+                    lastTxTimestampMs = System.currentTimeMillis();
+                    lastTxStatus = "OK_BLE_" + (preferNoResp ? "NR" : "RESP");
+                    peripheralWriteTimeoutCounts.remove(addr);
+                } else {
+                    int retries = peripheralWriteTimeoutCounts.getOrDefault(addr + ":rc", 0) + 1;
+                    lastTxStatus = "RETRY_BLE_" + retries;
+                    if (retries <= 3) {
+                        peripheralWriteTimeoutCounts.put(addr + ":rc", retries);
+                        // Preserve chunk at front of queue (avoid permanent drop on Android 13-16 BUSY!)
+                        Queue<byte[]> requeue = new ConcurrentLinkedQueue<>();
+                        requeue.add(chunk);
+                        requeue.addAll(queue);
+                        queue.clear();
+                        queue.addAll(requeue);
+                    } else {
+                        peripheralWriteTimeoutCounts.remove(addr + ":rc");
+                        lastTxStatus = "FAIL_BLE_WRITE";
+                    }
                 }
             } catch (Exception e) {
+                lastTxStatus = "ERR:" + e.getMessage();
                 Log.w(TAG, "writeCharacteristic error to " + addr + ": " + e.getMessage());
             }
 
@@ -1883,10 +1959,57 @@ public class NeerNetraNativeMeshManager {
 
         // 3. Store-and-Forward Outbox (15 min / 50 pkts) for undelivered CHAT / CALL_REQ when offline/no links
         if (bleSent == 0 && wifiSent == 0 && (pktType == PKT_CHAT || pktType == PKT_CALL_REQ)) {
-            enqueueOutbox(msgId, destId, pktType, data);
+            // Also force-kick any connected peripheral whose writeChar exists even if CCCD callback was delayed
+            for (Map.Entry<String, BluetoothGattCharacteristic> entry : peripheralWriteChars.entrySet()) {
+                String pAddr = entry.getKey();
+                if (entry.getValue() != null && connectedPeripherals.containsKey(pAddr) && !Boolean.TRUE.equals(peripheralReady.get(pAddr))) {
+                    markPeripheralReadyAndGreet(pAddr);
+                    enqueuePeripheralWrite(pAddr, data);
+                    bleSent++;
+                }
+            }
+            if (bleSent == 0) {
+                enqueueOutbox(msgId, destId, pktType, data);
+            }
+        }
+        if (bleSent > 0) {
+            lastTxTimestampMs = System.currentTimeMillis();
         }
 
         return bleSent + wifiSent;
+    }
+
+    /** Send PKT_CALL_ACCEPT / PKT_CALL_DECLINE / PKT_CALL_END natively in 0ms (even if JS is asleep). */
+    public void sendCallSignalNative(String targetId, int pktType, String callId) {
+        try {
+            String myNodeId = getOrCreateLocalNodeId(appContext);
+            String myNodeName = getLocalNodeName(appContext, myNodeId);
+            String dest = (targetId != null && !targetId.trim().isEmpty()) ? targetId.trim() : "GROUP_CALL";
+            JSONObject p = new JSONObject();
+            p.put("responderId", myNodeId);
+            p.put("responderName", myNodeName);
+            p.put("targetId", dest);
+            p.put("targetNodeId", dest);
+            if (callId != null && !callId.isEmpty()) p.put("callId", callId);
+            p.put("status", pktType == PKT_CALL_ACCEPT ? "ACCEPTED" : (pktType == PKT_CALL_DECLINE ? "DECLINED" : "ENDED"));
+            p.put("timestamp", System.currentTimeMillis());
+
+            JSONObject env = new JSONObject();
+            env.put("t", pktType);
+            env.put("type", pktType == PKT_CALL_ACCEPT ? "CALL_ACCEPT" : (pktType == PKT_CALL_DECLINE ? "CALL_DECLINE" : "CALL_END"));
+            env.put("m", "csig_" + System.currentTimeMillis() + "_" + idSuffix(myNodeId));
+            env.put("s", myNodeId);
+            env.put("sn", myNodeName);
+            env.put("d", dest);
+            if (callId != null && !callId.isEmpty()) env.put("call_id", callId);
+            env.put("ttl", CALL_TTL);
+            env.put("p", p.toString());
+
+            sendBytesToAllTransports(env.toString().getBytes(StandardCharsets.UTF_8), null, dest);
+            Log.i(TAG, "Native call signal sent: type=" + pktType + " dest=" + dest);
+        } catch (Exception e) {
+            Log.w(TAG, "sendCallSignalNative error: " + e.getMessage());
+        }
     }
 
     private String resolveDirectBleMac(String targetId) {
@@ -2519,6 +2642,7 @@ public class NeerNetraNativeMeshManager {
             }
 
             // Update transport -> canonical nodeId map
+            lastRxTimestampMs = now;
             boolean isBleSource = fromTransportOrDevice != null && !fromTransportOrDevice.startsWith("wifi:") && !fromTransportOrDevice.startsWith("wifi_aware");
             if (isBleSource && !senderId.isEmpty() && !isRawMacAddress(senderId) && (existingPath == null || existingPath.length() == 0)) {
                 macToNodeId.put(fromTransportOrDevice, senderId);
@@ -4027,10 +4151,10 @@ public class NeerNetraNativeMeshManager {
                     if (!bases.contains(norm)) bases.add(norm);
                 }
                 String[] defaults = new String[]{
-                    "http://192.168.31.205:3000",
-                    "http://127.0.0.1:3000",
+                    "https://data-sih-three.vercel.app",
                     "https://data-sih.vercel.app",
-                    "https://data-sih-three.vercel.app"
+                    "http://192.168.31.205:3000",
+                    "http://127.0.0.1:3000"
                 };
                 for (String d : defaults) {
                     if (!bases.contains(d)) bases.add(d);
@@ -4275,6 +4399,22 @@ public class NeerNetraNativeMeshManager {
         m.putInt("bucketCount", DTN_BUCKET_COUNT);
         m.putDouble("trickleIntervalMs", dtnTrickleIntervalMs);
         m.putInt("trickleSuppressedCount", dtnTrickleSuppressedCount.get());
+        int readyPeriphs = 0;
+        for (Boolean ok : peripheralReady.values()) {
+            if (Boolean.TRUE.equals(ok)) readyPeriphs++;
+        }
+        int centralsCount;
+        synchronized (connectedCentrals) {
+            centralsCount = connectedCentrals.size();
+        }
+        m.putInt("connectedCentrals", centralsCount);
+        m.putInt("connectedPeripherals", connectedPeripherals.size());
+        m.putInt("readyPeripherals", readyPeriphs);
+        m.putString("lastTxStatus", lastTxStatus != null ? lastTxStatus : "IDLE");
+        m.putString("lastConnectError", lastConnectError != null ? lastConnectError : "");
+        m.putDouble("lastTxTimestampMs", lastTxTimestampMs);
+        m.putDouble("lastRxTimestampMs", lastRxTimestampMs);
+        m.putString("localNodeId", getOrCreateLocalNodeId(appContext));
         m.putInt("managedSuppressedCount", managedSuppressedCount.get());
         m.putArray("entries", entriesArr);
         return m;

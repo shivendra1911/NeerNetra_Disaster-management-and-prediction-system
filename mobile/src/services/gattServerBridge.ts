@@ -761,6 +761,14 @@ export interface DtnCacheStatus {
   trickleIntervalMs?: number;
   trickleSuppressedCount?: number;
   managedSuppressedCount?: number;
+  connectedCentrals?: number;
+  connectedPeripherals?: number;
+  readyPeripherals?: number;
+  lastTxStatus?: string;
+  lastConnectError?: string;
+  lastTxTimestampMs?: number;
+  lastRxTimestampMs?: number;
+  localNodeId?: string;
   entries: DtnCacheEntry[];
 }
 

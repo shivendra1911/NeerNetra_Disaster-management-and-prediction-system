@@ -190,12 +190,12 @@ export const BluetoothWalkieTalkie: React.FC<BluetoothWalkieTalkieProps> = ({
       {/* Header */}
       <View style={styles.header}>
         <View style={styles.headerTitleRow}>
-          <Radio size={20} color="#60a5fa" />
-          <Text style={styles.headerTitle}>DUAL-RADIO WALKIE-TALKIE (BLE + WI-FI DIRECT)</Text>
+          <Radio size={18} color="#2563eb" />
+          <Text style={styles.headerTitle} numberOfLines={2}>DUAL-RADIO WALKIE-TALKIE</Text>
         </View>
         <View style={styles.offlineTag}>
-          <WifiOff size={12} color="#fbbf24" />
-          <Text style={styles.offlineTagText}>No Cellular Needed</Text>
+          <WifiOff size={11} color="#d97706" />
+          <Text style={styles.offlineTagText} numberOfLines={1}>Off-Grid</Text>
         </View>
       </View>
 
@@ -207,8 +207,8 @@ export const BluetoothWalkieTalkie: React.FC<BluetoothWalkieTalkieProps> = ({
           activeOpacity={0.8}
         >
           <Wifi size={13} color={selectedRadio === 'wifi' ? '#ffffff' : '#059669'} />
-          <Text style={[styles.radioTabText, selectedRadio === 'wifi' && styles.radioTabTextActive]}>
-            📶 Wi-Fi Direct (250m)
+          <Text style={[styles.radioTabText, selectedRadio === 'wifi' && styles.radioTabTextActive]} numberOfLines={1}>
+            Wi-Fi (250m)
           </Text>
         </TouchableOpacity>
 
@@ -218,8 +218,8 @@ export const BluetoothWalkieTalkie: React.FC<BluetoothWalkieTalkieProps> = ({
           activeOpacity={0.8}
         >
           <Bluetooth size={13} color={selectedRadio === 'ble' ? '#ffffff' : '#2563eb'} />
-          <Text style={[styles.radioTabText, selectedRadio === 'ble' && styles.radioTabTextActive]}>
-            🔵 Bluetooth BLE (50m)
+          <Text style={[styles.radioTabText, selectedRadio === 'ble' && styles.radioTabTextActive]} numberOfLines={1}>
+            BLE (50m)
           </Text>
         </TouchableOpacity>
       </View>
@@ -311,15 +311,11 @@ export const BluetoothWalkieTalkie: React.FC<BluetoothWalkieTalkieProps> = ({
         <Text style={styles.subTitle}>
           Nearby Mesh Nodes ({displayPeers.length} Active • {selectedRadio === 'wifi' ? 'Wi-Fi 250m' : 'BLE 50m'}):
         </Text>
-        <FlatList
-          data={displayPeers}
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          keyExtractor={(item) => item.id}
-          ListEmptyComponent={
+        <View style={styles.peersListColumn}>
+          {displayPeers.length === 0 ? (
             <View style={styles.emptyPeersBox}>
-              <Radio size={16} color="#60a5fa" />
-              <View>
+              <Radio size={16} color="#2563eb" />
+              <View style={{ flex: 1 }}>
                 <Text style={styles.emptyPeersText}>
                   {selectedRadio === 'wifi'
                     ? 'Scanning for Wi-Fi Direct & Mesh peers (250m)...'
@@ -330,9 +326,10 @@ export const BluetoothWalkieTalkie: React.FC<BluetoothWalkieTalkieProps> = ({
                 </Text>
               </View>
             </View>
-          }
-          renderItem={({ item }) => (
+          ) : (
+            displayPeers.map((item) => (
               <View
+                key={item.id}
                 style={[
                   styles.peerCard,
                   isCalling && activePeerName === item.name && styles.peerCardActive,
@@ -341,13 +338,16 @@ export const BluetoothWalkieTalkie: React.FC<BluetoothWalkieTalkieProps> = ({
                 <View style={styles.peerCardTop}>
                   <View style={[styles.peerIconCircle, selectedRadio === 'wifi' && { borderColor: '#10b981' }]}>
                     {selectedRadio === 'wifi' ? (
-                      <Wifi size={13} color="#059669" />
+                      <Wifi size={14} color="#059669" />
                     ) : (
-                      <Mic size={14} color="#60a5fa" />
+                      <Bluetooth size={14} color="#2563eb" />
                     )}
                   </View>
-                  <View style={{ flex: 1, minWidth: 120 }}>
-                    <Text style={styles.peerName} numberOfLines={1}>{item.name}</Text>
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                      <Text style={styles.peerName} numberOfLines={1}>{item.name}</Text>
+                      <Text style={styles.peerDist}>{item.signalStrength} dBm</Text>
+                    </View>
                     <View style={[
                       styles.peerHopBadge,
                       {
@@ -366,7 +366,7 @@ export const BluetoothWalkieTalkie: React.FC<BluetoothWalkieTalkieProps> = ({
                             ? '#475569'
                             : (!item.hopCount || item.hopCount <= 1) ? '#047857' : item.hopCount === 2 ? '#a16207' : '#1d4ed8',
                         }
-                      ]}>
+                      ]} numberOfLines={1}>
                         {(() => {
                           const hops = item.hopCount || 1;
                           const rawDist = item.distanceMeters && item.distanceMeters > 0
@@ -389,9 +389,6 @@ export const BluetoothWalkieTalkie: React.FC<BluetoothWalkieTalkieProps> = ({
                         })()}
                       </Text>
                     </View>
-                    <Text style={styles.peerDist}>
-                      {item.signalStrength} dBm
-                    </Text>
                   </View>
                 </View>
 
@@ -408,7 +405,7 @@ export const BluetoothWalkieTalkie: React.FC<BluetoothWalkieTalkieProps> = ({
                     }}
                     activeOpacity={0.8}
                   >
-                    <MessageSquare size={11} color="#0f172a" />
+                    <MessageSquare size={12} color="#0f172a" />
                     <Text style={styles.peerChatBtnText}>Chat</Text>
                   </TouchableOpacity>
 
@@ -424,20 +421,21 @@ export const BluetoothWalkieTalkie: React.FC<BluetoothWalkieTalkieProps> = ({
                   >
                     {selectedRadio === 'wifi' ? (
                       <>
-                        <Wifi size={11} color="#ffffff" />
+                        <Wifi size={12} color="#ffffff" />
                         <Text style={styles.peerCallBtnText}>Wi-Fi Call</Text>
                       </>
                     ) : (
                       <>
-                        <Bluetooth size={11} color="#ffffff" />
+                        <Bluetooth size={12} color="#ffffff" />
                         <Text style={styles.peerCallBtnText}>BLE Call</Text>
                       </>
                     )}
                   </TouchableOpacity>
                 </View>
               </View>
-            )}
-          />
+            ))
+          )}
+        </View>
       </View>
 
       {/* Offline Mesh Messages Feed */}
@@ -521,18 +519,22 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: 8,
     marginBottom: 12,
   },
   headerTitleRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+    gap: 7,
+    flex: 1,
+    minWidth: 0,
   },
   headerTitle: {
     color: '#1C1F24',
     fontSize: 12,
     fontWeight: '900',
-    letterSpacing: 0.6,
+    letterSpacing: 0.4,
+    flexShrink: 1,
   },
   offlineTag: {
     flexDirection: 'row',
@@ -540,10 +542,11 @@ const styles = StyleSheet.create({
     gap: 4,
     backgroundColor: '#F1F3EE',
     paddingHorizontal: 8,
-    paddingVertical: 3,
+    paddingVertical: 4,
     borderRadius: 10,
     borderWidth: 1,
     borderColor: '#E0E4D8',
+    flexShrink: 0,
   },
   offlineTagText: {
     color: '#5A6570',
@@ -637,16 +640,18 @@ const styles = StyleSheet.create({
     textTransform: 'uppercase',
     letterSpacing: 0.4,
   },
+  peersListColumn: {
+    gap: 8,
+  },
   peerCard: {
     flexDirection: 'column',
     backgroundColor: '#F8F9F5',
     borderRadius: 14,
     paddingHorizontal: 12,
     paddingVertical: 10,
-    marginRight: 10,
+    width: '100%',
     borderWidth: 1,
     borderColor: '#E8EBE2',
-    minWidth: 160,
   },
   peerCardActive: {
     borderColor: '#10b981',
@@ -850,7 +855,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 6,
-    paddingVertical: 8,
+    paddingVertical: 9,
+    paddingHorizontal: 8,
     borderRadius: 12,
     backgroundColor: '#FFFFFF',
     borderWidth: 1,

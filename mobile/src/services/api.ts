@@ -19,8 +19,8 @@ export const getDeviceModelName = (): string => {
 
 // Candidate URLs for local debugging via Wi-Fi, USB (adb reverse), or Vercel cloud
 const CANDIDATE_URLS = [
-  'https://data-sih.vercel.app',
   'https://data-sih-three.vercel.app',
+  'https://data-sih.vercel.app',
   'http://192.168.31.205:3000',
   'http://127.0.0.1:3000',
   'http://localhost:3000',

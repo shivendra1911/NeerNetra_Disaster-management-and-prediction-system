@@ -187,10 +187,10 @@ export const ActiveCallHUD: React.FC<ActiveCallHUDProps> = ({ peer, onEndCall })
           activeOpacity={0.8}
         >
           <Mic size={20} color="#ffffff" />
-          <Text style={styles.pttText}>
+          <Text style={styles.pttText} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.78}>
             {isTransmitting
-              ? 'SPEAKING... RELEASE TO SEND'
-              : (isGroupCall ? 'HOLD TO TALK TO ALL NODES' : 'HOLD TO TALK (PTT)')}
+              ? 'SPEAKING... RELEASE'
+              : (isGroupCall ? 'HOLD TO TALK (ALL)' : 'HOLD TO TALK (PTT)')}
           </Text>
         </TouchableOpacity>
 

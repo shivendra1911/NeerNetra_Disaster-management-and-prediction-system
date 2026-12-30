@@ -378,14 +378,21 @@ const BLECallModal: React.FC<{
   visible: boolean;
   peers: MeshPeer[];
   isDisasterConfirmed?: boolean;
+  bleOnlyEnabled?: boolean;
   onInitiateCall?: (peer: any) => void;
   onInitiateGroupCall?: () => void;
   onClose: () => void;
-}> = ({ visible, peers, isDisasterConfirmed = false, onInitiateCall, onInitiateGroupCall, onClose }) => {
+}> = ({ visible, peers, isDisasterConfirmed = false, bleOnlyEnabled = false, onInitiateCall, onInitiateGroupCall, onClose }) => {
   const [phoneNumber, setPhoneNumber] = useState('');
-  const [mode, setMode] = useState<'wifi' | 'ble' | 'phone'>('wifi');
+  const [mode, setMode] = useState<'wifi' | 'ble' | 'phone'>(bleOnlyEnabled ? 'ble' : 'wifi');
   const [callingPeer, setCallingPeer] = useState<MeshPeer | null>(null);
   const [sectorCitizens, setSectorCitizens] = useState<NearbyCitizen[]>([]);
+
+  useEffect(() => {
+    if (visible && bleOnlyEnabled) {
+      setMode('ble');
+    }
+  }, [visible, bleOnlyEnabled]);
 
   useEffect(() => {
     fetchNearbyCitizens().then((list) => {
@@ -458,11 +465,12 @@ const BLECallModal: React.FC<{
                   onPress={() => setMode('wifi')}
                   activeOpacity={0.8}
                 >
-                  <Wifi size={13} color={mode === 'wifi' ? '#fff' : '#059669'} />
+                  <Wifi size={12} color={mode === 'wifi' ? '#fff' : '#059669'} />
                   <Text
                     style={[modalStyles.modeBtnText, mode === 'wifi' && { color: '#fff', fontWeight: '800' }]}
+                    numberOfLines={1}
                   >
-                    Wi-Fi Call (250m)
+                    Wi-Fi (250m)
                   </Text>
                 </TouchableOpacity>
 
@@ -471,11 +479,12 @@ const BLECallModal: React.FC<{
                   onPress={() => setMode('ble')}
                   activeOpacity={0.8}
                 >
-                  <Bluetooth size={13} color={mode === 'ble' ? '#fff' : '#2563eb'} />
+                  <Bluetooth size={12} color={mode === 'ble' ? '#fff' : '#2563eb'} />
                   <Text
                     style={[modalStyles.modeBtnText, mode === 'ble' && { color: '#fff', fontWeight: '800' }]}
+                    numberOfLines={1}
                   >
-                    BLE Call (50m)
+                    BLE (50m)
                   </Text>
                 </TouchableOpacity>
 
@@ -484,9 +493,10 @@ const BLECallModal: React.FC<{
                   onPress={() => setMode('phone')}
                   activeOpacity={0.8}
                 >
-                  <Phone size={13} color={mode === 'phone' ? '#fff' : '#64748b'} />
+                  <Phone size={12} color={mode === 'phone' ? '#fff' : '#64748b'} />
                   <Text
                     style={[modalStyles.modeBtnText, mode === 'phone' && { color: '#fff', fontWeight: '800' }]}
+                    numberOfLines={1}
                   >
                     Cellular
                   </Text>
@@ -820,8 +830,17 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
       setDtnStatus(st);
       setBleOnlyEnabled(Boolean(st.bleOnlyMode));
     });
+    const diagTimer = setInterval(() => {
+      getDtnCacheStatus().then((st) => {
+        if (st) {
+          setDtnStatus(st);
+          setBleOnlyEnabled(Boolean(st.bleOnlyMode));
+        }
+      }).catch(() => {});
+    }, 3000);
     return () => {
       unsubDtn();
+      clearInterval(diagTimer);
     };
   }, []);
 
@@ -935,19 +954,21 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
               <Bluetooth size={14} color="#3b82f6" />
               {!bleOnlyEnabled && <Wifi size={14} color="#10b981" />}
             </View>
-            <View>
-              <Text style={styles.radioBannerTitle}>
-                {bleOnlyEnabled ? 'BLE-Only Multi-Hop Mode Active' : 'Dual-Radio Long-Range Mesh Active'}
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <Text style={styles.radioBannerTitle} numberOfLines={1}>
+                {bleOnlyEnabled ? 'BLE-Only Multi-Hop' : 'Dual-Radio Mesh'}
               </Text>
-              <Text style={styles.radioBannerSub}>
+              <Text style={styles.radioBannerSub} numberOfLines={2}>
                 {bleOnlyEnabled
-                  ? `Wi-Fi disabled • Pure BT up to 32 hops • Managed Flood${dtnStatus?.leCodedPhySupported ? ' • LE Coded PHY' : ''}`
+                  ? `Wi-Fi off • Pure BT up to 32 hops • Managed Flood${dtnStatus?.leCodedPhySupported ? ' • LE Coded PHY' : ''}`
                   : 'BLE Discovery + Wi-Fi Direct / Aware P2P Socket'}
               </Text>
             </View>
           </View>
-          <View style={[styles.radioBannerBadge, bleOnlyEnabled && { backgroundColor: '#1d4ed8' }]}>
-            <Text style={styles.radioBannerBadgeText}>{bleOnlyEnabled ? 'Pure BLE' : '250m / hop'}</Text>
+          <View style={[styles.radioBannerBadge, bleOnlyEnabled && { backgroundColor: '#1d4ed8', borderColor: '#1d4ed8' }]}>
+            <Text style={[styles.radioBannerBadgeText, bleOnlyEnabled && { color: '#FFFFFF' }]}>
+              {bleOnlyEnabled ? 'Pure BLE' : '250m/hop'}
+            </Text>
           </View>
         </TouchableOpacity>
 
@@ -995,6 +1016,12 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
           {Boolean(dtnStatus?.bucketCount) && (
             <Text style={styles.dtnSubMetaText}>
               {dtnStatus?.bucketCount}-Bucket GZIP Sync • Trickle {Math.round((dtnStatus?.trickleIntervalMs ?? 6000) / 1000)}s • Suppressed {((dtnStatus?.managedSuppressedCount ?? 0) + (dtnStatus?.trickleSuppressedCount ?? 0))} storms
+            </Text>
+          )}
+          {Boolean(dtnStatus) && (
+            <Text style={[styles.dtnSubMetaText, { color: '#334155', marginBottom: 4 }]}>
+              BLE Links: {dtnStatus?.connectedCentrals ?? 0} in / {dtnStatus?.readyPeripherals ?? 0} of {dtnStatus?.connectedPeripherals ?? 0} out • TX: {dtnStatus?.lastTxStatus || 'IDLE'}
+              {dtnStatus?.lastConnectError ? ` • Err: ${dtnStatus.lastConnectError}` : ''}
             </Text>
           )}
           {Boolean(dtnStatus?.lastUploadAtMs && dtnStatus.lastUploadAtMs > 0) && (
@@ -1212,6 +1239,7 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
         visible={showCallModal}
         peers={livePeers}
         isDisasterConfirmed={isDisasterConfirmed}
+        bleOnlyEnabled={bleOnlyEnabled}
         onInitiateCall={onInitiateCall}
         onInitiateGroupCall={onInitiateGroupCall}
         onClose={() => setShowCallModal(false)}
@@ -1232,11 +1260,12 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: 10,
     backgroundColor: '#FFFFFF',
     marginHorizontal: 16,
     marginTop: 12,
     marginBottom: 4,
-    paddingHorizontal: 14,
+    paddingHorizontal: 12,
     paddingVertical: 10,
     borderRadius: 16,
     borderWidth: 1,
@@ -1252,6 +1281,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 10,
     flex: 1,
+    minWidth: 0,
   },
   radioIconsRow: {
     flexDirection: 'row',
@@ -1260,6 +1290,7 @@ const styles = StyleSheet.create({
     backgroundColor: '#F1F5F9',
     padding: 6,
     borderRadius: 10,
+    flexShrink: 0,
   },
   radioBannerTitle: {
     fontSize: 12,
@@ -1277,8 +1308,9 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: '#10B981',
     paddingHorizontal: 8,
-    paddingVertical: 3,
+    paddingVertical: 4,
     borderRadius: 8,
+    flexShrink: 0,
   },
   radioBannerBadgeText: {
     fontSize: 10,
@@ -1478,18 +1510,21 @@ const styles = StyleSheet.create({
   },
   actionRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     justifyContent: 'space-between',
     marginHorizontal: 16,
     marginTop: 8,
     marginBottom: 6,
-    gap: 10,
+    rowGap: 8,
+    columnGap: 8,
   },
   actionBtn: {
-    flex: 1,
+    width: '48.5%',
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     paddingVertical: 12,
+    paddingHorizontal: 10,
     borderRadius: 16,
     gap: 6,
     backgroundColor: '#FFFFFF',
@@ -1699,8 +1734,9 @@ const modalStyles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 5,
+    gap: 4,
     paddingVertical: 10,
+    paddingHorizontal: 6,
     borderRadius: 14,
     backgroundColor: '#FFFFFF',
     borderWidth: 1,
