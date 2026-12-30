@@ -733,6 +733,53 @@ export interface DtnCacheEntry {
   ack: boolean;
   isStaleGps?: boolean;
   path?: string[];
+  sigStatus?: 'VERIFIED' | 'SEALED' | 'LEGACY_UNSIGNED' | 'INVALID_SIG';
+  sealed?: boolean;
+  grid?: string;
+  pub?: string;
+  pow?: string;
+}
+
+export interface SilentLedgerEntry {
+  victimId: string;
+  victimName: string;
+  cause: 'BATTERY_DEAD' | 'LEFT_RANGE' | 'SUSPECT_SILENT' | 'SILENT_CLUSTER';
+  lat: number;
+  lng: number;
+  lastBat: number;
+  lastRssiDbm: number;
+  rssiSlope: number;
+  phi: number;
+  lastSeenMs: number;
+  detectedMs: number;
+  shockCorroborated: boolean;
+  simulated: boolean;
+  uploaded: boolean;
+  witnessCount: number;
+}
+
+export interface SilentLedgerStatus {
+  trackingCount: number;
+  silentCount: number;
+  suspectCount: number;
+  clusterCount: number;
+  batteryDeadCount: number;
+  leftRangeCount: number;
+  selfIsolated: boolean;
+  shockCorroborated: boolean;
+  lastEvalMs: number;
+  cryptoFp10: string;
+  cryptoReady: boolean;
+  error?: string;
+  entries: SilentLedgerEntry[];
+}
+
+export interface DeviceCryptoIdentity {
+  ready: boolean;
+  fp10: string;
+  pubSpkiB64: string;
+  powNonce: string;
+  algorithm: string;
 }
 
 export interface DtnCacheStatus {
@@ -881,6 +928,51 @@ export const subscribeToDtnCacheUpdates = (callback: (status: DtnCacheStatus) =>
     emitter = new NativeEventEmitter(NeerNetraGatt);
   }
   const sub = emitter.addListener('onDtnCacheUpdated', callback);
+  return () => sub.remove();
+};
+
+export const getSilentLedgerStatus = async (): Promise<SilentLedgerStatus | null> => {
+  if (Platform.OS !== 'android' || !NeerNetraGatt?.getSilentLedgerStatus) return null;
+  try {
+    return (await NeerNetraGatt.getSilentLedgerStatus()) as SilentLedgerStatus;
+  } catch {
+    return null;
+  }
+};
+
+export const simulateSilentCluster = async (count: number = 3): Promise<SilentLedgerStatus | null> => {
+  if (Platform.OS !== 'android' || !NeerNetraGatt?.simulateSilentCluster) return null;
+  try {
+    return (await NeerNetraGatt.simulateSilentCluster(count)) as SilentLedgerStatus;
+  } catch {
+    return null;
+  }
+};
+
+export const clearSilentLedger = async (): Promise<SilentLedgerStatus | null> => {
+  if (Platform.OS !== 'android' || !NeerNetraGatt?.clearSilentLedger) return null;
+  try {
+    return (await NeerNetraGatt.clearSilentLedger()) as SilentLedgerStatus;
+  } catch {
+    return null;
+  }
+};
+
+export const getDeviceCryptoIdentity = async (): Promise<DeviceCryptoIdentity | null> => {
+  if (Platform.OS !== 'android' || !NeerNetraGatt?.getDeviceCryptoIdentity) return null;
+  try {
+    return (await NeerNetraGatt.getDeviceCryptoIdentity()) as DeviceCryptoIdentity;
+  } catch {
+    return null;
+  }
+};
+
+export const subscribeToSilentLedgerUpdates = (callback: (status: SilentLedgerStatus) => void) => {
+  if (Platform.OS !== 'android' || !NeerNetraGatt) return () => {};
+  if (!emitter) {
+    emitter = new NativeEventEmitter(NeerNetraGatt);
+  }
+  const sub = emitter.addListener('onNativeSilentLedgerUpdated', callback);
   return () => sub.remove();
 };
 

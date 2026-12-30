@@ -140,6 +140,18 @@ public class NeerNetraNativeMeshManager {
     public static final int PKT_CACHE_DELTA = 16;
     public static final int PKT_CACHE_ACK = 17;
     public static final int PKT_CACHE_CLEAR = 18;
+    public static final int PKT_SILENT_WITNESS = 19;
+
+    // Hybrid Phi-Accrual + SWIM Gone-Silent constants
+    private static final double SILENT_PHI_LATE = 3.0;
+    private static final double SILENT_PHI_TRIGGER = 5.5; // ~28-35s after steady 7s gossip
+    private static final long SILENT_MIN_ELAPSED_MS = 25_000L; // floor prevents noisy BLE micro-drop false positives
+    private static final double SILENT_SIGMA_FLOOR_MS = 3_500.0;
+    private static final long SILENT_CLUSTER_WINDOW_MS = 15_000L;
+    private static final long SILENT_SHOCK_WINDOW_MS = 20_000L;
+    private static final double SILENT_CLUSTER_RADIUS_M = 100.0;
+    private static final int SILENT_BATTERY_DEAD_PCT = 8;
+    private static final int SILENT_HEALTHY_BAT_PCT = 15;
 
     public enum DtnState {
         NORMAL_OFF,
@@ -163,6 +175,15 @@ public class NeerNetraNativeMeshManager {
         public List<String> path = new ArrayList<>();
         public boolean ack;
         public boolean isStaleGps;
+        // Zero-Trust Security Fields (ECDSA P-256 + Sybil PoW + optional sealed non-SOS GPS envelope)
+        public String pub = "";
+        public String sig = "";
+        public String pow = "";
+        public String sigStatus = "LEGACY_UNSIGNED"; // "VERIFIED" | "LEGACY_UNSIGNED" | "INVALID_SIG"
+        public String epk = "";
+        public String iv = "";
+        public String ct = "";
+        public String grid = "";
 
         public JSONObject toJson() {
             JSONObject o = new JSONObject();
@@ -183,6 +204,14 @@ public class NeerNetraNativeMeshManager {
                 o.put("path", pa);
                 o.put("ack", ack);
                 if (isStaleGps) o.put("is_stale_gps", true);
+                if (pub != null && !pub.isEmpty()) o.put("pub", pub);
+                if (sig != null && !sig.isEmpty()) o.put("sig", sig);
+                if (pow != null && !pow.isEmpty()) o.put("pow", pow);
+                if (sigStatus != null && !sigStatus.isEmpty()) o.put("sig_status", sigStatus);
+                if (epk != null && !epk.isEmpty()) o.put("epk", epk);
+                if (iv != null && !iv.isEmpty()) o.put("iv", iv);
+                if (ct != null && !ct.isEmpty()) o.put("ct", ct);
+                if (grid != null && !grid.isEmpty()) o.put("grid", grid);
             } catch (Exception ignored) {}
             return o;
         }
@@ -215,8 +244,51 @@ public class NeerNetraNativeMeshManager {
             }
             e.ack = o.optBoolean("ack", false);
             e.isStaleGps = o.optBoolean("is_stale_gps", false);
+            e.pub = o.optString("pub", "");
+            e.sig = o.optString("sig", "");
+            e.pow = o.optString("pow", "");
+            e.sigStatus = o.optString("sig_status", (e.pub.isEmpty() && e.sig.isEmpty()) ? "LEGACY_UNSIGNED" : "VERIFIED");
+            e.epk = o.optString("epk", "");
+            e.iv = o.optString("iv", "");
+            e.ct = o.optString("ct", "");
+            e.grid = o.optString("grid", "");
             return e;
         }
+    }
+
+    // Hybrid Phi-Accrual + SWIM Peer Health & Gone-Silent Ledger structures
+    private static class PeerHealth {
+        String peerId;
+        String name;
+        long lastSeenMs;
+        double lat;
+        double lng;
+        int lastBat = 85;
+        int lastRssiDbm = -70;
+        double rssiSlopeDb = 0.0;
+        final List<Long> intervalsMs = new ArrayList<>();
+        final List<Integer> rssiHistory = new ArrayList<>();
+        boolean wasAlive = true;
+        DtnCacheEntry lastSignedEntry;
+    }
+
+    public static class SilentLedgerEntry {
+        public String victimId;
+        public String victimName;
+        public String cause; // BATTERY_DEAD | LEFT_RANGE | SUSPECT_SILENT | SILENT_CLUSTER
+        public double lat;
+        public double lng;
+        public int lastBat;
+        public int lastRssiDbm;
+        public double rssiSlope;
+        public double phi;
+        public long lastSeenMs;
+        public long detectedMs;
+        public boolean shockCorroborated;
+        public boolean simulated;
+        public boolean uploaded;
+        public final Set<String> witnesses = Collections.newSetFromMap(new ConcurrentHashMap<>());
+        public JSONObject witnessClaimJson;
     }
 
     private static class OutboxEntry {
@@ -351,6 +423,21 @@ public class NeerNetraNativeMeshManager {
     private final Map<String, Map<String, SensorReportEntry>> collapseReportsBySector = new ConcurrentHashMap<>();
     private final Map<String, Long> lastQuorumTriggerByKey = new ConcurrentHashMap<>();
 
+    // Gone-Silent Survival Ledger State (Phi-Accrual + SWIM Witness)
+    private final Map<String, PeerHealth> peerHealthMap = new ConcurrentHashMap<>();
+    private final Map<String, SilentLedgerEntry> silentLedger = new ConcurrentHashMap<>();
+    private final ExecutorService survivalUploadExecutor = Executors.newSingleThreadExecutor();
+    private volatile long lastLocalShockMs = 0L;
+    private volatile long lastSilentEvalRunMs = 0L;
+    private volatile boolean selfIsolatedFlag = false;
+    private volatile JSONObject cachedSignedHbJson = null;
+    private volatile long cachedSignedHbAtMs = 0L;
+    private volatile double cachedSignedHbLat = 0.0;
+    private volatile double cachedSignedHbLng = 0.0;
+    private volatile int cachedSignedHbBat = -1;
+    private volatile String cachedSignedHbSt = "";
+    private final Set<String> recoveredPeersPendingSync = Collections.newSetFromMap(new ConcurrentHashMap<>());
+
     // Routing table
     public static class MeshRoute {
         public String peerId;
@@ -404,6 +491,22 @@ public class NeerNetraNativeMeshManager {
                 broadcastGossipBeacon();
             }
             mainHandler.postDelayed(this, 7000);
+        }
+    };
+
+    private final Runnable silentEvalRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (isRunning) {
+                try {
+                    if (!peerHealthMap.isEmpty() || !silentLedger.isEmpty()) {
+                        evaluateSilentPeers();
+                    }
+                } catch (Exception e) {
+                    Log.w(TAG, "[GoneSilent] eval error: " + e.getMessage());
+                }
+            }
+            mainHandler.postDelayed(this, 6_000L);
         }
     };
 
@@ -939,6 +1042,8 @@ public class NeerNetraNativeMeshManager {
                 mainHandler.postDelayed(maintenanceRunnable, 60_000L);
                 mainHandler.removeCallbacks(dtnDigestRunnable);
                 mainHandler.postDelayed(dtnDigestRunnable, 5000L);
+                mainHandler.removeCallbacks(silentEvalRunnable);
+                mainHandler.postDelayed(silentEvalRunnable, 8000L);
                 return true;
             }
 
@@ -997,6 +1102,8 @@ public class NeerNetraNativeMeshManager {
             mainHandler.postDelayed(maintenanceRunnable, 60_000L);
             mainHandler.removeCallbacks(dtnDigestRunnable);
             mainHandler.postDelayed(dtnDigestRunnable, 4000L);
+            mainHandler.removeCallbacks(silentEvalRunnable);
+            mainHandler.postDelayed(silentEvalRunnable, 8000L);
 
             isRunning = true;
             Log.i(TAG, "24/7 Dual-Role (Central+Peripheral) Native Mesh active! nodeId=" + myNodeId + " name=" + effectiveName + " leCodedPhy=" + isLeCodedPhySupported() + " bleOnly=" + bleOnlyMode);
@@ -2224,13 +2331,17 @@ public class NeerNetraNativeMeshManager {
             payload.put("id", myNodeId);
             payload.put("name", myNodeName);
             payload.put("hop_count", 1);
-            payload.put("battery", 85);
+            payload.put("battery", localBatteryPct > 0 ? localBatteryPct : 85);
             if (hasLocalGps) {
                 payload.put("lat", localLat);
                 payload.put("lng", localLng);
             }
             payload.put("isGossip", true);
             payload.put("isAck", true);
+            JSONObject hb = buildSignedHeartbeatJson(myNodeId, myNodeName, now);
+            if (hb != null) {
+                payload.put("signed_hb", hb);
+            }
 
             JSONArray neighborArray = new JSONArray();
             List<MeshRoute> eligible = new ArrayList<>();
@@ -2271,6 +2382,11 @@ public class NeerNetraNativeMeshManager {
                 n.put("battery", route.battery > 0 ? route.battery : 85);
                 String st = (now - route.lastSeen > 240_000L && !"SOS".equals(route.status)) ? "IDLE" : (route.status != null ? route.status : "SAFE");
                 n.put("status", st);
+                PeerHealth ph = peerHealthMap.get(route.peerId);
+                if (ph != null) {
+                    n.put("witness_ts", ph.lastSeenMs);
+                    n.put("rssi", ph.lastRssiDbm);
+                }
                 neighborArray.put(n);
             }
             payload.put("neighbors", neighborArray);
@@ -2537,6 +2653,7 @@ public class NeerNetraNativeMeshManager {
             case "CACHE_DELTA": return PKT_CACHE_DELTA;
             case "CACHE_ACK": return PKT_CACHE_ACK;
             case "CACHE_CLEAR": return PKT_CACHE_CLEAR;
+            case "SILENT_WITNESS": return PKT_SILENT_WITNESS;
             default: return -1;
         }
     }
@@ -2645,7 +2762,7 @@ public class NeerNetraNativeMeshManager {
                     if (fromTransportOrDevice != null && !fromTransportOrDevice.isEmpty()) {
                         relayHeardFromLinks.computeIfAbsent(msgId, k -> Collections.newSetFromMap(new ConcurrentHashMap<>())).add(fromTransportOrDevice);
                     }
-                    int kThreshold = (type == PKT_SOS || type == PKT_QUORUM_ALERT || type == PKT_CALL_REQ || type == PKT_CACHE_ACK || type == PKT_CACHE_CLEAR) ? 3 : MANAGED_FLOOD_K;
+                    int kThreshold = (type == PKT_SOS || type == PKT_QUORUM_ALERT || type == PKT_CALL_REQ || type == PKT_CACHE_ACK || type == PKT_CACHE_CLEAR || type == PKT_SILENT_WITNESS) ? 3 : MANAGED_FLOOD_K;
                     // Only suppress when we have dense surroundings (>= 4 active links); edge/bridge nodes always relay!
                     if (heard >= kThreshold && getConnectedLinkCount() >= 4) {
                         Runnable pending = pendingManagedRelays.remove(msgId);
@@ -2712,6 +2829,25 @@ public class NeerNetraNativeMeshManager {
                         dr.hopCount, dr.hopCount <= 1 ? 45 : dr.hopCount * 200,
                         isBleSource ? fromTransportOrDevice : null,
                         isBleSource ? "ble" : "wifi");
+
+                // Hybrid Phi-Accrual + SWIM: record direct contact & auto-recover any silent entry
+                if (type != PKT_SILENT_WITNESS) {
+                    int rxRssi = isBleSource && fromTransportOrDevice != null
+                        ? peerRssiByMac.getOrDefault(fromTransportOrDevice, -65)
+                        : -60;
+                    if (existingPath == null || existingPath.length() == 0) {
+                        recordPeerContact(senderId, dr.name, rxRssi, dr.lat, dr.lng, dr.battery > 0 ? dr.battery : 85, now);
+                    }
+                    if (payloadObj != null) {
+                        JSONObject hbObj = payloadObj.optJSONObject("signed_hb");
+                        if (hbObj != null) {
+                            recordSignedHeartbeatForPeer(senderId, hbObj);
+                        }
+                    }
+                    if (silentLedger.containsKey(senderId)) {
+                        recoverSilentPeer(senderId, type == PKT_SAFE ? "PKT_SAFE" : "PACKET_RX");
+                    }
+                }
             }
 
             // Ingest Bellman-Ford distance-vector gossip neighbors
@@ -2905,6 +3041,10 @@ public class NeerNetraNativeMeshManager {
                 routingTable.put(nId, rr);
                 persistRoutingTable();
                 emitPeerFound(nId, rr.name, -70 - (nHop * 5), nHop, nHop * 200, null, "mesh_relay");
+            }
+            long witnessTs = n.optLong("witness_ts", 0L);
+            if (witnessTs > 0L) {
+                applyPeerWitness(nId, senderId, witnessTs);
             }
         }
     }
@@ -3149,6 +3289,13 @@ public class NeerNetraNativeMeshManager {
             case PKT_CACHE_ACK: {
                 if (payloadObj != null) {
                     handleIncomingCacheAck(payloadObj);
+                }
+                break;
+            }
+
+            case PKT_SILENT_WITNESS: {
+                if (payloadObj != null) {
+                    handleIncomingSilentWitness(senderId, payloadObj);
                 }
                 break;
             }
@@ -3770,6 +3917,35 @@ public class NeerNetraNativeMeshManager {
         entry.ack = false;
         entry.isStaleGps = stale;
 
+        // Zero-Trust signing: sign original (realLa, realLn) with hardware-backed AndroidKeyStore ECDSA P-256
+        // For non-SOS entries with valid GPS, seal exact coords to Command Center key (relays only see ~500m grid).
+        try {
+            NeerNetraCrypto crypto = NeerNetraCrypto.getInstance(appContext);
+            if (crypto.isReady()) {
+                entry.pub = crypto.getPublicKeySpkiB64();
+                entry.pow = crypto.getPowNonce();
+                String canonical = NeerNetraCrypto.canonicalDtnMessage(
+                    entry.id, crypto.getPubFingerprint10(), entry.seq, entry.ts,
+                    entry.st, useLat, useLng, entry.bat, stale
+                );
+                entry.sig = crypto.signCanonical(canonical);
+                entry.sigStatus = (entry.sig != null && !entry.sig.isEmpty()) ? "VERIFIED" : "LEGACY_UNSIGNED";
+                if (!finalIsSos && (Math.abs(useLat) > 0.001 || Math.abs(useLng) > 0.001)) {
+                    JSONObject sealed = crypto.encryptSealedLocation(useLat, useLng, useAcc, myName);
+                    if (sealed != null) {
+                        entry.epk = sealed.optString("epk", "");
+                        entry.iv = sealed.optString("iv", "");
+                        entry.ct = sealed.optString("ct", "");
+                        entry.grid = sealed.optString("grid", "");
+                        entry.la = 0.0;
+                        entry.ln = 0.0;
+                    }
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "[Crypto] DTN sign/seal skipped: " + e.getMessage());
+        }
+
         dtnCache.put(myNodeId, entry);
         if (finalIsSos) activeSosIds.add(myNodeId);
         enforceDtnEvictionLimit();
@@ -3845,6 +4021,37 @@ public class NeerNetraNativeMeshManager {
         // Reject invalid lat/lng
         if (Double.isNaN(inc.la) || Double.isNaN(inc.ln) || Math.abs(inc.la) > 90.0 || Math.abs(inc.ln) > 180.0) return false;
 
+        // Zero-Trust Crypto Verification: ban abusive peers, verify ECDSA P-256 (or PoW+TOFU for sealed non-SOS envelopes)
+        boolean incIsSealed = inc.ct != null && !inc.ct.isEmpty() && inc.epk != null && !inc.epk.isEmpty() && inc.iv != null && !inc.iv.isEmpty();
+        try {
+            NeerNetraCrypto crypto = NeerNetraCrypto.getInstance(appContext);
+            if (crypto.isPeerBanned(fromPeerId) || crypto.isPeerBanned(inc.id)) {
+                Log.w(TAG, "[Crypto] Dropped DTN entry from banned peer " + fromPeerId + " / " + inc.id);
+                return false;
+            }
+            if (incIsSealed) {
+                int sr = crypto.verifySealedHeader(inc.id, inc.pub, inc.sig, inc.pow);
+                if (sr == -1) {
+                    crypto.recordBadSignature(fromPeerId);
+                    crypto.recordBadSignature(inc.id);
+                    Log.w(TAG, "[Crypto] Rejected invalid sealed DTN header from " + inc.id);
+                    return false;
+                }
+                inc.sigStatus = "SEALED";
+            } else {
+                int vr = crypto.verifyDtnEntry(inc.id, inc.pub, inc.sig, inc.pow, inc.seq, inc.ts, inc.st, inc.la, inc.ln, inc.bat, inc.isStaleGps);
+                if (vr == -1) {
+                    crypto.recordBadSignature(fromPeerId);
+                    crypto.recordBadSignature(inc.id);
+                    Log.w(TAG, "[Crypto] Rejected INVALID_SIG DTN entry from " + inc.id);
+                    return false;
+                }
+                inc.sigStatus = (vr == 1) ? "VERIFIED" : "LEGACY_UNSIGNED";
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "[Crypto] verify skipped: " + e.getMessage());
+        }
+
         boolean incIsSos = "SOS".equalsIgnoreCase(inc.st);
         String myNodeId = getOrCreateLocalNodeId(appContext);
 
@@ -3884,13 +4091,24 @@ public class NeerNetraNativeMeshManager {
         }
 
         // Never overwrite valid non-zero GPS with 0,0 or degraded indoor jump (>250m)
-        boolean incHasValidGps = (Math.abs(inc.la) > 0.001 || Math.abs(inc.ln) > 0.001);
-        boolean localHasValidGps = local != null && (Math.abs(local.la) > 0.001 || Math.abs(local.ln) > 0.001);
-        if (localHasValidGps && (!incHasValidGps || (inc.acc > 250.0 && local.acc <= 250.0))) {
-            inc.la = local.la;
-            inc.ln = local.ln;
-            inc.acc = local.acc;
-            inc.isStaleGps = true;
+        // Skip mixing plaintext local coords into sealed privacy-protected entries!
+        if (!incIsSealed) {
+            boolean incHasValidGps = (Math.abs(inc.la) > 0.001 || Math.abs(inc.ln) > 0.001);
+            boolean localHasValidGps = local != null && (Math.abs(local.la) > 0.001 || Math.abs(local.ln) > 0.001);
+            if (localHasValidGps && (!incHasValidGps || (inc.acc > 250.0 && local.acc <= 250.0))) {
+                inc.la = local.la;
+                inc.ln = local.ln;
+                inc.acc = local.acc;
+                inc.isStaleGps = true;
+            }
+        }
+
+        // Preserve signed victim entry on PeerHealth for Gone-Silent witness claims
+        if (!inc.id.equalsIgnoreCase(myNodeId) && inc.pub != null && !inc.pub.isEmpty() && inc.sig != null && !inc.sig.isEmpty()) {
+            PeerHealth ph = peerHealthMap.get(inc.id);
+            if (ph != null && (ph.lastSignedEntry == null || inc.seq >= ph.lastSignedEntry.seq)) {
+                ph.lastSignedEntry = inc;
+            }
         }
 
         // Relay metadata: never alter ts/la/ln — only increment hop & append own 4-char suffix
@@ -4399,6 +4617,7 @@ public class NeerNetraNativeMeshManager {
 
     public void flushDtnCacheNow() {
         refreshConnectivitySnapshot();
+        flushSilentClaimsNow();
         if (dtnUploadInFlight.getAndSet(true)) return;
         evaluateDtnState();
         dtnUploadExecutor.execute(() -> {
@@ -4647,10 +4866,728 @@ public class NeerNetraNativeMeshManager {
         }
     }
 
+    // ── Gone-Silent Survival Ledger (Hybrid Phi-Accrual + SWIM Witness) ──────
+
+    public void recordLocalShockTimestamp(long nowMs) {
+        this.lastLocalShockMs = nowMs > 0 ? nowMs : System.currentTimeMillis();
+        Log.i(TAG, "[GoneSilent] Recorded shock corroboration timestamp=" + this.lastLocalShockMs);
+        // Re-evaluate immediately if any healthy peer is already missing
+        if (!silentLedger.isEmpty()) {
+            mainHandler.post(this::evaluateSilentPeers);
+        }
+    }
+
+    private JSONObject buildSignedHeartbeatJson(String myNodeId, String myNodeName, long nowMs) {
+        try {
+            double useLat = hasLocalGps ? localLat : 0.0;
+            double useLng = hasLocalGps ? localLng : 0.0;
+            if (Math.abs(useLat) < 0.001 && Math.abs(useLng) < 0.001) {
+                if (tryRefreshOsLastKnownGps()) {
+                    useLat = localLat;
+                    useLng = localLng;
+                }
+            }
+            if (Math.abs(useLat) < 0.001 && Math.abs(useLng) < 0.001) return null;
+
+            String curSt = activeSosIds.contains(myNodeId) ? "SOS" : "SAFE";
+            boolean moved = cachedSignedHbJson == null
+                || !isWithinMeters(cachedSignedHbLat, cachedSignedHbLng, useLat, useLng, 20.0);
+            boolean batChanged = cachedSignedHbBat < 0 || Math.abs(localBatteryPct - cachedSignedHbBat) >= 5;
+            boolean stChanged = !curSt.equals(cachedSignedHbSt);
+            boolean expired = (nowMs - cachedSignedHbAtMs) >= 60_000L;
+
+            if (!moved && !batChanged && !stChanged && !expired && cachedSignedHbJson != null) {
+                return cachedSignedHbJson;
+            }
+
+            NeerNetraCrypto crypto = NeerNetraCrypto.getInstance(appContext);
+            if (!crypto.isReady()) return null;
+
+            int hbSeq = Math.max(localDtnSeq + 1, (int) ((nowMs / 1000L) & 0x7FFFFFFF));
+            long tsSec = nowMs / 1000L;
+            double useAcc = localGpsAcc > 0 ? localGpsAcc : 25.0;
+            String canonical = NeerNetraCrypto.canonicalDtnMessage(
+                myNodeId, crypto.getPubFingerprint10(), hbSeq, tsSec, curSt, useLat, useLng, localBatteryPct, false
+            );
+            String sig = crypto.signCanonical(canonical);
+            if (sig == null || sig.isEmpty()) return null;
+
+            JSONObject hb = new JSONObject();
+            hb.put("id", myNodeId);
+            hb.put("nm", myNodeName);
+            hb.put("acc", useAcc);
+            hb.put("ts", tsSec);
+            hb.put("seq", hbSeq);
+            hb.put("st", curSt);
+            hb.put("bat", localBatteryPct > 0 ? localBatteryPct : 85);
+            hb.put("pub", crypto.getPublicKeySpkiB64());
+            hb.put("sig", sig);
+            hb.put("pow", crypto.getPowNonce());
+            if ("SOS".equals(curSt)) {
+                hb.put("la", useLat);
+                hb.put("ln", useLng);
+                hb.put("sig_status", "VERIFIED");
+            } else {
+                JSONObject sealed = crypto.encryptSealedLocation(useLat, useLng, useAcc, myNodeName);
+                if (sealed != null) {
+                    hb.put("la", 0.0);
+                    hb.put("ln", 0.0);
+                    hb.put("epk", sealed.optString("epk", ""));
+                    hb.put("iv", sealed.optString("iv", ""));
+                    hb.put("ct", sealed.optString("ct", ""));
+                    hb.put("grid", sealed.optString("grid", ""));
+                    hb.put("sig_status", "SEALED");
+                } else {
+                    hb.put("la", useLat);
+                    hb.put("ln", useLng);
+                    hb.put("sig_status", "VERIFIED");
+                }
+            }
+
+            cachedSignedHbJson = hb;
+            cachedSignedHbAtMs = nowMs;
+            cachedSignedHbLat = useLat;
+            cachedSignedHbLng = useLng;
+            cachedSignedHbBat = localBatteryPct;
+            cachedSignedHbSt = curSt;
+            return hb;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private void recordSignedHeartbeatForPeer(String senderId, JSONObject hbObj) {
+        if (senderId == null || senderId.isEmpty() || hbObj == null) return;
+        DtnCacheEntry inc = DtnCacheEntry.fromJson(hbObj);
+        if (inc == null || !senderId.equalsIgnoreCase(inc.id)) return;
+        try {
+            NeerNetraCrypto crypto = NeerNetraCrypto.getInstance(appContext);
+            boolean isSealed = inc.ct != null && !inc.ct.isEmpty() && inc.epk != null && !inc.epk.isEmpty() && inc.iv != null && !inc.iv.isEmpty();
+            if (isSealed) {
+                if (crypto.verifySealedHeader(inc.id, inc.pub, inc.sig, inc.pow) == -1) return;
+                inc.sigStatus = "SEALED";
+            } else {
+                int vr = crypto.verifyDtnEntry(inc.id, inc.pub, inc.sig, inc.pow, inc.seq, inc.ts, inc.st, inc.la, inc.ln, inc.bat, inc.isStaleGps);
+                if (vr != 1) return;
+                inc.sigStatus = "VERIFIED";
+            }
+            PeerHealth ph = peerHealthMap.get(senderId);
+            if (ph != null) {
+                ph.lastSignedEntry = inc;
+                if (inc.bat > 0) ph.lastBat = inc.bat;
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void recordPeerContact(String peerId, String name, int rssi, double lat, double lng, int bat, long nowMs) {
+        if (peerId == null || peerId.isEmpty() || isRawMacAddress(peerId) || isTestOrSimulatedPeer(peerId, name)) return;
+        String myNodeId = getOrCreateLocalNodeId(appContext);
+        if (peerId.equalsIgnoreCase(myNodeId)) return;
+
+        PeerHealth ph = peerHealthMap.computeIfAbsent(peerId, k -> {
+            PeerHealth p = new PeerHealth();
+            p.peerId = peerId;
+            p.name = name != null && !name.isEmpty() ? name : ("Citizen [" + idSuffix(peerId) + "]");
+            p.lastSeenMs = nowMs;
+            return p;
+        });
+        synchronized (ph) {
+            long delta = nowMs - ph.lastSeenMs;
+            if (delta >= 1_500L && delta <= 120_000L) {
+                ph.intervalsMs.add(delta);
+                if (ph.intervalsMs.size() > 12) ph.intervalsMs.remove(0);
+            }
+            ph.lastSeenMs = nowMs;
+            if (name != null && !name.isEmpty()) ph.name = name;
+            if (Math.abs(lat) > 0.001 || Math.abs(lng) > 0.001) {
+                ph.lat = lat;
+                ph.lng = lng;
+            }
+            if (bat > 0 && bat <= 100) ph.lastBat = bat;
+            if (rssi < 0 && rssi > -120) {
+                ph.lastRssiDbm = rssi;
+                ph.rssiHistory.add(rssi);
+                if (ph.rssiHistory.size() > 5) ph.rssiHistory.remove(0);
+                ph.rssiSlopeDb = computeRssiSlope(ph.rssiHistory);
+            }
+            ph.wasAlive = true;
+        }
+        // Keep peerHealthMap bounded
+        if (peerHealthMap.size() > 250) {
+            String oldestKey = null;
+            long oldestTs = Long.MAX_VALUE;
+            for (PeerHealth cand : peerHealthMap.values()) {
+                if (cand.lastSeenMs < oldestTs) {
+                    oldestTs = cand.lastSeenMs;
+                    oldestKey = cand.peerId;
+                }
+            }
+            if (oldestKey != null) peerHealthMap.remove(oldestKey);
+        }
+    }
+
+    private void applyPeerWitness(String peerId, String witnessSenderId, long witnessTsMs) {
+        if (peerId == null || peerId.isEmpty() || witnessTsMs <= 0L) return;
+        long nowMs = System.currentTimeMillis();
+        // Reject future witness timestamps (> 30s skew) or very old ones (> 10m)
+        if (witnessTsMs > nowMs + 30_000L || nowMs - witnessTsMs > 600_000L) return;
+        PeerHealth ph = peerHealthMap.get(peerId);
+        if (ph == null) return;
+        synchronized (ph) {
+            if (witnessTsMs > ph.lastSeenMs) {
+                ph.lastSeenMs = witnessTsMs;
+                ph.wasAlive = true;
+                if (silentLedger.containsKey(peerId)) {
+                    recoverSilentPeer(peerId, "SWIM_WITNESS:" + idSuffix(witnessSenderId));
+                }
+            }
+        }
+    }
+
+    private void recoverSilentPeer(String peerId, String reason) {
+        if (peerId == null || peerId.isEmpty()) return;
+        SilentLedgerEntry removed = silentLedger.remove(peerId);
+        PeerHealth ph = peerHealthMap.get(peerId);
+        if (ph != null) ph.wasAlive = true;
+        if (removed != null) {
+            Log.i(TAG, "[GoneSilent] Peer recovered: " + peerId + " via " + reason);
+            recoveredPeersPendingSync.add(peerId);
+            emitSilentLedgerUpdated();
+            if (hasValidatedInternet && !removed.simulated) {
+                flushSilentRecoveriesNow(peerId);
+            }
+        }
+    }
+
+    private void flushSilentRecoveriesNow(String victimId) {
+        survivalUploadExecutor.execute(() -> {
+            String base = (lastWorkingGatewayUrl != null && !lastWorkingGatewayUrl.isEmpty())
+                ? lastWorkingGatewayUrl : "https://data-sih-three.vercel.app";
+            HttpURLConnection conn = null;
+            try {
+                JSONObject body = new JSONObject();
+                body.put("victim_id", victimId);
+                body.put("action", "RECOVERED");
+                body.put("resolved_by", getOrCreateLocalNodeId(appContext));
+                URL url = new URL(base + "/api/survival/resolve");
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("POST");
+                conn.setConnectTimeout(3000);
+                conn.setReadTimeout(4000);
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/json");
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+                    os.flush();
+                }
+                int code = conn.getResponseCode();
+                if (code >= 200 && code < 300) {
+                    recoveredPeersPendingSync.remove(victimId);
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        });
+    }
+
+    private static double computeRssiSlope(List<Integer> history) {
+        if (history == null || history.size() < 2) return 0.0;
+        int n = history.size();
+        double sumX = 0, sumY = 0, sumXY = 0, sumXX = 0;
+        for (int i = 0; i < n; i++) {
+            double x = i;
+            double y = history.get(i);
+            sumX += x;
+            sumY += y;
+            sumXY += x * y;
+            sumXX += x * x;
+        }
+        double denom = (n * sumXX) - (sumX * sumX);
+        if (Math.abs(denom) < 1e-6) return 0.0;
+        return ((n * sumXY) - (sumX * sumY)) / denom;
+    }
+
+    private static double computePhiAccrual(PeerHealth ph, long nowMs) {
+        long elapsed = Math.max(0L, nowMs - ph.lastSeenMs);
+        double mu = 7_000.0;
+        double sigma = SILENT_SIGMA_FLOOR_MS;
+        synchronized (ph) {
+            if (!ph.intervalsMs.isEmpty()) {
+                double sum = 0.0;
+                for (Long v : ph.intervalsMs) sum += v;
+                mu = Math.max(7_000.0, sum / ph.intervalsMs.size());
+                if (ph.intervalsMs.size() >= 2) {
+                    double var = 0.0;
+                    for (Long v : ph.intervalsMs) {
+                        double d = v - mu;
+                        var += d * d;
+                    }
+                    sigma = Math.max(SILENT_SIGMA_FLOOR_MS, Math.sqrt(var / ph.intervalsMs.size()));
+                }
+            }
+        }
+        // Numerically stable normal-tail approximation (Akka/Cassandra-style logistic CDF)
+        double z = (elapsed - mu) / sigma;
+        if (z <= -3.0) return 0.0;
+        double expTerm = Math.exp(-1.5976 * z - 0.070566 * z * z * z);
+        double pLater = 1.0 / (1.0 + Math.exp(1.5976 * z + 0.070566 * z * z * z));
+        if (Double.isNaN(pLater) || pLater <= 1e-12) return 12.0;
+        if (Double.isInfinite(expTerm) || pLater >= 1.0) return 0.0;
+        return Math.max(0.0, Math.min(12.0, -Math.log10(pLater)));
+    }
+
+    private synchronized void evaluateSilentPeers() {
+        long nowMs = System.currentTimeMillis();
+        lastSilentEvalRunMs = nowMs;
+
+        // Prune very stale simulated/resolved entries (> 2h)
+        silentLedger.entrySet().removeIf(en -> en.getValue() == null || (nowMs - en.getValue().detectedMs > 2 * 3_600_000L));
+
+        int prevAlive = 0;
+        int remainingAlive = 0;
+        List<PeerHealth> newlySilent = new ArrayList<>();
+        Map<String, Double> phiByPeer = new HashMap<>();
+
+        for (PeerHealth ph : peerHealthMap.values()) {
+            if (ph == null) continue;
+            if (nowMs - ph.lastSeenMs > 30 * 60_000L) continue;
+            if (ph.wasAlive) prevAlive++;
+            double phi = computePhiAccrual(ph, nowMs);
+            phiByPeer.put(ph.peerId, phi);
+            long elapsed = nowMs - ph.lastSeenMs;
+            if (elapsed >= SILENT_MIN_ELAPSED_MS && phi >= SILENT_PHI_TRIGGER) {
+                if (!silentLedger.containsKey(ph.peerId)) {
+                    newlySilent.add(ph);
+                }
+            } else if (phi < SILENT_PHI_LATE) {
+                remainingAlive++;
+            }
+        }
+
+        // SELF_ISOLATED Guard: if ALL >= 2 peers vanished simultaneously (our own BT/radio died), emit ZERO missing alerts!
+        if (remainingAlive == 0 && prevAlive >= 2 && newlySilent.size() == prevAlive) {
+            selfIsolatedFlag = true;
+            Log.i(TAG, "[GoneSilent] SELF_ISOLATED guard suppressed false alert (all " + prevAlive + " peers lost together)");
+            emitSilentLedgerUpdated();
+            return;
+        }
+        selfIsolatedFlag = false;
+
+        boolean changed = false;
+        String myNodeId = getOrCreateLocalNodeId(appContext);
+        boolean recentShock = lastLocalShockMs > 0L && (Math.abs(nowMs - lastLocalShockMs) <= SILENT_SHOCK_WINDOW_MS);
+
+        for (PeerHealth ph : newlySilent) {
+            double phi = phiByPeer.getOrDefault(ph.peerId, SILENT_PHI_TRIGGER);
+            String cause;
+            if (ph.lastBat > 0 && ph.lastBat <= SILENT_BATTERY_DEAD_PCT) {
+                cause = "BATTERY_DEAD";
+            } else if (ph.rssiSlopeDb <= -1.5 && ph.lastRssiDbm <= -88) {
+                cause = "LEFT_RANGE";
+            } else {
+                cause = "SUSPECT_SILENT";
+            }
+            SilentLedgerEntry se = new SilentLedgerEntry();
+            se.victimId = ph.peerId;
+            se.victimName = ph.name != null ? ph.name : ("Citizen [" + idSuffix(ph.peerId) + "]");
+            se.cause = cause;
+            se.lat = (Math.abs(ph.lat) > 0.001 || Math.abs(ph.lng) > 0.001) ? ph.lat : localLat;
+            se.lng = (Math.abs(ph.lat) > 0.001 || Math.abs(ph.lng) > 0.001) ? ph.lng : localLng;
+            se.lastBat = ph.lastBat;
+            se.lastRssiDbm = ph.lastRssiDbm;
+            se.rssiSlope = ph.rssiSlopeDb;
+            se.phi = phi;
+            se.lastSeenMs = ph.lastSeenMs;
+            se.detectedMs = nowMs;
+            se.shockCorroborated = recentShock && "SUSPECT_SILENT".equals(cause);
+            se.witnesses.add(myNodeId);
+            ph.wasAlive = false;
+
+            se.witnessClaimJson = buildSignedWitnessClaimJson(se, ph);
+            silentLedger.put(se.victimId, se);
+            changed = true;
+            Log.w(TAG, "[GoneSilent] Detected " + se.victimId + " cause=" + se.cause + " phi=" + String.format(Locale.US, "%.1f", phi) + " bat=" + se.lastBat + "%");
+        }
+
+        // Escalate healthy vanished peers within 15s & 100m -> SILENT_CLUSTER
+        List<SilentLedgerEntry> healthySilent = new ArrayList<>();
+        for (SilentLedgerEntry se : silentLedger.values()) {
+            if (se == null || "BATTERY_DEAD".equals(se.cause) || "LEFT_RANGE".equals(se.cause)) continue;
+            if (se.lastBat > SILENT_HEALTHY_BAT_PCT) healthySilent.add(se);
+        }
+        int totalN = Math.max(3, peerHealthMap.size() + 1);
+        int clusterThr = totalN <= 6 ? 2 : Math.max(3, (int) Math.ceil(totalN / 3.0));
+        for (SilentLedgerEntry se : healthySilent) {
+            int nearCount = 0;
+            for (SilentLedgerEntry other : healthySilent) {
+                if (Math.abs(se.detectedMs - other.detectedMs) <= SILENT_CLUSTER_WINDOW_MS
+                        && (Math.abs(se.lat) < 0.001 || Math.abs(other.lat) < 0.001
+                            || isWithinMeters(se.lat, se.lng, other.lat, other.lng, SILENT_CLUSTER_RADIUS_M))) {
+                    nearCount++;
+                }
+            }
+            if (nearCount >= clusterThr && !"SILENT_CLUSTER".equals(se.cause)) {
+                se.cause = "SILENT_CLUSTER";
+                if (recentShock) se.shockCorroborated = true;
+                PeerHealth ph = peerHealthMap.get(se.victimId);
+                if (ph != null && !se.simulated) {
+                    se.witnessClaimJson = buildSignedWitnessClaimJson(se, ph);
+                }
+                se.uploaded = false;
+                changed = true;
+            }
+        }
+
+        if (changed) {
+            for (SilentLedgerEntry se : silentLedger.values()) {
+                if (se != null && se.witnessClaimJson != null && !se.uploaded &&
+                        ("SUSPECT_SILENT".equals(se.cause) || "SILENT_CLUSTER".equals(se.cause))) {
+                    broadcastSilentWitnessClaim(se.witnessClaimJson);
+                }
+            }
+            emitSilentLedgerUpdated();
+            if (hasValidatedInternet) {
+                flushSilentClaimsNow();
+            }
+        }
+    }
+
+    private JSONObject buildSignedWitnessClaimJson(SilentLedgerEntry se, PeerHealth ph) {
+        if (se == null) return null;
+        try {
+            NeerNetraCrypto crypto = NeerNetraCrypto.getInstance(appContext);
+            if (!crypto.isReady()) return null;
+
+            JSONObject victimJson = null;
+            if (ph != null && ph.lastSignedEntry != null) {
+                victimJson = ph.lastSignedEntry.toJson();
+            }
+            if (victimJson == null) return null; // Never emit unsigned witness claims!
+
+            int vSeq = victimJson.optInt("seq", 1);
+            long vTsSec = victimJson.optLong("ts", se.lastSeenMs / 1000L);
+            if (vTsSec > 10_000_000_000L) vTsSec = vTsSec / 1000L;
+            long detectedSec = se.detectedMs / 1000L;
+            String myNodeId = getOrCreateLocalNodeId(appContext);
+
+            String canonical = NeerNetraCrypto.canonicalWitnessMessage(
+                myNodeId, se.victimId, vSeq, vTsSec, se.cause, se.phi,
+                se.lastBat, se.shockCorroborated, detectedSec
+            );
+            String wSig = crypto.signCanonical(canonical);
+            if (wSig == null || wSig.isEmpty()) return null;
+
+            JSONObject claim = new JSONObject();
+            claim.put("witness_id", myNodeId);
+            claim.put("witness_name", getLocalNodeName(appContext, myNodeId));
+            claim.put("witness_pub", crypto.getPublicKeySpkiB64());
+            claim.put("witness_pow", crypto.getPowNonce());
+            claim.put("witness_sig", wSig);
+            claim.put("victim_entry", victimJson);
+            claim.put("cause", se.cause);
+            claim.put("phi", Math.round(se.phi * 10.0) / 10.0);
+            claim.put("last_rssi_dbm", se.lastRssiDbm);
+            claim.put("rssi_slope", Math.round(se.rssiSlope * 100.0) / 100.0);
+            claim.put("last_bat", se.lastBat);
+            claim.put("shock_corroborated", se.shockCorroborated);
+            claim.put("detected_ts", detectedSec);
+            claim.put("simulated", se.simulated);
+            return claim;
+        } catch (Exception e) {
+            Log.w(TAG, "[GoneSilent] buildSignedWitnessClaimJson error: " + e.getMessage());
+            return null;
+        }
+    }
+
+    private void broadcastSilentWitnessClaim(JSONObject claim) {
+        if (claim == null) return;
+        try {
+            String myNodeId = getOrCreateLocalNodeId(appContext);
+            JSONObject env = new JSONObject();
+            env.put("t", PKT_SILENT_WITNESS);
+            env.put("type", "SILENT_WITNESS");
+            env.put("m", "sw_" + System.currentTimeMillis() + "_" + rollingDtnMsgSeq.incrementAndGet() + "_" + pathToken(myNodeId));
+            env.put("s", myNodeId);
+            env.put("sn", getLocalNodeName(appContext, myNodeId));
+            env.put("d", "BROADCAST");
+            env.put("ttl", 32);
+            env.put("p", claim.toString());
+            sendBytesToAllTransports(env.toString().getBytes(StandardCharsets.UTF_8), null, null);
+        } catch (Exception ignored) {}
+    }
+
+    private void handleIncomingSilentWitness(String senderId, JSONObject payloadObj) {
+        if (payloadObj == null) return;
+        try {
+            JSONObject vObj = payloadObj.optJSONObject("victim_entry");
+            String witnessId = payloadObj.optString("witness_id", senderId);
+            String witnessPub = payloadObj.optString("witness_pub", "");
+            String witnessSig = payloadObj.optString("witness_sig", "");
+            String witnessPow = payloadObj.optString("witness_pow", "");
+            if (vObj == null || witnessId.isEmpty() || witnessPub.isEmpty() || witnessSig.isEmpty()) return;
+
+            String victimId = vObj.optString("id", "").trim();
+            if (victimId.isEmpty() || victimId.equalsIgnoreCase(getOrCreateLocalNodeId(appContext))) return;
+            if (witnessId.equalsIgnoreCase(victimId)) return;
+
+            NeerNetraCrypto crypto = NeerNetraCrypto.getInstance(appContext);
+            if (crypto.isPeerBanned(witnessId)) return;
+
+            String cause = payloadObj.optString("cause", "SUSPECT_SILENT");
+            double phi = payloadObj.optDouble("phi", SILENT_PHI_TRIGGER);
+            int lastBat = payloadObj.optInt("last_bat", vObj.optInt("bat", 80));
+            boolean shock = payloadObj.optBoolean("shock_corroborated", false);
+            long detectedSec = payloadObj.optLong("detected_ts", System.currentTimeMillis() / 1000L);
+            int vSeq = vObj.optInt("seq", 1);
+            long vTsSec = vObj.optLong("ts", detectedSec);
+            if (vTsSec > 10_000_000_000L) vTsSec = vTsSec / 1000L;
+
+            if (witnessPow != null && !witnessPow.isEmpty() && !NeerNetraCrypto.verifySybilPow(witnessPub, witnessPow, 12)) {
+                crypto.recordBadSignature(witnessId);
+                return;
+            }
+            String wCanonical = NeerNetraCrypto.canonicalWitnessMessage(
+                witnessId, victimId, vSeq, vTsSec, cause, phi, lastBat, shock, detectedSec
+            );
+            if (!crypto.verifyEcdsa(witnessPub, wCanonical, witnessSig)) {
+                crypto.recordBadSignature(witnessId);
+                Log.w(TAG, "[GoneSilent] Rejected invalid witness signature from " + witnessId);
+                return;
+            }
+
+            SilentLedgerEntry se = silentLedger.get(victimId);
+            if (se == null) {
+                se = new SilentLedgerEntry();
+                se.victimId = victimId;
+                se.victimName = vObj.optString("nm", "Citizen [" + idSuffix(victimId) + "]");
+                se.cause = cause;
+                se.lat = vObj.optDouble("la", 0.0);
+                se.lng = vObj.optDouble("ln", 0.0);
+                se.lastBat = lastBat;
+                se.lastRssiDbm = payloadObj.optInt("last_rssi_dbm", -70);
+                se.rssiSlope = payloadObj.optDouble("rssi_slope", 0.0);
+                se.phi = phi;
+                se.lastSeenMs = vTsSec * 1000L;
+                se.detectedMs = detectedSec * 1000L;
+                se.shockCorroborated = shock;
+                se.simulated = payloadObj.optBoolean("simulated", false);
+                se.witnessClaimJson = payloadObj;
+                silentLedger.put(victimId, se);
+            } else {
+                if ("SILENT_CLUSTER".equals(cause)) se.cause = "SILENT_CLUSTER";
+                if (shock) se.shockCorroborated = true;
+            }
+            se.witnesses.add(witnessId);
+            emitSilentLedgerUpdated();
+            if (hasValidatedInternet && !se.uploaded) {
+                flushSilentClaimsNow();
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "[GoneSilent] handleIncomingSilentWitness error: " + e.getMessage());
+        }
+    }
+
+    public void flushSilentClaimsNow() {
+        survivalUploadExecutor.execute(() -> {
+            List<SilentLedgerEntry> pending = new ArrayList<>();
+            for (SilentLedgerEntry se : silentLedger.values()) {
+                if (se != null && !se.uploaded && se.witnessClaimJson != null &&
+                        ("SUSPECT_SILENT".equals(se.cause) || "SILENT_CLUSTER".equals(se.cause))) {
+                    pending.add(se);
+                }
+            }
+            if (pending.isEmpty()) return;
+
+            String base = (lastWorkingGatewayUrl != null && !lastWorkingGatewayUrl.isEmpty())
+                ? lastWorkingGatewayUrl : "https://data-sih-three.vercel.app";
+            for (SilentLedgerEntry se : pending) {
+                HttpURLConnection conn = null;
+                try {
+                    URL url = new URL(base + "/api/survival/report");
+                    conn = (HttpURLConnection) url.openConnection();
+                    conn.setRequestMethod("POST");
+                    conn.setConnectTimeout(3500);
+                    conn.setReadTimeout(5000);
+                    conn.setDoOutput(true);
+                    conn.setRequestProperty("Content-Type", "application/json");
+                    try (OutputStream os = conn.getOutputStream()) {
+                        os.write(se.witnessClaimJson.toString().getBytes(StandardCharsets.UTF_8));
+                        os.flush();
+                    }
+                    int code = conn.getResponseCode();
+                    if (code >= 200 && code < 300) {
+                        se.uploaded = true;
+                        Log.i(TAG, "[GoneSilent] Uploaded verified witness claim for " + se.victimId + " -> HTTP " + code);
+                    }
+                } catch (Exception e) {
+                    Log.w(TAG, "[GoneSilent] upload error: " + e.getMessage());
+                } finally {
+                    if (conn != null) conn.disconnect();
+                }
+            }
+            emitSilentLedgerUpdated();
+        });
+    }
+
+    public WritableMap simulateSilentCluster(int count) {
+        int n = Math.max(2, Math.min(6, count));
+        double useLat = hasLocalGps ? localLat : 0.0;
+        double useLng = hasLocalGps ? localLng : 0.0;
+        if (Math.abs(useLat) < 0.001 && Math.abs(useLng) < 0.001) {
+            if (tryRefreshOsLastKnownGps()) {
+                useLat = localLat;
+                useLng = localLng;
+            }
+        }
+        if (Math.abs(useLat) < 0.001 && Math.abs(useLng) < 0.001) {
+            WritableMap err = getSilentLedgerStatusMap();
+            err.putString("error", "Real GPS lock required before simulating silence cluster.");
+            return err;
+        }
+
+        long nowMs = System.currentTimeMillis();
+        long tsSec = nowMs / 1000L;
+        this.lastLocalShockMs = nowMs;
+        String myNodeId = getOrCreateLocalNodeId(appContext);
+        NeerNetraCrypto crypto = NeerNetraCrypto.getInstance(appContext);
+
+        double[][] offsets = new double[][]{
+            { 0.00012, 0.00008 }, { -0.00015, 0.00011 }, { 0.00009, -0.00014 },
+            { -0.00011, -0.00010 }, { 0.00018, -0.00006 }, { -0.00007, 0.00017 }
+        };
+        int[] bats = new int[]{ 68, 54, 72, 41, 63, 79 };
+
+        for (int i = 0; i < n; i++) {
+            String vid = "sim_silent_" + idSuffix(myNodeId) + "_" + (i + 1);
+            String vname = "Citizen [Sim " + (i + 1) + "]";
+            double vLat = useLat + offsets[i % offsets.length][0];
+            double vLng = useLng + offsets[i % offsets.length][1];
+            int vBat = bats[i % bats.length];
+
+            JSONObject victimJson = crypto.buildDemoSignedVictimEntry(vid, vname, vLat, vLng, 15.0, vBat, tsSec - 30L, 10 + i);
+            if (victimJson == null) continue;
+
+            SilentLedgerEntry se = new SilentLedgerEntry();
+            se.victimId = vid;
+            se.victimName = vname;
+            se.cause = "SILENT_CLUSTER";
+            se.lat = vLat;
+            se.lng = vLng;
+            se.lastBat = vBat;
+            se.lastRssiDbm = -64 - (i * 2);
+            se.rssiSlope = -0.2;
+            se.phi = 7.4 + (i * 0.4);
+            se.lastSeenMs = (tsSec - 30L) * 1000L;
+            se.detectedMs = nowMs;
+            se.shockCorroborated = true;
+            se.simulated = true;
+            se.uploaded = false;
+            se.witnesses.add(myNodeId);
+
+            try {
+                String canonical = NeerNetraCrypto.canonicalWitnessMessage(
+                    myNodeId, vid, 10 + i, tsSec - 30L, se.cause, se.phi, vBat, true, tsSec
+                );
+                String wSig = crypto.signCanonical(canonical);
+                JSONObject claim = new JSONObject();
+                claim.put("witness_id", myNodeId);
+                claim.put("witness_name", getLocalNodeName(appContext, myNodeId));
+                claim.put("witness_pub", crypto.getPublicKeySpkiB64());
+                claim.put("witness_pow", crypto.getPowNonce());
+                claim.put("witness_sig", wSig);
+                claim.put("victim_entry", victimJson);
+                claim.put("cause", se.cause);
+                claim.put("phi", Math.round(se.phi * 10.0) / 10.0);
+                claim.put("last_rssi_dbm", se.lastRssiDbm);
+                claim.put("rssi_slope", se.rssiSlope);
+                claim.put("last_bat", vBat);
+                claim.put("shock_corroborated", true);
+                claim.put("detected_ts", tsSec);
+                claim.put("simulated", true);
+                se.witnessClaimJson = claim;
+                broadcastSilentWitnessClaim(claim);
+            } catch (Exception ignored) {}
+
+            silentLedger.put(vid, se);
+        }
+
+        emitSilentLedgerUpdated();
+        if (hasValidatedInternet) {
+            flushSilentClaimsNow();
+        }
+        return getSilentLedgerStatusMap();
+    }
+
+    public WritableMap clearSilentLedger() {
+        silentLedger.clear();
+        selfIsolatedFlag = false;
+        emitSilentLedgerUpdated();
+        return getSilentLedgerStatusMap();
+    }
+
+    public WritableMap getSilentLedgerStatusMap() {
+        WritableMap out = Arguments.createMap();
+        WritableArray arr = Arguments.createArray();
+        int suspectCount = 0;
+        int clusterCount = 0;
+        int batteryDeadCount = 0;
+        int leftRangeCount = 0;
+        boolean shockActive = lastLocalShockMs > 0L && (System.currentTimeMillis() - lastLocalShockMs <= SILENT_SHOCK_WINDOW_MS);
+
+        for (SilentLedgerEntry se : silentLedger.values()) {
+            if (se == null) continue;
+            if ("SILENT_CLUSTER".equals(se.cause)) clusterCount++;
+            else if ("SUSPECT_SILENT".equals(se.cause)) suspectCount++;
+            else if ("BATTERY_DEAD".equals(se.cause)) batteryDeadCount++;
+            else if ("LEFT_RANGE".equals(se.cause)) leftRangeCount++;
+
+            WritableMap em = Arguments.createMap();
+            em.putString("victimId", se.victimId);
+            em.putString("victimName", se.victimName != null ? se.victimName : se.victimId);
+            em.putString("cause", se.cause);
+            em.putDouble("lat", se.lat);
+            em.putDouble("lng", se.lng);
+            em.putInt("lastBat", se.lastBat);
+            em.putInt("lastRssiDbm", se.lastRssiDbm);
+            em.putDouble("rssiSlope", se.rssiSlope);
+            em.putDouble("phi", se.phi);
+            em.putDouble("lastSeenMs", se.lastSeenMs);
+            em.putDouble("detectedMs", se.detectedMs);
+            em.putBoolean("shockCorroborated", se.shockCorroborated);
+            em.putBoolean("simulated", se.simulated);
+            em.putBoolean("uploaded", se.uploaded);
+            em.putInt("witnessCount", se.witnesses.size());
+            arr.pushMap(em);
+        }
+
+        out.putInt("trackingCount", peerHealthMap.size());
+        out.putInt("silentCount", suspectCount + clusterCount);
+        out.putInt("suspectCount", suspectCount);
+        out.putInt("clusterCount", clusterCount);
+        out.putInt("batteryDeadCount", batteryDeadCount);
+        out.putInt("leftRangeCount", leftRangeCount);
+        out.putBoolean("selfIsolated", selfIsolatedFlag);
+        out.putBoolean("shockCorroborated", shockActive);
+        out.putDouble("lastEvalMs", lastSilentEvalRunMs);
+        NeerNetraCrypto crypto = NeerNetraCrypto.getInstance(appContext);
+        out.putString("cryptoFp10", crypto.getPubFingerprint10());
+        out.putBoolean("cryptoReady", crypto.isReady());
+        out.putArray("entries", arr);
+        return out;
+    }
+
+    private void emitSilentLedgerUpdated() {
+        try {
+            emitEventMapToReactNative("onNativeSilentLedgerUpdated", getSilentLedgerStatusMap());
+        } catch (Exception ignored) {}
+    }
+
     public WritableMap getDtnCacheStatusMap() {
         WritableMap m = Arguments.createMap();
         int total = 0, pending = 0, synced = 0, sosPending = 0;
         WritableArray entriesArr = Arguments.createArray();
+        String myNodeId = getOrCreateLocalNodeId(appContext);
         for (DtnCacheEntry e : dtnCache.values()) {
             if (e == null) continue;
             total++;
@@ -4659,11 +5596,18 @@ public class NeerNetraNativeMeshManager {
                 pending++;
                 if ("SOS".equals(e.st)) sosPending++;
             }
+            boolean isSealed = e.ct != null && !e.ct.isEmpty() && e.epk != null && !e.epk.isEmpty();
+            double displayLat = e.la;
+            double displayLng = e.ln;
+            if (isSealed && myNodeId.equalsIgnoreCase(e.id) && hasLocalGps) {
+                displayLat = localLat;
+                displayLng = localLng;
+            }
             WritableMap em = Arguments.createMap();
             em.putString("id", e.id);
             em.putString("nm", e.nm != null ? e.nm : "");
-            em.putDouble("la", e.la);
-            em.putDouble("ln", e.ln);
+            em.putDouble("la", displayLat);
+            em.putDouble("ln", displayLng);
             em.putDouble("acc", e.acc);
             em.putDouble("ts", e.ts);
             em.putInt("seq", e.seq);
@@ -4673,6 +5617,11 @@ public class NeerNetraNativeMeshManager {
             em.putInt("hop", e.hop);
             em.putBoolean("ack", e.ack);
             em.putBoolean("isStaleGps", e.isStaleGps);
+            em.putString("sigStatus", e.sigStatus != null ? e.sigStatus : "LEGACY_UNSIGNED");
+            em.putBoolean("sealed", isSealed);
+            if (e.grid != null && !e.grid.isEmpty()) em.putString("grid", e.grid);
+            if (e.pub != null && !e.pub.isEmpty()) em.putString("pub", e.pub);
+            if (e.pow != null && !e.pow.isEmpty()) em.putString("pow", e.pow);
             WritableArray pathArr = Arguments.createArray();
             if (e.path != null) {
                 for (String s : e.path) pathArr.pushString(s);
@@ -4782,6 +5731,7 @@ public class NeerNetraNativeMeshManager {
             mainHandler.removeCallbacks(gossipRunnable);
             mainHandler.removeCallbacks(maintenanceRunnable);
             mainHandler.removeCallbacks(dtnDigestRunnable);
+            mainHandler.removeCallbacks(silentEvalRunnable);
             for (Runnable r : pendingReverseConnects.values()) mainHandler.removeCallbacks(r);
             pendingReverseConnects.clear();
             for (Runnable r : pendingAckFallbacks.values()) mainHandler.removeCallbacks(r);

@@ -1,0 +1,80 @@
+import { NextRequest, NextResponse } from "next/server";
+import { loadSurvivalLedger, saveSurvivalLedger, VictimResolution } from "@/lib/survivalLedgerStore";
+
+export const dynamic = "force-dynamic";
+
+const corsHeaders = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization",
+};
+
+export async function OPTIONS() {
+  return NextResponse.json({}, { headers: corsHeaders });
+}
+
+export async function POST(req: NextRequest) {
+  let body: any = {};
+  try {
+    body = await req.json();
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON body." }, { status: 400, headers: corsHeaders });
+  }
+
+  const action = String(body.action || "RESOLVED").toUpperCase();
+  const victimId = body.victim_id ? String(body.victim_id).trim() : "";
+  const clusterId = body.cluster_id ? String(body.cluster_id).trim() : "";
+  const resolvedBy = String(body.resolved_by || "command_center").trim();
+  const nowMs = Date.now();
+
+  const ledger = await loadSurvivalLedger(true);
+
+  if (action === "RESET_ALL") {
+    ledger.victims = {};
+    ledger.dispatches = {};
+    ledger.reset_all_ms = nowMs;
+    const ok = await saveSurvivalLedger(ledger);
+    return NextResponse.json({ success: true, reset: true, persisted: ok }, { headers: corsHeaders });
+  }
+
+  let updated = 0;
+  if (action === "DISPATCH" || action === "DISPATCHED") {
+    if (clusterId) {
+      ledger.dispatches[clusterId] = new Date(nowMs).toISOString();
+    }
+    for (const v of Object.values(ledger.victims)) {
+      if (
+        (victimId && v.victim_id === victimId) ||
+        (clusterId && (v.cluster_id === clusterId || `single_${v.victim_id}` === clusterId))
+      ) {
+        v.resolution = "DISPATCHED";
+        v.resolved_by = resolvedBy;
+        updated++;
+      }
+    }
+  } else {
+    const resState: VictimResolution =
+      action === "RECOVERED"
+        ? "RECOVERED"
+        : action === "RESCUED"
+        ? "RESCUED"
+        : "DISMISSED";
+    for (const v of Object.values(ledger.victims)) {
+      if (
+        (victimId && v.victim_id === victimId) ||
+        (clusterId && (v.cluster_id === clusterId || `single_${v.victim_id}` === clusterId))
+      ) {
+        v.resolution = resState;
+        v.resolved_at_ms = nowMs;
+        v.resolved_by = resolvedBy;
+        updated++;
+      }
+    }
+  }
+
+  const persisted = await saveSurvivalLedger(ledger);
+  return NextResponse.json(
+    { success: true, action, updated_count: updated, persisted },
+    { headers: corsHeaders }
+  );
+}

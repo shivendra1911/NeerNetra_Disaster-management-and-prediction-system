@@ -243,6 +243,7 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
     private float peakRecordedG = 0;
     private long stillnessStartTime = 0;
     private long lastCollapseTriggerTime = 0;
+    private long lastShockCorroborationMs = 0;
 
     // ── Native Wayanad 2AM Landslide Harmonic Tremor Sentinel ─────────────
     // Continuous micro-vibrations in [0.08g, 0.45g] range at 10-50Hz for >= 30 seconds
@@ -1496,82 +1497,28 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
     public void onAccuracyChanged(Sensor sensor, int accuracy) {}
 
     private void processNativeCollapseKinematics(float vm, long now) {
-        // Debounce + honor explicit user "I AM SAFE" cooldown (10 min!)
+        // Gone-Silent Survival Ledger corroboration: record sharp physical shocks (>= 2.5g)
+        // WITHOUT popping the retired Building Collapse false-alarm modal!
+        if (vm >= 2.50f && (now - lastShockCorroborationMs >= 2000L)) {
+            lastShockCorroborationMs = now;
+            try {
+                NeerNetraNativeMeshManager.getInstance(this).recordLocalShockTimestamp(now);
+                Log.i(TAG, "[GoneSilent] Recorded accelerometer shock corroboration: " + String.format(Locale.US, "%.2fg", vm));
+            } catch (Exception ignored) {}
+        }
+        // Keep phase tracker clean; raw phone drops never trigger Building Collapse alarms
         if (now - lastCollapseTriggerTime < 60000 || System.currentTimeMillis() < collapseCooldownUntilMs) return;
-
-        // Phase 1: Free fall detection (< 0.35g for >= 280ms)
-        if (collapsePhase == 0) {
-            if (vm < FREE_FALL_THRESHOLD_G) {
-                if (freeFallStartTime == 0) {
-                    freeFallStartTime = now;
-                } else if (now - freeFallStartTime >= FREE_FALL_MIN_DURATION_MS) {
-                    collapsePhase = 1;
-                    freeFallDurationMs = now - freeFallStartTime;
-                    Log.i(TAG, "🚨 [Native Collapse Sentinel] Phase 1 FREE-FALL verified: " + freeFallDurationMs + "ms (<0.35g)");
-                }
-            } else {
-                freeFallStartTime = 0;
-            }
-        }
-        // Phase 2: Shock Impact (>= 3.50g within 2.2s of free fall)
-        else if (collapsePhase == 1) {
-            if (now - freeFallStartTime > (FREE_FALL_MIN_DURATION_MS + IMPACT_WINDOW_MS)) {
-                collapsePhase = 0;
-                freeFallStartTime = 0;
-            } else if (vm >= IMPACT_THRESHOLD_G) {
-                collapsePhase = 2;
-                impactDetectedTime = now;
-                peakRecordedG = vm;
-                stillnessStartTime = now;
-                Log.i(TAG, "🚨 [Native Collapse Sentinel] Phase 2 SHOCK IMPACT verified: " + peakRecordedG + "g");
-            }
-        }
-        // Phase 3: Rubble Stillness (deviation from 1.0g < 0.15g and gyro omega < 0.25 rad/s for >= 8.0s)
-        else if (collapsePhase == 2) {
-            float dev = Math.abs(vm - 1.0f);
-            if (dev < STILLNESS_VARIANCE_G && lastGyroOmega < 0.25f) {
-                if (now - stillnessStartTime >= STILLNESS_MIN_DURATION_MS) {
-                    collapsePhase = 0;
-                    freeFallStartTime = 0;
-                    lastCollapseTriggerTime = now;
-                    triggerNativeCollapseAlarm(peakRecordedG, freeFallDurationMs);
-                }
-            } else if (dev > 0.45f || lastGyroOmega > 1.0f) {
-                // Large ongoing motion indicates user is actively moving/handling phone
-                collapsePhase = 0;
-                freeFallStartTime = 0;
-            }
-        }
+        collapsePhase = 0;
+        freeFallStartTime = 0;
     }
 
     private void triggerNativeCollapseAlarm(float peakG, long freeFallMs) {
-        Log.w(TAG, "🚨 [Native Collapse Sentinel] 3-PHASE COLLAPSE DETECTED! Peak: " + peakG + "g, Freefall: " + freeFallMs + "ms");
-
-        Bundle extras = new Bundle();
-        extras.putString("title", "🚨 STRUCTURAL COLLAPSE DETECTED");
-        extras.putString("message", "Kinetic impact (" + String.format(Locale.US, "%.1fg", peakG) + ") & rubble entrapment detected! 60s safety triage countdown active.");
-        extras.putString("emergency_type", "COLLAPSE");
-        extras.putFloat("peak_g", peakG);
-        extras.putLong("free_fall_ms", freeFallMs);
-
-        // 1. Wake screen & notify local user (wakeScreenAndShowNotification owns playEmergencyAlarm — no duplicate call!)
-        wakeScreenAndShowNotification(
-            this,
-            "🚨 STRUCTURAL COLLAPSE DETECTED",
-            "Kinetic impact (" + String.format(Locale.US, "%.1fg", peakG) + ") & rubble entrapment detected! 60s safety triage active.",
-            "COLLAPSE",
-            extras
-        );
-
-        // 2. Broadcast valid t=13 COLLAPSE_REPORT over dual-role BLE + Wi-Fi mesh & evaluate 3+ / 1/3rd quorum locally
-        NeerNetraNativeMeshManager mesh = NeerNetraNativeMeshManager.getInstance(this);
-        mesh.reportLocalCollapse(peakG, freeFallMs, "", 0, false, false);
-
-        // 3. Direct background HTTP POST to web backend so admin portal receives event even when RN app is closed
-        postNativeSensorEventToBackend("/api/collapse/report", true, peakG, freeFallMs);
-
-        // 4. Notify React Native if context is alive
-        NeerNetraGattModule.notifyNativeCollapseEvent(peakG, freeFallMs);
+        // Legacy intent compatibility: route to Gone-Silent shock corroboration instead of Building Collapse modal
+        Log.i(TAG, "[GoneSilent] Legacy collapse trigger routed to shock corroboration (peak=" + peakG + "g)");
+        try {
+            NeerNetraNativeMeshManager mesh = NeerNetraNativeMeshManager.getInstance(this);
+            mesh.recordLocalShockTimestamp(System.currentTimeMillis());
+        } catch (Exception ignored) {}
     }
 
     private void processNativeLandslideTremors(float vm, long now) {

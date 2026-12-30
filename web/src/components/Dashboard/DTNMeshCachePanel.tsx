@@ -9,6 +9,8 @@ import {
   ArrowRight,
   CheckCircle2,
   Trash2,
+  ShieldCheck,
+  Lock,
 } from "lucide-react";
 
 interface DTNCacheEntry {
@@ -28,6 +30,10 @@ interface DTNCacheEntry {
   relayed_via_gateway: string;
   relayed_by_gateways: string[];
   is_stale_gps?: boolean;
+  sig_status?: "VERIFIED" | "LEGACY_UNSIGNED" | "INVALID_SIG";
+  sealed?: boolean;
+  silence_cause?: string;
+  triage_score?: number;
 }
 
 interface GatewayUpload {
@@ -219,11 +225,46 @@ export default function DTNMeshCachePanel({ onFocusCoordinates, onDispatchRescue
                       className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wide ${
                         isSos
                           ? "bg-red-100 text-red-700"
+                          : entry.silence_cause === "SILENT_CLUSTER"
+                          ? "bg-rose-100 text-rose-700"
+                          : entry.silence_cause === "SUSPECT_SILENT"
+                          ? "bg-amber-100 text-amber-800"
                           : "bg-slate-100 text-slate-600"
                       }`}
                     >
-                      {isSos ? "SOS" : "Cached"}
+                      {isSos
+                        ? entry.battery_pct <= 15
+                          ? "SOS Low Bat"
+                          : "SOS"
+                        : entry.silence_cause === "SILENT_CLUSTER"
+                        ? "Silent"
+                        : entry.silence_cause === "SUSPECT_SILENT"
+                        ? "Suspect"
+                        : "Cached"}
                     </span>
+                    {entry.sig_status === "VERIFIED" ? (
+                      <span
+                        title="ECDSA-P256 verified"
+                        className="inline-flex items-center gap-0.5 px-1 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[9px] font-bold"
+                      >
+                        <ShieldCheck className="w-2.5 h-2.5" />
+                        Verified
+                      </span>
+                    ) : (
+                      <span className="px-1 py-0.5 rounded bg-slate-100 text-slate-500 text-[9px] font-semibold">
+                        Legacy
+                      </span>
+                    )}
+                    {entry.sealed && (
+                      <span title="Decrypted from sealed envelope" className="text-teal-600">
+                        <Lock className="w-2.5 h-2.5" />
+                      </span>
+                    )}
+                    {typeof entry.triage_score === "number" && (
+                      <span className="text-[10px] font-bold text-slate-500 tabular-nums">
+                        T{entry.triage_score}
+                      </span>
+                    )}
                     <span className="text-[10px] font-mono text-slate-400">
                       {entry.device_uuid.slice(-6)}
                     </span>

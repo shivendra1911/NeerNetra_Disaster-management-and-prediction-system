@@ -65,6 +65,10 @@ import {
   requestIgnoreBatteryOptimizations,
   openUnusedAppRestrictionsSettings,
   HardwareSensorStatus,
+  SilentLedgerStatus,
+  getSilentLedgerStatus,
+  simulateSilentCluster,
+  subscribeToSilentLedgerUpdates,
 } from '../services/gattServerBridge';
 import { startHardwareSensorStream } from '../services/hardwareSensorStream';
 import { CollapseSafetyModal } from '../components/CollapseSafetyModal';
@@ -122,6 +126,7 @@ export const HomeScreen: React.FC = () => {
   const [isLowPowerBeaconActive, setIsLowPowerBeaconActive] = useState<boolean>(false);
   const [landslideAlert, setLandslideAlert] = useState<LandslideAlert | null>(null);
   const [hardwareSensorStatus, setHardwareSensorStatus] = useState<HardwareSensorStatus | null>(null);
+  const [silentLedgerStatus, setSilentLedgerStatus] = useState<SilentLedgerStatus | null>(null);
 
   // Active top navigation tab state
   const [currentTab, setCurrentTab] = useState<CitizenTab>('status');
@@ -247,26 +252,16 @@ export const HomeScreen: React.FC = () => {
     getPendingEmergencyIntent().then(handleWakeIntent);
     const unsubscribeWake = subscribeToEmergencyWakeUp(handleWakeIntent);
 
-    // 1. Building Collapse 3-Phase Kinetic Sentinel
-    buildingCollapseDetector.startMonitoring({
-      onCollapseTriggered: (data) => {
-        setCollapseEventData(data);
-        setShowCollapseModal(true);
-        setCollapseCountdown(60);
-      },
-      onCountdownTick: (secs) => {
-        setCollapseCountdown(secs);
-      },
-      onAlarmCancelled: () => {
-        setShowCollapseModal(false);
-      },
-      onEmergencyDispatched: () => {
-        setShowCollapseModal(false);
-        setSosStatus('SOS');
-      },
-      onQuorumConfirmed: (count) => {
-        setQuorumCount(count);
-      },
+    // 1. Gone-Silent Survival Ledger (replaces obsolete Building Collapse modal; shocks corroborate missing clusters)
+    getSilentLedgerStatus().then((st) => {
+      if (st) {
+        setSilentLedgerStatus(st);
+        setQuorumCount(st.clusterCount || st.silentCount || 0);
+      }
+    }).catch(() => {});
+    const unsubSilent = subscribeToSilentLedgerUpdates((st) => {
+      setSilentLedgerStatus(st);
+      setQuorumCount(st.clusterCount || st.silentCount || 0);
     });
 
     // 2. In-Device Barometric Pressure Storm Sentinel
@@ -363,6 +358,7 @@ export const HomeScreen: React.FC = () => {
       unsubHardwareSensorStream();
       unsubNativeLandslide();
       unsubNativeStorm();
+      unsubSilent();
       mobileSirenListener.stop();
       unsubscribeWake();
       stopPeriodicLocationTracker();
@@ -681,55 +677,24 @@ export const HomeScreen: React.FC = () => {
   };
 
   const handleSimulateCollapse = async () => {
-    let loc = lastLocation ? { lat: lastLocation.lat, lng: lastLocation.lng } : null;
-    if (!loc) {
-      try {
-        loc = await getCurrentDeviceLocation();
-      } catch {}
-    }
-    if (!loc) {
-      Alert.alert('Location Needed', 'Enable GPS and wait for a fix so the collapse alert plots at your real location.');
-      return;
-    }
-
-    setQuorumCount(0);
-    setCollapseCountdown(60);
-    setCollapseEventData({
-      confidence: 0.98,
-      peakG: 4.8,
-      rubbleDurationMs: 8000,
-      freeFallDurationMs: 350,
-      timestamp: Date.now(),
-      location: loc,
-    });
-    setShowCollapseModal(true);
-    await buildingCollapseDetector.simulateCollapseEvent(4.8, loc);
+    await handleSimulateQuorumCollapse();
   };
 
   const handleSimulateQuorumCollapse = async () => {
-    let loc = lastLocation ? { lat: lastLocation.lat, lng: lastLocation.lng } : null;
-    if (!loc) {
-      try {
-        loc = await getCurrentDeviceLocation();
-      } catch {}
-    }
-    if (!loc) {
-      Alert.alert('Location Needed', 'Enable GPS and wait for a fix so the collapse quorum plots at your real location.');
+    const res = await simulateSilentCluster(3);
+    if (!res || res.error) {
+      Alert.alert(
+        'Location Needed',
+        res?.error || 'Enable GPS and wait for a fix so the missing-node cluster plots at your real location.'
+      );
       return;
     }
-
-    setQuorumCount(3);
-    setCollapseCountdown(60);
-    setCollapseEventData({
-      confidence: 0.98,
-      peakG: 4.8,
-      rubbleDurationMs: 8000,
-      freeFallDurationMs: 350,
-      timestamp: Date.now(),
-      location: loc,
-    });
-    setShowCollapseModal(true);
-    await buildingCollapseDetector.simulateQuorumConsensus(3, 4.8, loc);
+    setSilentLedgerStatus(res);
+    setQuorumCount(res.clusterCount || res.silentCount || 3);
+    Alert.alert(
+      'Silence Cluster Simulated',
+      `${res.clusterCount} ECDSA-signed missing nodes recorded at your real GPS and queued for Rescue Portal sync.`
+    );
   };
 
   const handleSimulateLandslide = async () => {
@@ -908,6 +873,7 @@ export const HomeScreen: React.FC = () => {
             stormAlertActive={Boolean(stormAlert)}
             landslideAlertActive={Boolean(landslideAlert)}
             hardwareSensorStatus={hardwareSensorStatus}
+            silentLedgerStatus={silentLedgerStatus}
           />
         )}
 

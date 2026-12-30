@@ -31,7 +31,7 @@ import { NearbyVictimsHelpCard } from '../components/NearbyVictimsHelpCard';
 import { SentinelsDashboardCard } from '../components/SentinelsDashboardCard';
 import { ZonePrediction, SOSType } from '../types';
 import { updateSafetyStatus } from '../services/api';
-import { HardwareSensorStatus } from '../services/gattServerBridge';
+import { HardwareSensorStatus, SilentLedgerStatus } from '../services/gattServerBridge';
 import Constants from 'expo-constants';
 import * as Notifications from 'expo-notifications';
 
@@ -54,6 +54,7 @@ interface StatusScreenProps {
   stormAlertActive?: boolean;
   landslideAlertActive?: boolean;
   hardwareSensorStatus?: HardwareSensorStatus | null;
+  silentLedgerStatus?: SilentLedgerStatus | null;
 }
 
 export const StatusScreen: React.FC<StatusScreenProps> = ({
@@ -75,6 +76,7 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
   stormAlertActive = false,
   landslideAlertActive = false,
   hardwareSensorStatus,
+  silentLedgerStatus,
 }) => {
   const [safetyStatus, setSafetyStatus] = useState<'UNKNOWN' | 'SAFE' | 'DANGER'>('UNKNOWN');
   const [activeDistress, setActiveDistress] = useState<SOSType | null>(null);
@@ -403,6 +405,7 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
           stormAlertActive={stormAlertActive}
           landslideAlertActive={landslideAlertActive}
           hardwareSensorStatus={hardwareSensorStatus}
+          silentLedgerStatus={silentLedgerStatus}
         />
 
         {/* 3. Food & Water Emergency Relief Strip */}
@@ -523,7 +526,7 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
                       </View>
                       <View style={{ flex: 1 }}>
                         <Text style={styles.sosOptionTitle}>Trapped</Text>
-                        <Text style={styles.sosOptionSub}>Structural collapse, debris, or flood isolation</Text>
+                        <Text style={styles.sosOptionSub}>Trapped, debris, or flood isolation</Text>
                       </View>
                     </View>
                     <View style={styles.bentoArrow}>

@@ -7,6 +7,8 @@ import { isGenuineDevice } from "@/lib/deviceFilter";
 import { supabase } from "@/lib/supabase";
 import { isValidGps } from "@/lib/sentinelState";
 import { isFirestoreConfigured, loadFirestoreStateDoc, saveFirestoreStateDoc } from "@/lib/firestoreStore";
+import { computeTriageScore, decryptSealedLocation, verifyDtnSignature } from "@/lib/meshCrypto";
+import { loadSurvivalLedger, saveSurvivalLedger } from "@/lib/survivalLedgerStore";
 
 export const dynamic = "force-dynamic";
 
@@ -29,6 +31,12 @@ export interface DTNCacheRecord {
   relayed_via_gateway: string;
   relayed_by_gateways: string[];
   is_stale_gps: boolean;
+  sig_status?: "VERIFIED" | "LEGACY_UNSIGNED" | "INVALID_SIG";
+  sealed?: boolean;
+  grid?: string;
+  silence_cause?: string;
+  silent_witnesses?: number;
+  triage_score?: number;
 }
 
 export interface GatewayUploadEvent {
@@ -354,9 +362,29 @@ export async function GET() {
   const cloudErr = await mergeSupabaseDtnRows();
   pruneDtnStore();
 
-  const entries = Array.from(global.__NEERNETRA_DTN_CACHE__?.values() || []).sort((a, b) => {
-    if (a.status === "SOS" && b.status !== "SOS") return -1;
-    if (b.status === "SOS" && a.status !== "SOS") return 1;
+  // Enrich with active Gone-Silent status (from cached survival ledger; 0 extra reads when warm)
+  const ledger = await loadSurvivalLedger(false).catch(() => null);
+  const entries = Array.from(global.__NEERNETRA_DTN_CACHE__?.values() || []).map((rec: DTNCacheRecord) => {
+    const sv = ledger?.victims?.[rec.device_uuid];
+    const activeSilence = sv && (sv.resolution === "ACTIVE" || sv.resolution === "DISPATCHED") ? sv : null;
+    const silenceCause = activeSilence?.cause || rec.silence_cause;
+    const triageScore = computeTriageScore({
+      status: rec.status,
+      silenceCause,
+      batteryPct: rec.battery_pct,
+      shockCorroborated: Boolean(activeSilence?.shock_corroborated),
+      capturedAtMs: rec.captured_at_ms,
+    });
+    return {
+      ...rec,
+      sig_status: rec.sig_status || "LEGACY_UNSIGNED",
+      silence_cause: silenceCause,
+      silent_witnesses: activeSilence?.witnesses?.length || rec.silent_witnesses || 0,
+      triage_score: triageScore,
+    };
+  }).sort((a, b) => {
+    const diff = (b.triage_score || 0) - (a.triage_score || 0);
+    if (diff !== 0) return diff;
     return b.captured_at_ms - a.captured_at_ms;
   });
 
@@ -455,8 +483,26 @@ export async function POST(req: NextRequest) {
         continue;
       }
 
-      const la = Number(raw.la ?? raw.lat);
-      const ln = Number(raw.ln ?? raw.lng);
+      let la = Number(raw.la ?? raw.lat);
+      let ln = Number(raw.ln ?? raw.lng);
+      let acc = Math.max(1, Number(raw.acc ?? raw.accuracy_radius_m ?? 25));
+      let effectiveName = name;
+      let isSealed = false;
+
+      // Decrypt sealed non-SOS location envelope FIRST before running ECDSA signature verification!
+      if (raw.epk && raw.iv && raw.ct) {
+        const dec = decryptSealedLocation({ epk: raw.epk, iv: raw.iv, ct: raw.ct });
+        if (!dec) {
+          rejected.push({ id, reason: "INVALID_SIG_sealed_decrypt_failed" });
+          continue;
+        }
+        la = dec.la;
+        ln = dec.ln;
+        if (dec.acc) acc = Math.max(1, Number(dec.acc));
+        if (dec.nm && !String(raw.nm || raw.name || "").trim()) effectiveName = dec.nm;
+        isSealed = true;
+      }
+
       if (Number.isNaN(la) || Number.isNaN(ln) || Math.abs(la) > 90 || Math.abs(ln) > 180) {
         rejected.push({ id, reason: "invalid_coordinates" });
         continue;
@@ -482,7 +528,6 @@ export async function POST(req: NextRequest) {
       }
 
       const seq = Math.max(1, Math.floor(Number(raw.seq) || 1));
-      const acc = Math.max(1, Number(raw.acc ?? raw.accuracy_radius_m ?? 25));
       const bat = Math.max(1, Math.min(100, Math.round(Number(raw.bat ?? raw.battery_pct ?? 80))));
       const stRaw = String(raw.st || raw.status || "SAFE").toUpperCase();
       const status: "SOS" | "SAFE" | "HELPING" =
@@ -493,6 +538,25 @@ export async function POST(req: NextRequest) {
       const hops = Math.max(0, Math.floor(Number(raw.hop ?? raw.mesh_hops ?? 0)));
       const rawPath = Array.isArray(raw.path) ? raw.path.map((p: any) => String(p).trim()).filter(Boolean) : [];
       const isStaleGps = Boolean(raw.is_stale_gps);
+
+      // Zero-Trust ECDSA P-256 + TOFU + PoW Verification (legacy unsigned allowed for older APKs)
+      const sigCheck = verifyDtnSignature({
+        id,
+        pub: raw.pub,
+        sig: raw.sig,
+        pow: raw.pow,
+        seq,
+        ts: Math.floor(capturedMs / 1000),
+        st: status,
+        la,
+        ln,
+        bat,
+        is_stale_gps: isStaleGps,
+      });
+      if (sigCheck.status === "INVALID_SIG") {
+        rejected.push({ id, reason: `INVALID_SIG:${sigCheck.reason || "bad_sig"}` });
+        continue;
+      }
 
       const existing = store.get(id);
       const gwList = new Set<string>(existing?.relayed_by_gateways || []);
@@ -536,7 +600,7 @@ export async function POST(req: NextRequest) {
 
       const rec: DTNCacheRecord = {
         device_uuid: id,
-        name,
+        name: effectiveName,
         lat: finalLat,
         lng: finalLng,
         accuracy_radius_m: finalAcc,
@@ -553,7 +617,28 @@ export async function POST(req: NextRequest) {
         relayed_via_gateway: gatewayId,
         relayed_by_gateways: Array.from(gwList),
         is_stale_gps: finalStale,
+        sig_status: sigCheck.status,
+        sealed: isSealed,
+        grid: raw.grid ? String(raw.grid) : undefined,
+        triage_score: computeTriageScore({
+          status: finalStatus,
+          batteryPct: bat,
+          capturedAtMs: capturedMs,
+        }),
       };
+      // Auto-recover from Gone-Silent Ledger if this node just checked in alive!
+      if (finalStatus === "SAFE" || finalStatus === "HELPING") {
+        try {
+          const sl = await loadSurvivalLedger(false);
+          const sv = sl.victims[id];
+          if (sv && sv.resolution === "ACTIVE" && capturedMs > sv.detected_ms) {
+            sv.resolution = "RECOVERED";
+            sv.resolved_at_ms = nowMs;
+            sv.resolved_by = "sync_cache_checkin";
+            await saveSurvivalLedger(sl);
+          }
+        } catch {}
+      }
       store.set(id, rec);
       updatedRecords.push(rec);
       acceptedAcks.push({ id, seq });

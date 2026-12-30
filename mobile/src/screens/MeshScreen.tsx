@@ -35,14 +35,17 @@ import { meshEngine, isMockOrFalsePeer } from '../services/bluetoothMesh';
 import { fetchNearbyCitizens, NearbyCitizen } from '../services/api';
 import {
   DtnCacheStatus,
+  SilentLedgerStatus,
   getBleOnlyMode,
   setBleOnlyMode,
   getDtnCacheStatus,
+  getSilentLedgerStatus,
   setDisasterCacheMode,
   flushDtnCacheNow,
   simulateFloodCache,
   clearDtnCache,
   subscribeToDtnCacheUpdates,
+  subscribeToSilentLedgerUpdates,
 } from '../services/gattServerBridge';
 
 interface MeshScreenProps {
@@ -816,6 +819,7 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
   const [selectedMessagePeer, setSelectedMessagePeer] = useState<MeshPeer | null>(null);
   const [bleOnlyEnabled, setBleOnlyEnabled] = useState<boolean>(false);
   const [dtnStatus, setDtnStatus] = useState<DtnCacheStatus | null>(null);
+  const [silentStatus, setSilentStatus] = useState<SilentLedgerStatus | null>(null);
   const [syncingDtn, setSyncingDtn] = useState<boolean>(false);
 
   useEffect(() => {
@@ -826,9 +830,15 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
         setBleOnlyEnabled(Boolean(st.bleOnlyMode));
       }
     }).catch(() => {});
+    getSilentLedgerStatus().then((sl) => {
+      if (sl) setSilentStatus(sl);
+    }).catch(() => {});
     const unsubDtn = subscribeToDtnCacheUpdates((st) => {
       setDtnStatus(st);
       setBleOnlyEnabled(Boolean(st.bleOnlyMode));
+    });
+    const unsubSilent = subscribeToSilentLedgerUpdates((sl) => {
+      setSilentStatus(sl);
     });
     const diagTimer = setInterval(() => {
       getDtnCacheStatus().then((st) => {
@@ -837,9 +847,13 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
           setBleOnlyEnabled(Boolean(st.bleOnlyMode));
         }
       }).catch(() => {});
-    }, 3000);
+      getSilentLedgerStatus().then((sl) => {
+        if (sl) setSilentStatus(sl);
+      }).catch(() => {});
+    }, 4000);
     return () => {
       unsubDtn();
+      unsubSilent();
       clearInterval(diagTimer);
     };
   }, []);
@@ -1004,9 +1018,66 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
                 )}
               </View>
 
+              {Boolean(silentStatus?.entries && silentStatus.entries.some((s) => s.cause === 'SILENT_CLUSTER' || s.cause === 'SUSPECT_SILENT')) && (
+                <View style={[styles.dtnListBox, { marginBottom: 6, borderColor: '#FCA5A5', backgroundColor: '#FEF2F2' }]}>
+                  {silentStatus!.entries
+                    .filter((s) => s.cause === 'SILENT_CLUSTER' || s.cause === 'SUSPECT_SILENT')
+                    .slice(0, 4)
+                    .map((s) => (
+                      <View key={s.victimId} style={styles.dtnListRow}>
+                        <View
+                          style={[
+                            styles.dtnEntryDot,
+                            { backgroundColor: s.cause === 'SILENT_CLUSTER' ? '#DC2626' : '#D97706' },
+                          ]}
+                        />
+                        <View style={{ flex: 1 }}>
+                          <Text style={[styles.dtnListName, { color: '#7F1D1D' }]} numberOfLines={1}>
+                            {s.victimName}
+                          </Text>
+                          <Text style={styles.dtnListSub} numberOfLines={1}>
+                            {s.lat !== 0 || s.lng !== 0 ? `${s.lat.toFixed(4)}, ${s.lng.toFixed(4)}` : 'No GPS'} · {s.lastBat}%
+                            {s.shockCorroborated ? ' · Shock' : ''}
+                          </Text>
+                        </View>
+                        <View
+                          style={[
+                            styles.dtnAckBadge,
+                            s.cause === 'SILENT_CLUSTER'
+                              ? { backgroundColor: '#FEE2E2', borderColor: '#FCA5A5' }
+                              : { backgroundColor: '#FEF3C7', borderColor: '#FCD34D' },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.dtnAckBadgeText,
+                              { color: s.cause === 'SILENT_CLUSTER' ? '#B91C1C' : '#92400E' },
+                            ]}
+                          >
+                            {s.cause === 'SILENT_CLUSTER' ? 'Silent Cluster' : 'Silent'}
+                          </Text>
+                        </View>
+                      </View>
+                    ))}
+                </View>
+              )}
+
               {Boolean(dtnStatus?.entries && dtnStatus.entries.length > 0) && (
                 <View style={styles.dtnListBox}>
-                  {dtnStatus!.entries.slice(0, 6).map((ent, idx, arr) => (
+                  {dtnStatus!.entries.slice(0, 6).map((ent, idx, arr) => {
+                    const coordLabel =
+                      Math.abs(ent.la) > 0.001 || Math.abs(ent.ln) > 0.001
+                        ? `${ent.la.toFixed(4)}, ${ent.ln.toFixed(4)}`
+                        : ent.grid
+                        ? `~${ent.grid}`
+                        : 'Sealed';
+                    const sigLabel =
+                      ent.sigStatus === 'VERIFIED'
+                        ? 'Verified'
+                        : ent.sigStatus === 'SEALED' || ent.sealed
+                        ? 'Sealed'
+                        : 'Legacy';
+                    return (
                     <View
                       key={ent.id}
                       style={[
@@ -1025,7 +1096,7 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
                           {ent.nm || `Citizen [${ent.id.slice(-4)}]`}
                         </Text>
                         <Text style={styles.dtnListSub} numberOfLines={1}>
-                          {ent.la.toFixed(4)}, {ent.ln.toFixed(4)} · {ent.hop}h · {ent.bat}%
+                          {coordLabel} · {ent.hop}h · {ent.bat}% · {sigLabel}
                         </Text>
                       </View>
                       <View
@@ -1046,7 +1117,8 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
                         </Text>
                       </View>
                     </View>
-                  ))}
+                    );
+                  })}
                   {dtnStatus!.entries.length > 6 && (
                     <Text style={[styles.dtnListSub, { textAlign: 'center', paddingTop: 4 }]}>
                       +{dtnStatus!.entries.length - 6} more

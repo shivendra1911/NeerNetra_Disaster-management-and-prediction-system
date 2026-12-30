@@ -6,7 +6,7 @@ import Header from "@/components/Dashboard/Header";
 import CitizenTrackingMatrix from "@/components/Dashboard/CitizenTrackingMatrix";
 import DisasterLocationStream from "@/components/Dashboard/DisasterLocationStream";
 import EmergencyResponderGrid from "@/components/Dashboard/EmergencyResponderGrid";
-import BuildingCollapsePanel from "@/components/Dashboard/BuildingCollapsePanel";
+import SurvivalLedgerPanel from "@/components/Dashboard/SurvivalLedgerPanel";
 import LandslideConsensusPanel from "@/components/Dashboard/LandslideConsensusPanel";
 import DTNMeshCachePanel from "@/components/Dashboard/DTNMeshCachePanel";
 import MobilePairingModal from "@/components/Dashboard/MobilePairingModal";
@@ -521,13 +521,17 @@ export default function RescueCitizenGridPage() {
               />
             </div>
 
-            {/* Right 5 Cols: USAR Collapse Sentinel & Emergency Responder Grid */}
+            {/* Right 5 Cols: Gone-Silent Survival Ledger & Emergency Responder Grid */}
             <div className="lg:col-span-5 flex flex-col space-y-4">
-              <BuildingCollapsePanel
+              <SurvivalLedgerPanel
                 activeZoneCenter={selectedZone.center}
                 activeZoneName={selectedZone.name}
-                onDispatchUSAR={(cid) => {
-                  setDispatchNotice(`🚨 Heavy USAR Rescue Squad deployed to Structural Collapse #${cid.slice(-6).toUpperCase()}`);
+                onDispatchTeam={(cid) => {
+                  setDispatchNotice(`Rescue unit dispatched to Silent Cluster #${cid.slice(-6).toUpperCase()}`);
+                  setTimeout(() => setDispatchNotice(null), 5000);
+                }}
+                onShowToast={(msg) => {
+                  setDispatchNotice(msg);
                   setTimeout(() => setDispatchNotice(null), 5000);
                 }}
                 onFocusCoordinates={(lat, lng) => {

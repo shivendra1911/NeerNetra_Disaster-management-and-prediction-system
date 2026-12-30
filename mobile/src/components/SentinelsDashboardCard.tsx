@@ -17,6 +17,7 @@ import {
 
 import {
   HardwareSensorStatus,
+  SilentLedgerStatus,
   requestIgnoreBatteryOptimizations,
   openUnusedAppRestrictionsSettings,
 } from '../services/gattServerBridge';
@@ -32,6 +33,7 @@ interface SentinelsDashboardCardProps {
   stormAlertActive?: boolean;
   landslideAlertActive?: boolean;
   hardwareSensorStatus?: HardwareSensorStatus | null;
+  silentLedgerStatus?: SilentLedgerStatus | null;
 }
 
 export const SentinelsDashboardCard: React.FC<SentinelsDashboardCardProps> = ({
@@ -45,7 +47,12 @@ export const SentinelsDashboardCard: React.FC<SentinelsDashboardCardProps> = ({
   stormAlertActive = false,
   landslideAlertActive = false,
   hardwareSensorStatus,
+  silentLedgerStatus,
 }) => {
+  const silentCount = silentLedgerStatus?.silentCount ?? 0;
+  const clusterCount = silentLedgerStatus?.clusterCount ?? 0;
+  const trackingCount = silentLedgerStatus?.trackingCount ?? 0;
+  const cryptoReady = silentLedgerStatus?.cryptoReady ?? false;
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [localImu, setLocalImu] = useState<number>(0.99);
   const [localGyro, setLocalGyro] = useState<number>(0.02);
@@ -93,35 +100,43 @@ export const SentinelsDashboardCard: React.FC<SentinelsDashboardCardProps> = ({
           <ShieldCheck size={20} color="#059669" />
         </View>
         <View style={{ flex: 1 }}>
-          <Text style={styles.cardBadge}>DISTRIBUTED HARDWARE MESH</Text>
-          <Text style={styles.cardTitle}>Autonomous Sensor Shield</Text>
+          <Text style={styles.cardBadge}>
+            {cryptoReady ? 'ECDSA-P256 SIGNED' : 'HARDWARE SENSOR MESH'}
+          </Text>
+          <Text style={styles.cardTitle}>Autonomous Safety Shield</Text>
         </View>
         <View style={styles.activePill}>
           <View style={styles.livePulseDot} />
-          <Text style={styles.activePillText}>24/7 ACTIVE</Text>
+          <Text style={styles.activePillText}>ACTIVE</Text>
         </View>
       </View>
 
-      <Text style={styles.description}>
-        Your smartphone acts as an autonomous hardware sensor node, protecting your community through multi-device consensus.
-      </Text>
-
       {/* 4 Clean Protection Pillars */}
-      <View style={styles.sentinelGrid}>
-        {/* 1. Structural Collapse Shield */}
+      <View style={[styles.sentinelGrid, { marginTop: 10 }]}>
+        {/* 1. Gone-Silent Survival Ledger */}
         <View style={styles.sentinelItem}>
-          <View style={[styles.itemIconWrap, { backgroundColor: '#FEE2E2' }]}>
-            <ShieldAlert size={16} color="#DC2626" />
+          <View style={[styles.itemIconWrap, { backgroundColor: clusterCount > 0 ? '#FEE2E2' : silentCount > 0 ? '#FEF3C7' : '#ECFDF5' }]}>
+            <ShieldAlert size={16} color={clusterCount > 0 ? '#DC2626' : silentCount > 0 ? '#D97706' : '#059669'} />
           </View>
           <View style={{ flex: 1 }}>
             <View style={styles.itemHeader}>
-              <Text style={styles.itemName}>Building Collapse Shield</Text>
-              <Text style={[styles.statusTag, { color: '#059669', borderColor: '#A7F3D0' }]}>
-                {quorumCount >= 3 ? 'QUORUM CONFIRMED' : 'ARMED'}
+              <Text style={styles.itemName}>Gone-Silent Survival Ledger</Text>
+              <Text
+                style={[
+                  styles.statusTag,
+                  {
+                    color: clusterCount > 0 ? '#DC2626' : silentCount > 0 ? '#D97706' : '#059669',
+                    borderColor: clusterCount > 0 ? '#FCA5A5' : silentCount > 0 ? '#FCD34D' : '#A7F3D0',
+                  },
+                ]}
+              >
+                {clusterCount > 0 || quorumCount >= 2 ? 'CLUSTER ALERT' : silentCount > 0 ? `${silentCount} SILENT` : 'ARMED'}
               </Text>
             </View>
             <Text style={styles.itemSub}>
-              Detects structural failure • Requires 3+ nearby phones to eliminate false alarms
+              Tracking: {trackingCount} · Silent: {silentCount}
+              {silentLedgerStatus?.shockCorroborated ? ' · Shock +1' : ''}
+              {silentLedgerStatus?.selfIsolated ? ' · Self-Isolated' : ''}
             </Text>
           </View>
         </View>
@@ -243,21 +258,12 @@ export const SentinelsDashboardCard: React.FC<SentinelsDashboardCardProps> = ({
           <Text style={[styles.diagnosticsTitle, { marginTop: 12 }]}>DISASTER SCENARIO SIMULATION</Text>
           <View style={styles.simulationGrid}>
             <TouchableOpacity
-              style={[styles.simBtn, { borderColor: '#FCA5A5' }]}
-              onPress={onSimulateCollapse}
-              activeOpacity={0.8}
-            >
-              <Play size={11} color="#DC2626" />
-              <Text style={[styles.simBtnText, { color: '#DC2626' }]}>1 Phone Fall (Disarm Test)</Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={[styles.simBtn, { borderColor: '#6EE7B7' }]}
+              style={[styles.simBtn, { borderColor: '#FCA5A5', width: '100%' }]}
               onPress={onSimulateQuorumCollapse}
               activeOpacity={0.8}
             >
-              <Radio size={11} color="#059669" />
-              <Text style={[styles.simBtnText, { color: '#059669' }]}>3+ Phone Collapse Quorum</Text>
+              <Radio size={11} color="#DC2626" />
+              <Text style={[styles.simBtnText, { color: '#DC2626' }]}>Simulate Silence (3 Signed Missing Nodes)</Text>
             </TouchableOpacity>
 
             <TouchableOpacity

@@ -1277,6 +1277,49 @@ public class NeerNetraGattModule extends ReactContextBaseJavaModule {
     }
 
     @ReactMethod
+    public void getSilentLedgerStatus(Promise promise) {
+        try {
+            promise.resolve(NeerNetraNativeMeshManager.getInstance(getReactApplicationContext()).getSilentLedgerStatusMap());
+        } catch (Exception e) {
+            promise.reject("SILENT_STATUS_ERROR", e.getMessage());
+        }
+    }
+
+    @ReactMethod
+    public void simulateSilentCluster(int count, Promise promise) {
+        try {
+            promise.resolve(NeerNetraNativeMeshManager.getInstance(getReactApplicationContext()).simulateSilentCluster(count));
+        } catch (Exception e) {
+            promise.reject("SILENT_SIM_ERROR", e.getMessage());
+        }
+    }
+
+    @ReactMethod
+    public void clearSilentLedger(Promise promise) {
+        try {
+            promise.resolve(NeerNetraNativeMeshManager.getInstance(getReactApplicationContext()).clearSilentLedger());
+        } catch (Exception e) {
+            promise.reject("SILENT_CLEAR_ERROR", e.getMessage());
+        }
+    }
+
+    @ReactMethod
+    public void getDeviceCryptoIdentity(Promise promise) {
+        try {
+            NeerNetraCrypto crypto = NeerNetraCrypto.getInstance(getReactApplicationContext());
+            WritableMap map = Arguments.createMap();
+            map.putBoolean("ready", crypto.isReady());
+            map.putString("fp10", crypto.getPubFingerprint10());
+            map.putString("pubSpkiB64", crypto.getPublicKeySpkiB64());
+            map.putString("powNonce", crypto.getPowNonce());
+            map.putString("algorithm", "ECDSA-P256");
+            promise.resolve(map);
+        } catch (Exception e) {
+            promise.reject("CRYPTO_ID_ERROR", e.getMessage());
+        }
+    }
+
+    @ReactMethod
     public void stopGattServer(Promise promise) {
         try {
             NeerNetraNativeMeshManager.getInstance(getReactApplicationContext()).stopMeshEngine();

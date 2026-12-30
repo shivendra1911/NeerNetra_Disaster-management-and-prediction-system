@@ -638,6 +638,7 @@ export default function EmergencyMap({
   const [showSafeRoutes, setShowSafeRoutes] = useState<boolean>(true);
   const [showCollapseClusters, setShowCollapseClusters] = useState<boolean>(true);
   const [liveCollapseClusters, setLiveCollapseClusters] = useState<CollapseCluster[]>(propCollapseClusters || []);
+  const [liveSilentClusters, setLiveSilentClusters] = useState<any[]>([]);
   const [showLandslideSectors, setShowLandslideSectors] = useState<boolean>(true);
   const [landslideSectors, setLandslideSectors] = useState<MapLandslideSector[]>([]);
   const [focusTarget, setFocusTarget] = useState<[number, number] | null>(null);
@@ -681,6 +682,32 @@ export default function EmergencyMap({
     return () => {
       isMounted = false;
       clearInterval(pollInterval);
+    };
+  }, []);
+
+  useEffect(() => {
+    let isMounted = true;
+    const fetchSilent = async () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      try {
+        const res = await fetch("/api/survival/active-clusters", { cache: "no-store" });
+        if (res.ok) {
+          const data = await res.json();
+          if (isMounted && Array.isArray(data?.clusters)) {
+            setLiveSilentClusters(
+              data.clusters.filter(
+                (c: any) => c.cause === "SILENT_CLUSTER" || c.cause === "SUSPECT_SILENT"
+              )
+            );
+          }
+        }
+      } catch {}
+    };
+    fetchSilent();
+    const t = setInterval(fetchSilent, 12000);
+    return () => {
+      isMounted = false;
+      clearInterval(t);
     };
   }, []);
 
@@ -1348,6 +1375,73 @@ export default function EmergencyMap({
               </Popup>
             </Marker>
           ))}
+
+        {/* Gone-Silent Survival Ledger Clusters (Dashed Amber/Crimson Rings) */}
+        {liveSilentClusters.map((sc) => {
+          const isCluster = sc.cause === "SILENT_CLUSTER";
+          const avgBat = Math.round(
+            (sc.victims || []).reduce((s: number, v: any) => s + (v.last_bat || 0), 0) /
+              Math.max(1, (sc.victims || []).length)
+          );
+          return (
+            <React.Fragment key={`silent-cluster-${sc.cluster_id}`}>
+              <Circle
+                center={[sc.lat, sc.lng]}
+                radius={isCluster ? 100 : 55}
+                pathOptions={{
+                  color: isCluster ? "#e11d48" : "#d97706",
+                  fillColor: isCluster ? "#e11d48" : "#f59e0b",
+                  fillOpacity: isCluster ? 0.2 : 0.12,
+                  weight: 2.5,
+                  dashArray: "6, 6",
+                }}
+              />
+              <Circle
+                center={[sc.lat, sc.lng]}
+                radius={8}
+                pathOptions={{
+                  color: "#ffffff",
+                  fillColor: isCluster ? "#be123c" : "#b45309",
+                  fillOpacity: 1,
+                  weight: 2,
+                }}
+              >
+                <Popup>
+                  <div className="p-2.5 space-y-1.5 text-slate-900 min-w-[220px] font-sans">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold">
+                        {isCluster ? "Silent Cluster" : "Suspect Silent"}
+                      </span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase ${
+                          isCluster ? "bg-rose-100 text-rose-700" : "bg-amber-100 text-amber-800"
+                        }`}
+                      >
+                        Triage {sc.triage_score}
+                      </span>
+                    </div>
+                    <div className="text-[11px] font-semibold text-slate-700">{sc.area_name}</div>
+                    <div className="text-[10px] font-mono text-slate-500">
+                      {sc.lat.toFixed(5)}, {sc.lng.toFixed(5)}
+                    </div>
+                    <div className="text-[11px] text-slate-600 flex items-center gap-2 flex-wrap">
+                      <span>{sc.vanished_count} missing</span>
+                      <span>·</span>
+                      <span>~{avgBat}% bat</span>
+                      <span>·</span>
+                      <span>{sc.witness_count} witness</span>
+                      {sc.shock_corroborated && (
+                        <span className="px-1 rounded bg-rose-600 text-white text-[9px] font-bold">
+                          Shock
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </Popup>
+              </Circle>
+            </React.Fragment>
+          );
+        })}
 
         {/* Active Building Collapse Clusters (100m Perimeter Circle + Centroid Pin) */}
         {showCollapseClusters &&
