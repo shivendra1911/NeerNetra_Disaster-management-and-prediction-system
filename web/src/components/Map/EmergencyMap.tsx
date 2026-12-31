@@ -8,7 +8,9 @@ import {
   Popup,
   Circle,
   Polyline,
+  Tooltip,
   useMap,
+  useMapEvents,
 } from "react-leaflet";
 import L from "leaflet";
 import {
@@ -73,6 +75,21 @@ interface EmergencyMapProps {
 }
 
 // Controller component to smoothly fly camera to center coordinates or focus target
+function MapClickHandler({
+  enabled,
+  onPick,
+}: {
+  enabled: boolean;
+  onPick: (lat: number, lng: number) => void;
+}) {
+  useMapEvents({
+    click(e) {
+      if (enabled) onPick(e.latlng.lat, e.latlng.lng);
+    },
+  });
+  return null;
+}
+
 function MapViewController({
   center,
   zoom,
@@ -648,8 +665,133 @@ export default function EmergencyMap({
   const [selectedRouteId, setSelectedRouteId] = useState<string>("");
   const [showTurnGuidance, setShowTurnGuidance] = useState<boolean>(false);
   const [showResponders, setShowResponders] = useState<boolean>(true);
-  const [basemap, setBasemap] = useState<"hybrid" | "satellite" | "terrain" | "street">("hybrid");
+  const [basemap, setBasemap] = useState<"terrain" | "street" | "satellite">("terrain");
   const [isSidebarOpen, setIsSidebarOpen] = useState<boolean>(true);
+  useEffect(() => {
+    if (typeof window !== "undefined" && window.innerWidth < 1024) {
+      setIsSidebarOpen(false);
+    }
+  }, []);
+  const [avoidFlood, setAvoidFlood] = useState<boolean>(true);
+  const [floodScenario, setFloodScenario] = useState<"dry" | "rain" | "flood">("rain");
+  const [pickRouteOrigin, setPickRouteOrigin] = useState<boolean>(false);
+  const [routeOrigin, setRouteOrigin] = useState<{ lat: number; lng: number; label: string } | null>(null);
+  const [routeLoading, setRouteLoading] = useState<boolean>(false);
+  const [routeError, setRouteError] = useState<string | null>(null);
+  const [physicsRoute, setPhysicsRoute] = useState<{
+    mode: "shelter" | "peak";
+    line: Array<{ lat: number; lng: number }>;
+    fastestLine?: Array<{ lat: number; lng: number }>;
+    dest?: { lat: number; lng: number } | null;
+    destLabel?: string | null;
+    gainM?: number | null;
+    elevationM?: number | null;
+    rainMmHr?: number | null;
+    message?: string;
+    distanceM?: number;
+    etaMin?: number;
+    maxWaterDepthM?: number;
+    avoidedCount?: number;
+    waterways?: Array<[{ lat: number; lng: number }, { lat: number; lng: number }]>;
+    underpasses?: Array<{ lat: number; lng: number }>;
+  } | null>(null);
+  const [liveTrackTrails, setLiveTrackTrails] = useState<
+    Array<{ device_uuid: string; phone_model?: string; points: Array<[number, number]> }>
+  >([]);
+
+  const computePhysicsRoute = async (
+    mode: "shelter" | "peak",
+    overrideOrigin?: { lat: number; lng: number; label: string },
+    overrideAvoid?: boolean,
+    overrideScenario?: "dry" | "rain" | "flood"
+  ) => {
+    const origin =
+      overrideOrigin ||
+      routeOrigin || {
+        lat: activeZone.center[0],
+        lng: activeZone.center[1],
+        label: activeZone.name.split("(")[0].trim(),
+      };
+    const useAvoid = overrideAvoid ?? avoidFlood;
+    const useScen = overrideScenario ?? floodScenario;
+    setRouteOrigin(origin);
+    setRouteLoading(true);
+    setRouteError(null);
+    try {
+      const qs = new URLSearchParams({
+        lat: String(origin.lat),
+        lng: String(origin.lng),
+        mode,
+        scenario: useScen,
+        avoidFlood: useAvoid ? "1" : "0",
+      });
+      const res = await fetch(`/api/routes/safe?${qs.toString()}`, { cache: "no-store" });
+      const data = await res.json();
+      if (!res.ok || !data?.ok) {
+        setRouteError(data?.error || "Route unavailable for this area.");
+        return;
+      }
+      const r = data.route || {};
+      setPhysicsRoute({
+        mode,
+        line: Array.isArray(r.line) ? r.line : [],
+        fastestLine: Array.isArray(r.fastestLine) ? r.fastestLine : undefined,
+        dest: data.dest || null,
+        destLabel: data.destLabel || (mode === "peak" ? "Highest Ground" : "Safe Building"),
+        gainM: data.gainM ?? r.elevationGainM ?? null,
+        elevationM: data.elevationM ?? null,
+        rainMmHr: data.rainMmHr ?? null,
+        message: r.message || "",
+        distanceM: r.distanceM,
+        etaMin: r.etaMin,
+        maxWaterDepthM: r.maxWaterDepthM,
+        avoidedCount: r.avoidedCount,
+        waterways: Array.isArray(data.waterways) ? data.waterways : [],
+        underpasses: Array.isArray(data.underpasses) ? data.underpasses : [],
+      });
+      if (data.dest && Number.isFinite(data.dest.lat) && Number.isFinite(data.dest.lng)) {
+        setFocusTarget([(origin.lat + data.dest.lat) / 2, (origin.lng + data.dest.lng) / 2]);
+      }
+    } catch {
+      setRouteError("Could not reach routing server.");
+    } finally {
+      setRouteLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    let alive = true;
+    const pollTrails = async () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      try {
+        const res = await fetch("/api/citizen/telemetry-stream", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = await res.json();
+        const crumbs: any[] = Array.isArray(data?.breadcrumbs) ? data.breadcrumbs : [];
+        const byDev = new Map<string, { phone_model?: string; points: Array<[number, number]> }>();
+        for (const b of crumbs) {
+          if (!b || (b.status !== "SOS" && b.status !== "SOS_STREAM")) continue;
+          if (!Number.isFinite(b.lat) || !Number.isFinite(b.lng)) continue;
+          const entry = byDev.get(b.device_uuid) || { phone_model: b.phone_model, points: [] as Array<[number, number]> };
+          if (entry.points.length < 20) entry.points.push([Number(b.lat), Number(b.lng)] as [number, number]);
+          byDev.set(b.device_uuid, entry);
+        }
+        if (alive) {
+          setLiveTrackTrails(
+            Array.from(byDev.entries())
+              .filter(([, v]) => v.points.length >= 2)
+              .map(([device_uuid, v]) => ({ device_uuid, phone_model: v.phone_model, points: v.points }))
+          );
+        }
+      } catch {}
+    };
+    pollTrails();
+    const t = setInterval(pollTrails, 3000);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, []);
 
   useEffect(() => {
     if (propCollapseClusters && propCollapseClusters.length > 0) {
@@ -821,38 +963,31 @@ export default function EmergencyMap({
       ? responders
       : getRespondersForZone(activeZone);
 
-  const googleApiKey =
-    process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY ||
-    "AIzaSyBuZa36PDwWKduUlVQKPWoqPS7TiwW10EI";
-
+  // Key-free basemap stack matching the upgraded mobile app (Esri World Topo default, OSM Street, Esri Satellite).
   const basemapConfigs = {
-    hybrid: {
-      name: "Google Hybrid (Satellite + Roads)",
-      url: `https://mt{s}.google.com/vt/lyrs=y&x={x}&y={y}&z={z}&key=${googleApiKey}`,
-      subdomains: ["0", "1", "2", "3"],
-      attribution: "&copy; Google Maps",
-      maxZoom: 21,
-    },
-    satellite: {
-      name: "Google Satellite",
-      url: `https://mt{s}.google.com/vt/lyrs=s&x={x}&y={y}&z={z}&key=${googleApiKey}`,
-      subdomains: ["0", "1", "2", "3"],
-      attribution: "&copy; Google Maps",
-      maxZoom: 21,
-    },
     terrain: {
-      name: "Google Terrain (Relief)",
-      url: `https://mt{s}.google.com/vt/lyrs=p&x={x}&y={y}&z={z}&key=${googleApiKey}`,
-      subdomains: ["0", "1", "2", "3"],
-      attribution: "&copy; Google Maps",
-      maxZoom: 21,
+      name: "Terrain (Esri World Topo)",
+      url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}",
+      subdomains: [] as string[],
+      attribution: "&copy; Esri &middot; OpenStreetMap",
+      maxZoom: 19,
+      maxNativeZoom: 18,
     },
     street: {
-      name: "Google Roadmap",
-      url: `https://mt{s}.google.com/vt/lyrs=m&x={x}&y={y}&z={z}&key=${googleApiKey}`,
-      subdomains: ["0", "1", "2", "3"],
-      attribution: "&copy; Google Maps",
-      maxZoom: 21,
+      name: "Street (OpenStreetMap)",
+      url: "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+      subdomains: [] as string[],
+      attribution: "&copy; OpenStreetMap contributors",
+      maxZoom: 19,
+      maxNativeZoom: 19,
+    },
+    satellite: {
+      name: "Satellite (Esri Imagery)",
+      url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+      subdomains: [] as string[],
+      attribution: "&copy; Esri World Imagery",
+      maxZoom: 19,
+      maxNativeZoom: 18,
     },
   };
 
@@ -934,15 +1069,97 @@ export default function EmergencyMap({
         className="w-full h-full"
       >
         <MapViewController center={center} zoom={zoom} focusTarget={focusTarget} />
+        <MapClickHandler
+          enabled={pickRouteOrigin}
+          onPick={(lat, lng) => {
+            setPickRouteOrigin(false);
+            const origin = { lat, lng, label: `${lat.toFixed(4)}, ${lng.toFixed(4)}` };
+            computePhysicsRoute(physicsRoute?.mode || "shelter", origin);
+          }}
+        />
 
-        {/* Official Google Maps Live Tiles */}
+        {/* Key-free Esri World Topo / OSM Street / Esri Imagery matching mobile map */}
         <TileLayer
           key={basemap}
           attribution={basemapConfigs[basemap].attribution}
           url={basemapConfigs[basemap].url}
-          subdomains={basemapConfigs[basemap].subdomains}
           maxZoom={basemapConfigs[basemap].maxZoom}
+          maxNativeZoom={basemapConfigs[basemap].maxNativeZoom}
         />
+
+        {/* Real OSM Waterways + Mapped Underpasses + Physics Flood-Safe Route */}
+        {physicsRoute?.waterways && physicsRoute.waterways.length > 0 && (
+          <Polyline
+            positions={physicsRoute.waterways.map(([a, b]): [[number, number], [number, number]] => [
+              [a.lat, a.lng],
+              [b.lat, b.lng],
+            ])}
+            pathOptions={{ color: "#0ea5e9", weight: 3, opacity: 0.58 }}
+          />
+        )}
+        {avoidFlood &&
+          (physicsRoute?.underpasses || []).map((u, idx) => (
+            <Circle
+              key={`up_${idx}`}
+              center={[u.lat, u.lng]}
+              radius={26}
+              pathOptions={{ color: "#d97706", fillColor: "#f59e0b", fillOpacity: 0.35, weight: 2 }}
+            >
+              <Tooltip direction="top">Mapped underpass (avoided in Flood ON)</Tooltip>
+            </Circle>
+          ))}
+        {physicsRoute?.fastestLine && physicsRoute.fastestLine.length > 1 && (
+          <Polyline
+            positions={physicsRoute.fastestLine.map((p) => [p.lat, p.lng])}
+            pathOptions={{ color: "#64748b", weight: 3.5, opacity: 0.7, dashArray: "7,7" }}
+          />
+        )}
+        {physicsRoute?.line && physicsRoute.line.length > 1 && (
+          <>
+            <Polyline
+              positions={physicsRoute.line.map((p) => [p.lat, p.lng])}
+              pathOptions={{ color: "#ffffff", weight: 9, opacity: 0.92 }}
+            />
+            <Polyline
+              positions={physicsRoute.line.map((p) => [p.lat, p.lng])}
+              pathOptions={{ color: "#0284c7", weight: 5, opacity: 0.98 }}
+            />
+          </>
+        )}
+        {routeOrigin && physicsRoute && (
+          <Circle
+            center={[routeOrigin.lat, routeOrigin.lng]}
+            radius={14}
+            pathOptions={{ color: "#ffffff", weight: 2.5, fillColor: "#2563eb", fillOpacity: 1 }}
+          >
+            <Tooltip permanent direction="bottom">
+              Start: {routeOrigin.label}
+            </Tooltip>
+          </Circle>
+        )}
+        {physicsRoute?.dest && (
+          <Circle
+            center={[physicsRoute.dest.lat, physicsRoute.dest.lng]}
+            radius={16}
+            pathOptions={{ color: "#ffffff", weight: 2.5, fillColor: "#7c3aed", fillOpacity: 1 }}
+          >
+            <Tooltip permanent direction="top">
+              {physicsRoute.destLabel || "Safe Spot"}
+              {physicsRoute.gainM != null ? ` (${physicsRoute.gainM >= 0 ? "+" : ""}${physicsRoute.gainM.toFixed(1)}m)` : ""}
+            </Tooltip>
+          </Circle>
+        )}
+
+        {/* Live 500ms Emergency Breadcrumb Trails */}
+        {liveTrackTrails.map((tr) => (
+          <Polyline
+            key={`trail_${tr.device_uuid}`}
+            positions={tr.points}
+            pathOptions={{ color: "#dc2626", weight: 3.5, opacity: 0.85, dashArray: "5,4" }}
+          >
+            <Tooltip sticky>Live SOS Track: {tr.phone_model || tr.device_uuid.slice(-4)}</Tooltip>
+          </Polyline>
+        ))}
 
         {/* Active Zone Hazard Radius Overlay */}
         <Circle
@@ -1856,62 +2073,50 @@ export default function EmergencyMap({
             </div>
           </div>
 
-          {/* Basemap Selection */}
+          {/* Basemap Selection (Key-Free Mobile-Parity Stack) */}
           <div className="pt-2.5 border-t border-white/10 mt-2">
             <div className="text-[10px] font-bold uppercase text-white/60 flex items-center justify-between mb-1.5">
               <span className="flex items-center gap-1">
-                <Globe className="w-3 h-3 text-emerald-400" aria-hidden /> Google Maps
+                <Globe className="w-3 h-3 text-emerald-400" aria-hidden /> Esri / OSM Map
               </span>
               <span className="text-[9px] text-emerald-400 font-mono font-bold">● LIVE</span>
             </div>
-            <div className="grid grid-cols-4 gap-1 bg-[#161a20] p-1 rounded-xl border border-white/10">
-              <button
-                type="button"
-                onClick={() => setBasemap("hybrid")}
-                className={`px-1 py-1.5 rounded-lg text-[10px] font-bold uppercase transition flex items-center justify-center gap-0.5 cursor-pointer ${
-                  basemap === "hybrid"
-                    ? "bg-white text-[#161a20] shadow-sm"
-                    : "text-white/60 hover:text-white"
-                }`}
-                title="Google Hybrid (Satellite + Roads)"
-              >
-                <span>Hybrid</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setBasemap("satellite")}
-                className={`px-1 py-1.5 rounded-lg text-[10px] font-bold uppercase transition flex items-center justify-center gap-0.5 cursor-pointer ${
-                  basemap === "satellite"
-                    ? "bg-white text-[#161a20] shadow-sm"
-                    : "text-white/60 hover:text-white"
-                }`}
-                title="Google Satellite Recon"
-              >
-                <span>Sat</span>
-              </button>
+            <div className="grid grid-cols-3 gap-1 bg-[#161a20] p-1 rounded-xl border border-white/10">
               <button
                 type="button"
                 onClick={() => setBasemap("terrain")}
-                className={`px-1 py-1.5 rounded-lg text-[10px] font-bold uppercase transition flex items-center justify-center gap-0.5 cursor-pointer ${
+                className={`px-1 py-1.5 rounded-lg text-[10px] font-bold uppercase transition flex items-center justify-center cursor-pointer ${
                   basemap === "terrain"
                     ? "bg-white text-[#161a20] shadow-sm"
                     : "text-white/60 hover:text-white"
                 }`}
-                title="Google Mountain Relief & Contours"
+                title="Esri World Topo Relief & Contours"
               >
                 <span>Terrain</span>
               </button>
               <button
                 type="button"
                 onClick={() => setBasemap("street")}
-                className={`px-1 py-1.5 rounded-lg text-[10px] font-bold uppercase transition flex items-center justify-center gap-0.5 cursor-pointer ${
+                className={`px-1 py-1.5 rounded-lg text-[10px] font-bold uppercase transition flex items-center justify-center cursor-pointer ${
                   basemap === "street"
                     ? "bg-white text-[#161a20] shadow-sm"
                     : "text-white/60 hover:text-white"
                 }`}
-                title="Google Vector Streets Roadmap"
+                title="OpenStreetMap Streets"
               >
                 <span>Street</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setBasemap("satellite")}
+                className={`px-1 py-1.5 rounded-lg text-[10px] font-bold uppercase transition flex items-center justify-center cursor-pointer ${
+                  basemap === "satellite"
+                    ? "bg-white text-[#161a20] shadow-sm"
+                    : "text-white/60 hover:text-white"
+                }`}
+                title="Esri World Imagery Satellite"
+              >
+                <span>Sat</span>
               </button>
             </div>
           </div>
@@ -2031,16 +2236,119 @@ export default function EmergencyMap({
         </div>
       )}
 
-      {/* Floating Active Zone Banner */}
-      <div className="absolute bottom-3 left-3 z-[1000] bg-[#1b2027]/95 backdrop-blur-md border border-white/15 rounded-xl px-3.5 py-2 text-xs flex items-center gap-2.5 shadow-xl">
-        <div
-          className="w-2.5 h-2.5 rounded-full bg-white"
-        ></div>
-        <div>
-          <span className="text-white/60 font-medium">Monitoring Zone:</span>{" "}
-          <strong className="text-white font-bold">{activeZone.name}</strong>
+      {/* Mobile-Parity Flood-Safe Evacuation Control Bar (bottom-left, clears right-hand Map Layers sidebar) */}
+      <div
+        className={`absolute bottom-3 left-3 z-[1000] bg-white/95 backdrop-blur-md border border-slate-200 rounded-2xl p-2.5 shadow-xl text-slate-900 space-y-1.5 pointer-events-auto transition-all ${
+          isSidebarOpen ? "right-3 sm:right-[268px] max-w-[600px]" : "right-3 sm:right-auto max-w-[600px]"
+        }`}
+      >
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              const next = !avoidFlood;
+              setAvoidFlood(next);
+              if (physicsRoute) computePhysicsRoute(physicsRoute.mode, undefined, next, floodScenario);
+            }}
+            className={`px-2.5 py-1.5 rounded-xl text-[11px] font-extrabold transition cursor-pointer ${
+              avoidFlood ? "bg-sky-600 text-white" : "bg-slate-200 text-slate-700"
+            }`}
+          >
+            {avoidFlood ? "Flood ON" : "Shortest"}
+          </button>
+          {avoidFlood && (
+            <div className="flex items-center bg-slate-100 rounded-xl p-0.5 gap-0.5">
+              {(["dry", "rain", "flood"] as const).map((sc) => (
+                <button
+                  key={sc}
+                  type="button"
+                  onClick={() => {
+                    setFloodScenario(sc);
+                    if (physicsRoute) computePhysicsRoute(physicsRoute.mode, undefined, avoidFlood, sc);
+                  }}
+                  className={`px-2 py-1 rounded-lg text-[10px] font-bold uppercase cursor-pointer ${
+                    floodScenario === sc ? "bg-white text-slate-900 shadow-sm" : "text-slate-500 hover:text-slate-800"
+                  }`}
+                >
+                  {sc === "rain" ? "Rain" : sc === "flood" ? "Flood" : "Dry"}
+                </button>
+              ))}
+            </div>
+          )}
+          <button
+            type="button"
+            disabled={routeLoading}
+            onClick={() => computePhysicsRoute("shelter")}
+            className="px-2.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-[11px] font-extrabold cursor-pointer"
+          >
+            {routeLoading ? "Routing…" : "Safe Building"}
+          </button>
+          <button
+            type="button"
+            disabled={routeLoading}
+            onClick={() => computePhysicsRoute("peak")}
+            className="px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-[11px] font-extrabold cursor-pointer"
+          >
+            Highest Ground
+          </button>
+          <button
+            type="button"
+            onClick={() => setPickRouteOrigin((v) => !v)}
+            className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold border cursor-pointer ${
+              pickRouteOrigin
+                ? "bg-amber-100 border-amber-400 text-amber-900"
+                : "bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100"
+            }`}
+          >
+            {pickRouteOrigin ? "Tap map…" : "Pick Start"}
+          </button>
+          {physicsRoute && (
+            <button
+              type="button"
+              onClick={() => {
+                setPhysicsRoute(null);
+                setRouteError(null);
+              }}
+              className="px-2 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold cursor-pointer"
+            >
+              Clear
+            </button>
+          )}
         </div>
+        {(routeError || physicsRoute) && (
+          <div className="text-[11px] leading-snug text-slate-700 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 px-0.5">
+            {routeError ? (
+              <span className="text-red-600 font-semibold">{routeError}</span>
+            ) : physicsRoute ? (
+              <>
+                <span className="font-bold text-slate-900">{physicsRoute.destLabel}</span>
+                {physicsRoute.distanceM != null && (
+                  <span>{Math.round(physicsRoute.distanceM)} m</span>
+                )}
+                {physicsRoute.etaMin != null && <span>~{Math.max(1, Math.round(physicsRoute.etaMin))} min</span>}
+                {physicsRoute.gainM != null && (
+                  <span className="text-emerald-700 font-semibold">
+                    {physicsRoute.gainM >= 0 ? "+" : ""}
+                    {physicsRoute.gainM.toFixed(1)} m elev
+                  </span>
+                )}
+                {physicsRoute.elevationM != null && (
+                  <span className="text-slate-500">start {Math.round(physicsRoute.elevationM)} m</span>
+                )}
+                {(physicsRoute.avoidedCount || 0) > 0 && (
+                  <span className="text-amber-700 font-semibold">
+                    avoided {physicsRoute.avoidedCount} hazard{physicsRoute.avoidedCount === 1 ? "" : "s"}
+                  </span>
+                )}
+                {physicsRoute.line.length < 2 && physicsRoute.message && (
+                  <span className="text-amber-700">{physicsRoute.message}</span>
+                )}
+              </>
+            ) : null}
+          </div>
+        )}
       </div>
+
     </div>
   );
 }

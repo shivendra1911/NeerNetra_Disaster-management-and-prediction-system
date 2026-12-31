@@ -374,7 +374,7 @@ public class NeerNetraNativeMeshManager {
     private final Set<String> bleCallPeers = ConcurrentHashMap.newKeySet();
     private volatile String connectedVoicePeer = "";
     private volatile String pendingVoicePeer = "";
-    private volatile int localBatteryPct = 85;
+    private volatile int localBatteryPct = -1;
 
     // Directed next-hop ACK fallback timers + 15-min/50-pkt Store-and-Forward Outbox
     // + Meshtastic/Trickle Managed Flood suppression for 500-node 2D circles
@@ -756,6 +756,19 @@ public class NeerNetraNativeMeshManager {
         } catch (Exception ignored) {}
     }
 
+    public double getLastValidLat() { return hasLocalGps ? localLat : 0.0; }
+    public double getLastValidLng() { return hasLocalGps ? localLng : 0.0; }
+    public long getLastValidFixMs() { return hasLocalGps ? localFixMs : 0L; }
+
+    public void broadcastSignedBeaconNow() {
+        try {
+            byte[] beacon = buildGossipBeaconBytes();
+            if (beacon != null && beacon.length > 0) {
+                relayPacketToAllTransports("hb_" + System.currentTimeMillis(), beacon);
+            }
+        } catch (Exception ignored) {}
+    }
+
     public static synchronized NeerNetraNativeMeshManager getInstance(Context context) {
         if (instance == null) {
             instance = new NeerNetraNativeMeshManager(context);
@@ -1050,7 +1063,7 @@ public class NeerNetraNativeMeshManager {
                 r.lastSeen = lastSeen;
                 r.lat = obj.optDouble("lat", 0.0);
                 r.lng = obj.optDouble("lng", 0.0);
-                r.battery = obj.optInt("battery", 85);
+                r.battery = obj.optInt("battery", -1);
                 String st = obj.optString("status", "SAFE");
                 if (now - r.lastSeen > 60_000L && !"SOS".equals(st)) st = "IDLE";
                 r.status = st;
@@ -3213,8 +3226,13 @@ public class NeerNetraNativeMeshManager {
                     }
                     int heard = heardLinks.size();
                     int kThreshold = (type == PKT_SOS || type == PKT_QUORUM_ALERT || type == PKT_CALL_REQ || type == PKT_CACHE_ACK || type == PKT_CACHE_CLEAR || type == PKT_SILENT_WITNESS || type == PKT_HAZARD_PIN) ? 3 : MANAGED_FLOOD_K;
-                    // Only suppress when we have dense surroundings (>= 4 active links); edge/bridge nodes always relay!
-                    if (type != PKT_SOS && type != PKT_SILENT_WITNESS && type != PKT_QUORUM_ALERT && type != PKT_HAZARD_PIN && heard >= kThreshold && getConnectedLinkCount() >= 4) {
+                    // Only suppress when we have dense surroundings (edge/bridge nodes always relay!).
+                    // Critical packets suppress only in very dense crowds (6+ links, heard 4x) to prevent BLE airtime collapse.
+                    boolean isCriticalType = (type == PKT_SOS || type == PKT_SILENT_WITNESS || type == PKT_QUORUM_ALERT || type == PKT_HAZARD_PIN);
+                    boolean shouldSuppress = isCriticalType
+                        ? (heard >= 4 && getConnectedLinkCount() >= 6)
+                        : (heard >= kThreshold && getConnectedLinkCount() >= 4);
+                    if (shouldSuppress) {
                         Runnable pending = pendingManagedRelays.remove(msgId);
                         if (pending != null) {
                             mainHandler.removeCallbacks(pending);
@@ -3299,7 +3317,7 @@ public class NeerNetraNativeMeshManager {
                         ? peerRssiByMac.getOrDefault(fromTransportOrDevice, -65)
                         : -60;
                     if (existingPath == null || existingPath.length() <= 1) {
-                        if (type != PKT_MAP_PIN && type != PKT_HAZARD_PIN && type != PKT_TREMOR_REPORT) recordPeerContact(senderId, dr.name, rxRssi, dr.lat, dr.lng, dr.battery > 0 ? dr.battery : 85, now);
+                        if (type != PKT_MAP_PIN && type != PKT_HAZARD_PIN && type != PKT_TREMOR_REPORT) recordPeerContact(senderId, dr.name, rxRssi, dr.lat, dr.lng, dr.battery > 0 ? dr.battery : -1, now);
                     }
                     if (payloadObj != null) {
                         JSONObject hbObj = payloadObj.optJSONObject("signed_hb");
@@ -5069,11 +5087,18 @@ public class NeerNetraNativeMeshManager {
 
                 JSONArray arr = new JSONArray();
                 Map<String,Integer> submitted=new HashMap<>();
+                final int MAX_UPLOAD_CHUNK = 25;
+                int remainingDirty = 0;
                 for (DtnCacheEntry e : dirty) {
                     if(!DtnDelivery.current(e.ts,nowMs,dtnClearEpochMs))continue;
+                    if (arr.length() >= MAX_UPLOAD_CHUNK) {
+                        remainingDirty++;
+                        continue;
+                    }
                     arr.put(e.toJson());submitted.put(e.id,e.seq);
                 }
                 if(arr.length()==0)return;
+                final boolean hasMoreChunks = remainingDirty > 0;
 
                 JSONObject body = new JSONObject();
                 body.put("gateway_device_id", myNodeId);
@@ -5140,6 +5165,9 @@ public class NeerNetraNativeMeshManager {
                             // Broadcast CACHE_ACK (t=17, TTL=40) back into the mesh so offline phones show Govt Portal ✓!
                             if (broadcastAcks.length() > 0) {
                                 broadcastCacheAck(broadcastAcks, myNodeId, nowMs);
+                            }
+                            if (hasMoreChunks) {
+                                mainHandler.postDelayed(this::flushDtnCacheNow, 1200L);
                             }
                             break;
                         } else {

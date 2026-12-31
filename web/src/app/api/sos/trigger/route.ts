@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { isFirestoreConfigured } from "@/lib/firestoreStore";
+import { isFirestoreConfigured, loadFirestoreStateDoc, saveFirestoreStateDoc } from "@/lib/firestoreStore";
 import { isGenuineDevice } from "@/lib/deviceFilter";
 import { NextRequest, NextResponse } from "next/server";
 import { supabase } from "@/lib/supabase";
@@ -97,6 +97,16 @@ export async function POST(req: NextRequest) {
       if(error)throw new Error("Store unavailable");
     }catch{
       return NextResponse.json({success:false,persisted:false},{status:503,headers:corsHeaders});
+    }
+    if (status === "SAFE" && isFirestoreConfigured()) {
+      try {
+        const loaded = await loadFirestoreStateDoc<{ devices?: Record<string, any> }>("live_tracks", true);
+        if (!loaded.error && loaded.data?.devices && loaded.data.devices[device_uuid]) {
+          const devices = { ...loaded.data.devices };
+          delete devices[device_uuid];
+          await saveFirestoreStateDoc("live_tracks", { devices }, loaded.version);
+        }
+      } catch {}
     }
     global.__NEERNETRA_SOS_EVENTS__=global.__NEERNETRA_SOS_EVENTS__!.filter(e=>e.id!==eventId);
     global.__NEERNETRA_SOS_EVENTS__!.unshift(eventRecord);

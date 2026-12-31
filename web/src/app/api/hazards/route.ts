@@ -10,7 +10,7 @@ export const dynamic = "force-dynamic";
 const DOC_ID = "hazards";
 const HAZARD_TTL_MS = 2 * 3_600_000;
 const MERGE_RADIUS_M = 45;
-const MAX_ZONES = 40;
+const MAX_ZONES = 250;
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -200,7 +200,28 @@ export async function POST(req: NextRequest) {
         z.clearCount = clears.length;
         z.confirmed = confirms.length >= 2;
         z.updatedAt = Math.max(z.updatedAt, tsMs);
-      } else if (zones.length < MAX_ZONES) {
+      } else {
+        if (zones.length >= MAX_ZONES) {
+          // Evict oldest unconfirmed zone first (never drop a confirmed flood zone silently!)
+          let evictIdx = -1;
+          let oldest = Infinity;
+          for (let zi = 0; zi < zones.length; zi++) {
+            const zc = zones[zi];
+            if (!zc.confirmed && zc.updatedAt < oldest) {
+              oldest = zc.updatedAt;
+              evictIdx = zi;
+            }
+          }
+          if (evictIdx < 0) {
+            for (let zi = 0; zi < zones.length; zi++) {
+              if (zones[zi].updatedAt < oldest) {
+                oldest = zones[zi].updatedAt;
+                evictIdx = zi;
+              }
+            }
+          }
+          if (evictIdx >= 0) zones.splice(evictIdx, 1);
+        }
         zones.unshift({
           id: vote.hid,
           lat: vote.lat,

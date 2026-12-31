@@ -4,8 +4,25 @@ import { CitizenLocation } from "@/lib/types";
 import { isGenuineDevice } from "@/lib/deviceFilter";
 import { validateAdminAuth } from "@/lib/security";
 import { isValidGps } from "@/lib/sentinelState";
+import { isFirestoreConfigured, loadFirestoreStateDoc, saveFirestoreStateDoc } from "@/lib/firestoreStore";
 
 export const dynamic = "force-dynamic";
+
+const LIVE_TRACKS_DOC = "live_tracks";
+const LIVE_TRACK_TTL_MS = 15 * 60_000;
+const MAX_LIVE_DEVICES = 40;
+const MAX_POINTS_PER_DEVICE = 20;
+
+interface LiveTrackDoc {
+  devices: Record<
+    string,
+    {
+      latest: TelemetryBreadcrumb;
+      updatedAtMs: number;
+      points: TelemetryBreadcrumb[];
+    }
+  >;
+}
 
 export interface TelemetryBreadcrumb {
   id: string;
@@ -51,6 +68,26 @@ export async function GET(req: NextRequest) {
 
   if (deviceId) {
     stream = stream.filter((b) => b.device_uuid === deviceId);
+  }
+
+  // Merge durable sub-second emergency tracks (1 Firestore read, 1s cache — works across all Vercel instances!)
+  if (isFirestoreConfigured()) {
+    try {
+      const liveRes = await loadFirestoreStateDoc<LiveTrackDoc>(LIVE_TRACKS_DOC, false, 1000);
+      const devices = liveRes.data?.devices || {};
+      const cutoff = Date.now() - LIVE_TRACK_TTL_MS;
+      for (const [uid, rec] of Object.entries(devices)) {
+        if (!rec || rec.updatedAtMs < cutoff) continue;
+        if (deviceId && uid !== deviceId) continue;
+        for (const pt of rec.points || []) {
+          if (pt && pt.device_uuid && isValidGps(pt.lat, pt.lng) && isGenuineDevice(pt.device_uuid, pt.phone_model)) {
+            if (!stream.some((s) => s.id === pt.id || (s.device_uuid === pt.device_uuid && s.timestamp === pt.timestamp))) {
+              stream.push(pt);
+            }
+          }
+        }
+      }
+    } catch {}
   }
 
   // Also pull latest breadcrumbs from Supabase sos_alerts (with fast timeout)
@@ -278,8 +315,46 @@ export async function POST(req: NextRequest) {
       global.__NEERNETRA_CITIZENS__.unshift(citizen);
     }
 
-    // Persist point to cloud store (throttled to 1 per 30s per device for non-SOS breadcrumbs
-    // so 5s streams never crowd out 24h DTN cache / collapse / landslide docs!)
+    const isEmergency = status === "SOS" || status === "SOS_STREAM";
+
+    // Persist active emergency tracks to single Firestore doc `neernetra_state/live_tracks`
+    // (1 doc overwrite at up to 500ms cadence per active SOS device; keeps `sos_alerts` unflooded!)
+    if (isEmergency && isFirestoreConfigured()) {
+      try {
+        const lastLiveMap: Map<string, number> =
+          (global as any).__NEERNETRA_LAST_LIVE_TRACK_WRITE__ ||
+          ((global as any).__NEERNETRA_LAST_LIVE_TRACK_WRITE__ = new Map<string, number>());
+        const nowMs = Date.now();
+        const prevMs = lastLiveMap.get(device_uuid) || 0;
+        if (nowMs - prevMs >= 450) {
+          lastLiveMap.set(device_uuid, nowMs);
+          for (let attempt = 0; attempt < 2; attempt++) {
+            const loaded = await loadFirestoreStateDoc<LiveTrackDoc>(LIVE_TRACKS_DOC, true);
+            if (loaded.error) break;
+            const devices = { ...(loaded.data?.devices || {}) };
+            const cutoff = nowMs - LIVE_TRACK_TTL_MS;
+            for (const [k, v] of Object.entries(devices)) {
+              if (!v || v.updatedAtMs < cutoff) delete devices[k];
+            }
+            const cur = devices[device_uuid];
+            const pts = [breadcrumb, ...(cur?.points || []).filter((p) => p.timestamp !== breadcrumb.timestamp)].slice(0, MAX_POINTS_PER_DEVICE);
+            devices[device_uuid] = { latest: breadcrumb, updatedAtMs: nowMs, points: pts };
+            const keys = Object.keys(devices);
+            if (keys.length > MAX_LIVE_DEVICES) {
+              keys.sort((a, b) => devices[a].updatedAtMs - devices[b].updatedAtMs);
+              for (const k of keys.slice(0, keys.length - MAX_LIVE_DEVICES)) delete devices[k];
+            }
+            const saved = await saveFirestoreStateDoc(LIVE_TRACKS_DOC, { devices }, loaded.version);
+            if (saved.ok) break;
+            if (!String(saved.error || "").includes("409") && !String(saved.error || "").includes("412")) break;
+          }
+        }
+      } catch (ltErr) {
+        console.debug("[TelemetryStream API] live_tracks persistence notice:", ltErr);
+      }
+    }
+
+    // Also persist periodic point to `sos_alerts` (max 1/60s for non-SOS or SOS_STREAM so sos_alerts stays clean)
     try {
       const lastMap: Map<string, number> =
         (global as any).__NEERNETRA_LAST_TELEMETRY_CLOUD_WRITE__ ||
@@ -296,14 +371,17 @@ export async function POST(req: NextRequest) {
           lng: Number(lng),
           status,
           sos_type,
-          notes: `${resolvedModel} | 5s Stream | ${accLabel} | ${altLabel}`,
+          notes: `${resolvedModel} | ${isEmergency ? "Live SOS Stream" : "Periodic"} | ${accLabel} | ${altLabel}`,
         });
       }
     } catch (dbErr) {
       console.debug("[TelemetryStream API] Cloud persistence notice:", dbErr);
     }
 
-    return NextResponse.json({ success: true, breadcrumb, active_citizens: global.__NEERNETRA_CITIZENS__.length }, { headers: corsHeaders });
+    return NextResponse.json(
+      { success: true, durable_emergency: isEmergency && isFirestoreConfigured(), breadcrumb, active_citizens: global.__NEERNETRA_CITIZENS__.length },
+      { headers: corsHeaders }
+    );
   } catch (err: any) {
     return NextResponse.json({ error: err.message }, { status: 500, headers: corsHeaders });
   }

@@ -3,8 +3,9 @@
  * Replaces scattered hardcoded/stale LAN IPs with prioritized cloud + LAN + emulator targets.
  */
 
-export const SUPABASE_REST_URL = 'https://nratutjgjodkbysxyxem.supabase.co/rest/v1';
-export const SUPABASE_ANON_KEY = 'sb_publishable_sqCaR-QnTPSE2PVW3FmCtg_AKwBWJpN';
+// Direct Supabase endpoint removed (DNS defunct); all cloud calls route through the Vercel HTTPS API.
+export const SUPABASE_REST_URL = '';
+export const SUPABASE_ANON_KEY = '';
 
 export const CLOUD_ENDPOINTS: string[] = [
   'https://data-sih-three.vercel.app',

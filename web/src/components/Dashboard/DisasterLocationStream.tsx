@@ -77,14 +77,25 @@ export default function DisasterLocationStream() {
     }
   };
 
+  const hasActiveEmergency = useMemo(
+    () =>
+      breadcrumbs.some(
+        (b) =>
+          (b.status === "SOS" || b.status === "SOS_STREAM") &&
+          Date.now() - (Date.parse(b.timestamp) || 0) < 15 * 60_000
+      ),
+    [breadcrumbs]
+  );
+
   useEffect(() => {
     fetchStream();
+    const pollMs = hasActiveEmergency ? 2000 : 10000;
     const interval = setInterval(() => {
       if (typeof document !== "undefined" && document.hidden) return;
       fetchStream();
-    }, 10000);
+    }, pollMs);
     return () => clearInterval(interval);
-  }, []);
+  }, [hasActiveEmergency]);
 
   // Group breadcrumbs strictly by real connected device_uuid
   const detectedNodes = useMemo(() => {

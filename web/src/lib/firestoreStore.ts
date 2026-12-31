@@ -36,7 +36,7 @@ const STATE_COLLECTION = "neernetra_state";
 const READ_CACHE_TTL_MS = 12_000; // Share 1 Firestore query across all routes for 12s
 const STATE_CACHE_TTL_MS = 6_000; // Single-doc read (1 read!) cached for 6s
 const RATE_LIMIT_BACKOFF_MS = 15_000;
-const QUERY_LIMIT = 40;
+const QUERY_LIMIT = 150;
 
 function getCache(): CacheState {
   if (!global.__NEERNETRA_FS_CACHE__) {
@@ -478,7 +478,8 @@ const STATE_DOC_BACKOFF_MS = 20_000;
 /** 1-read Firestore single-document loader with single-flight dedup & 429 backoff. */
 export async function loadFirestoreStateDoc<T = any>(
   docId: string,
-  bypassCache = false
+  bypassCache = false,
+  ttlMsOverride?: number
 ): Promise<{ data: T | null; error: string | null; version?: string | null }> {
   const creds = getCreds();
   if (!creds) return { data: null, error: "Firestore not configured" };
@@ -488,7 +489,8 @@ export async function loadFirestoreStateDoc<T = any>(
   const map = global.__NEERNETRA_FS_STATE_DOCS__;
   const existing = map.get(docId);
   const now = Date.now();
-  if (!bypassCache && existing && existing.fetchedAtMs > 0 && now - existing.fetchedAtMs < STATE_DOC_TTL_MS) {
+  const effectiveTtl = ttlMsOverride ?? STATE_DOC_TTL_MS;
+  if (!bypassCache && existing && existing.fetchedAtMs > 0 && now - existing.fetchedAtMs < effectiveTtl) {
     return { data: existing.payload as T, error: null };
   }
   if (existing && now < existing.backoffUntilMs) {

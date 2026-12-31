@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { supabase } from "@/lib/supabase";
 import { isGenuineDevice } from "@/lib/deviceFilter";
 import { isValidGps } from "@/lib/sentinelState";
+import { isFirestoreConfigured, loadFirestoreStateDoc, saveFirestoreStateDoc } from "@/lib/firestoreStore";
 
 export const dynamic = "force-dynamic";
 
@@ -49,6 +50,18 @@ export async function POST(req: NextRequest) {
 
     if (error) {
       return NextResponse.json({ ok: false, persisted: false }, { status: 503, headers: corsHeaders });
+    }
+
+    // Clear active sub-second SOS live track immediately when citizen marks safe!
+    if (status === "SAFE" && isFirestoreConfigured()) {
+      try {
+        const loaded = await loadFirestoreStateDoc<{ devices?: Record<string, any> }>("live_tracks", true);
+        if (!loaded.error && loaded.data?.devices && loaded.data.devices[device_uuid]) {
+          const devices = { ...loaded.data.devices };
+          delete devices[device_uuid];
+          await saveFirestoreStateDoc("live_tracks", { devices }, loaded.version);
+        }
+      } catch {}
     }
 
     return NextResponse.json(

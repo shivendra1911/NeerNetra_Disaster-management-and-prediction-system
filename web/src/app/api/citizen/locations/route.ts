@@ -52,6 +52,45 @@ export async function GET(req: NextRequest) {
 
   let result = [...(global.__NEERNETRA_CITIZENS__ || [])];
 
+  // 0a. Merge durable sub-second emergency live tracks (1-read Firestore doc, 1s cache!)
+  if (isFirestoreConfigured()) {
+    try {
+      const liveRes = await loadFirestoreStateDoc<{ devices?: Record<string, { latest?: any; updatedAtMs?: number }> }>("live_tracks", false, 1000);
+      const devices = liveRes.data?.devices || {};
+      const nowMs = Date.now();
+      const cutoff = nowMs - 15 * 60_000;
+      for (const [uid, rec] of Object.entries(devices)) {
+        const pt = rec?.latest;
+        if (!pt || !rec.updatedAtMs || rec.updatedAtMs < cutoff || !isValidGps(pt.lat, pt.lng)) continue;
+        if (!isGenuineDevice(uid, pt.phone_model)) continue;
+        const minsAgo = Math.max(0, Math.round((nowMs - rec.updatedAtMs) / 60000));
+        const liveCit: CitizenLocation = {
+          id: `cit-${uid.replace(/[^a-zA-Z0-9_-]/g, "")}`,
+          device_uuid: uid,
+          name: pt.phone_model || `Citizen [${uid.slice(-4)}]`,
+          phone: "",
+          lat: Number(pt.lat),
+          lng: Number(pt.lng),
+          is_live: nowMs - rec.updatedAtMs < 30_000,
+          last_seen_minutes_ago: minsAgo,
+          accuracy_radius_m: pt.accuracy ?? undefined,
+          drift_radius_m: 0,
+          status: "SOS",
+          sos_type: pt.sos_type || "SOS_LIVE_TRACK",
+          mesh_hops: 0,
+          medical_distress: "NONE",
+          captured_at_iso: pt.timestamp || new Date(rec.updatedAtMs).toISOString(),
+        };
+        const idx = result.findIndex((c) => c.device_uuid.toLowerCase() === uid.toLowerCase());
+        if (idx >= 0) {
+          result[idx] = { ...result[idx], ...liveCit, battery_pct: result[idx].battery_pct };
+        } else {
+          result.unshift(liveCit);
+        }
+      }
+    } catch {}
+  }
+
   // 0. Always merge persisted DTN Cache (1-read Firestore state doc!) with refreshed ages
   if (isFirestoreConfigured()) {
     try {

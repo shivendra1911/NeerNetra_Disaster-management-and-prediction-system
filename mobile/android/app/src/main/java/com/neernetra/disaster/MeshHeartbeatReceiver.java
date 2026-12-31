@@ -3,41 +3,46 @@ package com.neernetra.disaster;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
-import android.content.SharedPreferences;
-import android.os.Build;
+import android.content.IntentFilter;
+import android.os.BatteryManager;
 import android.os.PowerManager;
 import android.util.Log;
 
-import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
-import java.text.SimpleDateFormat;
-import java.util.Date;
-import java.util.Locale;
-import java.util.TimeZone;
 
 /**
  * MeshHeartbeatReceiver
  * =====================
  * BroadcastReceiver triggered by AlarmManager.setExactAndAllowWhileIdle() every 15 minutes.
- * Guarantees Doze-proof 24/7 background persistence:
- *  1. Pokes Bluetooth and Wi-Fi radios to prevent deep Doze network suspension.
- *  2. Transmits native heartbeat beacons to local BLE & Wi-Fi mesh.
- *  3. Ingests periodic telemetry directly to cloud (Supabase / FastAPI / Next.js) so NDRF
- *     disaster portal presence counters never drop devices when the app is closed for hours.
- *  4. Reschedules the next exact heartbeat alarm.
+ * Guarantees Doze-proof 24/7 background persistence WITHOUT fabricated coordinates or battery:
+ *  1. Pokes Bluetooth and Wi-Fi radios and triggers a signed native gossip beacon.
+ *  2. Sends real cached GPS + real battery level to the HTTPS portal ONLY when a real fix exists.
+ *  3. Reschedules the next exact heartbeat alarm.
  */
 public class MeshHeartbeatReceiver extends BroadcastReceiver {
 
     private static final String TAG = "MeshHeartbeatReceiver";
     public static final String ACTION_MESH_HEARTBEAT = "com.neernetra.disaster.ACTION_MESH_HEARTBEAT";
+    private static final String PORTAL_SYNC_URL = "https://data-sih-three.vercel.app/api/location/sync";
 
-    private static final String SUPABASE_REST_URL = "https://nratutjgjodkbysxyxem.supabase.co/rest/v1";
-    private static final String SUPABASE_ANON_KEY = "sb_publishable_sqCaR-QnTPSE2PVW3FmCtg_AKwBWJpN";
+    private static int readRealBatteryPct(Context context) {
+        try {
+            Intent bat = context.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            if (bat != null) {
+                int level = bat.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+                int scale = bat.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
+                if (level >= 0 && scale > 0) {
+                    return Math.max(1, Math.min(100, (level * 100) / scale));
+                }
+            }
+        } catch (Exception ignored) {}
+        return -1;
+    }
 
     @Override
     public void onReceive(Context context, Intent intent) {
@@ -45,55 +50,32 @@ public class MeshHeartbeatReceiver extends BroadcastReceiver {
             return;
         }
 
-        Log.i(TAG, "⏰ [15-Min Doze-Proof Heartbeat] Triggered via AlarmManager.setExactAndAllowWhileIdle");
+        Log.i(TAG, "[15-Min Heartbeat] Triggered via AlarmManager.setExactAndAllowWhileIdle");
 
-        // 1. Acquire temporary partial wake lock to complete background tasks
         PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
         PowerManager.WakeLock wakeLock = null;
         if (pm != null) {
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "neernetra:HeartbeatWakeLock");
-            wakeLock.acquire(15000); // 15 seconds max
+            wakeLock.acquire(15000);
         }
 
         final PowerManager.WakeLock finalWakeLock = wakeLock;
 
         new Thread(() -> {
             try {
-                // 2. Poke and ensure native mesh radios remain active
                 NeerNetraNativeMeshManager nativeMesh = NeerNetraNativeMeshManager.getInstance(context);
                 nativeMesh.pokeRadio();
+                nativeMesh.broadcastSignedBeaconNow();
 
-                // 3. Broadcast native heartbeat packet across BLE Centrals, Peripherals, and Wi-Fi
                 String nodeId = NeerNetraNativeMeshManager.getOrCreateLocalNodeId(context);
                 String nodeName = NeerNetraNativeMeshManager.getLocalNodeName(context, nodeId);
+                int realBattery = readRealBatteryPct(context);
 
-                JSONObject helloPayload = new JSONObject();
-                helloPayload.put("id", nodeId);
-                helloPayload.put("name", nodeName);
-                helloPayload.put("isAck", false);
-                helloPayload.put("battery", 85);
-                helloPayload.put("isHeartbeat", true);
-
-                JSONObject envelope = new JSONObject();
-                envelope.put("t", 1); // BLEMsgType.HELLO
-                envelope.put("m", "hb_" + System.currentTimeMillis() + "_" + nodeId.substring(0, Math.min(6, nodeId.length())));
-                envelope.put("s", nodeId);
-                envelope.put("d", "BROADCAST");
-                envelope.put("ttl", 5);
-                envelope.put("p", helloPayload.toString());
-
-                byte[] packetBytes = envelope.toString().getBytes(StandardCharsets.UTF_8);
-                nativeMesh.relayPacketToAllTransports(envelope.getString("m"), packetBytes);
-
-                // 4. Send background HTTP sync to Supabase & Web portal if internet available
-                sendBackgroundHttpTelemetry(nodeId, nodeName);
-
+                sendBackgroundHttpTelemetry(nativeMesh, nodeId, nodeName, realBattery);
             } catch (Exception e) {
                 Log.w(TAG, "Heartbeat routine warning: " + e.getMessage());
             } finally {
-                // 5. Reschedule next exact 15-minute heartbeat alarm
                 NeerNetraMeshService.schedulePeriodicMeshHeartbeatAlarm(context);
-
                 if (finalWakeLock != null && finalWakeLock.isHeld()) {
                     try { finalWakeLock.release(); } catch (Exception ignored) {}
                 }
@@ -101,47 +83,49 @@ public class MeshHeartbeatReceiver extends BroadcastReceiver {
         }, "NeerNetra-HeartbeatWorker").start();
     }
 
-    private void sendBackgroundHttpTelemetry(String nodeId, String nodeName) {
+    private void sendBackgroundHttpTelemetry(NeerNetraNativeMeshManager nativeMesh, String nodeId, String nodeName, int batteryPct) {
+        double lat = nativeMesh.getLastValidLat();
+        double lng = nativeMesh.getLastValidLng();
+        long fixMs = nativeMesh.getLastValidFixMs();
+        long ageMs = System.currentTimeMillis() - fixMs;
+        // Never upload fabricated coordinates or stale > 6h fixes
+        if (fixMs <= 0L || ageMs > 6L * 3600_000L || (Math.abs(lat) < 0.001 && Math.abs(lng) < 0.001)) {
+            Log.d(TAG, "Skipping background HTTP sync — no fresh real GPS fix cached.");
+            return;
+        }
+        HttpURLConnection conn = null;
         try {
-            SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US);
-            sdf.setTimeZone(TimeZone.getTimeZone("UTC"));
-            String nowIso = sdf.format(new Date());
+            URL url = new URL(PORTAL_SYNC_URL);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setRequestMethod("POST");
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setConnectTimeout(4000);
+            conn.setReadTimeout(4000);
+            conn.setDoOutput(true);
 
-            // Push to Supabase Cloud sos_alerts (Presence check-in)
-            URL supaUrl = new URL(SUPABASE_REST_URL + "/sos_alerts");
-            HttpURLConnection supaConn = (HttpURLConnection) supaUrl.openConnection();
-            supaConn.setRequestMethod("POST");
-            supaConn.setRequestProperty("apikey", SUPABASE_ANON_KEY);
-            supaConn.setRequestProperty("Authorization", "Bearer " + SUPABASE_ANON_KEY);
-            supaConn.setRequestProperty("Content-Type", "application/json");
-            supaConn.setRequestProperty("Prefer", "return=minimal");
-            supaConn.setConnectTimeout(5000);
-            supaConn.setReadTimeout(5000);
-            supaConn.setDoOutput(true);
+            JSONObject body = new JSONObject();
+            body.put("device_uuid", nodeId);
+            body.put("name", nodeName);
+            body.put("lat", lat);
+            body.put("lng", lng);
+            body.put("status", "SAFE");
+            body.put("sos_type", "CHECKIN");
+            if (batteryPct > 0) body.put("battery_pct", batteryPct);
+            body.put("notes", nodeName + " | 15-min background heartbeat");
 
-            JSONArray alertArr = new JSONArray();
-            JSONObject alertObj = new JSONObject();
-            alertObj.put("device_id", nodeId);
-            alertObj.put("lat", 27.6015);
-            alertObj.put("lng", 77.5975);
-            alertObj.put("sos_type", "CHECKIN");
-            alertObj.put("status", "LOCATION_TRACKING");
-            alertObj.put("battery_level", 85);
-            alertObj.put("notes", nodeName + " | 15-min background native heartbeat");
-            alertArr.put(alertObj);
-
-            byte[] outBytes = alertArr.toString().getBytes(StandardCharsets.UTF_8);
-            try (OutputStream os = supaConn.getOutputStream()) {
+            byte[] outBytes = body.toString().getBytes(StandardCharsets.UTF_8);
+            try (OutputStream os = conn.getOutputStream()) {
                 os.write(outBytes);
                 os.flush();
             }
 
-            int code = supaConn.getResponseCode();
-            supaConn.disconnect();
-            Log.d(TAG, "Native cloud heartbeat sent to Supabase (HTTP " + code + ")");
-
+            int code = conn.getResponseCode();
+            Log.d(TAG, "Background heartbeat sent to portal (HTTP " + code + ")");
         } catch (Exception e) {
-            Log.d(TAG, "Offline or no network during heartbeat cloud sync: " + e.getMessage());
+            Log.d(TAG, "Offline during heartbeat cloud sync: " + e.getMessage());
+        } finally {
+            if (conn != null) conn.disconnect();
         }
     }
 }

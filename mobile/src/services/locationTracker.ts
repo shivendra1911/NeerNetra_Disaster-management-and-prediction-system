@@ -96,73 +96,34 @@ export const syncCurrentLocationToBackend = async (deviceUuid: string, zoneId: s
     await saveLastKnownLocation(payload);
     setNativeLocalLocation(lat, lng, accuracy ?? 999, fixTime).catch(() => {});
 
-    // Parallel push to Supabase Cloud and local/cloud web endpoints
-    const SUPABASE_REST_URL = 'https://nratutjgjodkbysxyxem.supabase.co/rest/v1';
-    const SUPABASE_ANON_KEY = 'sb_publishable_sqCaR-QnTPSE2PVW3FmCtg_AKwBWJpN';
+    // Push to HTTPS portal only (no dead Supabase DNS or hardcoded dev LAN IPs in production)
+    const syncEndpoints = Array.from(
+      new Set([
+        BASE_URL.replace(/\/+$/, ''),
+        'https://data-sih-three.vercel.app',
+      ])
+    ).map((b) => `${b}/api/location/sync`);
 
-    const syncEndpoints = [
-      'https://data-sih-three.vercel.app/api/location/sync',
-      `${BASE_URL}/api/location/sync`,
-      'http://192.168.31.205:3000/api/location/sync',
-      'http://127.0.0.1:3000/api/location/sync',
-    ];
-
-    await Promise.allSettled([
-      // 1. Supabase Cloud push (non-blocking, 1500ms timeout)
-      (async () => {
-        try {
-          const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), 1500);
-          await fetch(`${SUPABASE_REST_URL}/sos_alerts`, {
-            method: 'POST',
-            headers: {
-              apikey: SUPABASE_ANON_KEY,
-              Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
-              'Content-Type': 'application/json',
-              Prefer: 'return=minimal',
-            },
-            signal: controller.signal,
-            body: JSON.stringify([
-              {
-                device_id: deviceUuid,
-                lat,
-                lng,
-                sos_type: 'CHECKIN',
-                status: 'LOCATION_TRACKING',
-                battery_level: payload.battery_level ?? null,
-                notes: `${phoneModel} | Periodic live GPS location check-in`,
-              },
-            ]),
-          });
-          clearTimeout(timeoutId);
-        } catch {}
-      })(),
-
-      // 2. Gateway API push to local/Wi-Fi/Vercel web portal
-      (async () => {
-        for (const url of syncEndpoints) {
-          try {
-            const controller = new AbortController();
-            const isCloud = url.startsWith('https://');
-            const timeoutId = setTimeout(() => controller.abort(), isCloud ? 3500 : 1200);
-            const response = await fetch(url, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              signal: controller.signal,
-              body: JSON.stringify({
-                ...payload,
-                notes: `${phoneModel} | Periodic live GPS location check-in`,
-              }),
-            });
-            clearTimeout(timeoutId);
-            if (response.ok) {
-              console.log('[LocationTracker] Location sync reached gateway:', url);
-              break;
-            }
-          } catch {}
+    for (const url of syncEndpoints) {
+      try {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 3500);
+        const response = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            ...payload,
+            notes: `${phoneModel} | Periodic live GPS location check-in`,
+          }),
+        });
+        clearTimeout(timeoutId);
+        if (response.ok) {
+          console.log('[LocationTracker] Location sync reached gateway:', url);
+          break;
         }
-      })(),
-    ]);
+      } catch {}
+    }
 
     return true;
   } catch (err) {
@@ -197,92 +158,187 @@ export const stopPeriodicLocationTracker = () => {
 };
 
 let highFrequencyDisasterTimer: any = null;
+let emergencyWatchSub: Location.LocationSubscription | null = null;
+let emergencyInFlight = false;
+let emergencyActiveDevice: string | null = null;
+let emergencyReason = 'SOS_LIVE_TRACK';
+let latestEmergencyFix: {
+  lat: number;
+  lng: number;
+  altitude: number | null;
+  accuracy: number | null;
+  speed: number | null;
+  timestamp: number;
+  dirty: boolean;
+} | null = null;
+let lastEmergencyPushAtMs = 0;
 
-export const start5SecDisasterLocationStream = (deviceUuid: string) => {
-  if (highFrequencyDisasterTimer) return;
-  console.log('[LocationTracker] 🔴 Starting 5-Second Disaster GPS Telemetry Stream...');
-  
-  const pushLocationBreadcrumb = async () => {
+/**
+ * Adaptive 500 ms Emergency Live Telemetry Stream (ONLY runs during active SOS / siren / red-zone).
+ * - Uses Location.watchPositionAsync({ accuracy: High, timeInterval: 500, distanceInterval: 0 })
+ *   so consumer Android GPS chips emit at their maximum native rate (~1 Hz) without piling up
+ *   overlapping getCurrentPositionAsync calls.
+ * - Flushes at up to 500 ms whenever a fresh GPS fix arrives (or a 2 s keepalive heartbeat when
+ *   stationary) with a strict in-flight lock so requests never overlap.
+ * - Stops immediately when the citizen marks safe or the emergency clears.
+ */
+export const start5SecDisasterLocationStream = (
+  deviceUuid: string,
+  reason: string = 'SOS_LIVE_TRACK'
+) => {
+  if (highFrequencyDisasterTimer && emergencyActiveDevice === deviceUuid) {
+    emergencyReason = reason;
+    return;
+  }
+  stop5SecDisasterLocationStream();
+  emergencyActiveDevice = deviceUuid;
+  emergencyReason = reason;
+  lastEmergencyPushAtMs = 0;
+  console.log('[LocationTracker] Starting adaptive 500ms Emergency GPS Telemetry Stream:', reason);
+
+  const seedFromLastKnown = async () => {
     try {
-      let lat: number | null = null;
-      let lng: number | null = null;
-      let altitude: number | null = null;
-      let accuracy: number | null = null;
-    let fixTime = 0;
-      let speed: number | null = null;
-
       const { status } = await Location.requestForegroundPermissionsAsync();
-      if (status === 'granted') {
-        try {
-          const lastLoc = await Location.getLastKnownPositionAsync({maxAge:60000,requiredAccuracy:100});
-          if (lastLoc?.coords && !lastLoc.mocked && Math.abs(Date.now()-lastLoc.timestamp)<90000 && (Math.abs(lastLoc.coords.latitude) > 0.001 || Math.abs(lastLoc.coords.longitude) > 0.001)) {
-            lat = lastLoc.coords.latitude;
-            lng = lastLoc.coords.longitude;
-            altitude = lastLoc.coords.altitude;
-            accuracy = lastLoc.coords.accuracy;
-          fixTime = lastLoc.timestamp;
-            speed = lastLoc.coords.speed;
-          }
-        } catch {}
+      if (status !== 'granted' || emergencyActiveDevice !== deviceUuid) return;
 
-        try {
-          const freshPromise = Location.getCurrentPositionAsync({
-            accuracy: Location.Accuracy.Balanced,
-          });
-          const timeoutPromise = new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500));
-          const fresh: any = await Promise.race([freshPromise, timeoutPromise]);
-          if (fresh?.coords && !fresh.mocked && Math.abs(Date.now()-fresh.timestamp)<90000 && (Math.abs(fresh.coords.latitude) > 0.001 || Math.abs(fresh.coords.longitude) > 0.001)) {
-            lat = fresh.coords.latitude;
-            lng = fresh.coords.longitude;
-            altitude = fresh.coords.altitude;
-            accuracy = fresh.coords.accuracy;
-          fixTime = fresh.timestamp;
-            speed = fresh.coords.speed;
-          }
-        } catch {}
+      const last = await Location.getLastKnownPositionAsync({ maxAge: 60000, requiredAccuracy: 100 });
+      if (
+        last?.coords &&
+        !last.mocked &&
+        Math.abs(Date.now() - last.timestamp) < 90000 &&
+        (Math.abs(last.coords.latitude) > 0.001 || Math.abs(last.coords.longitude) > 0.001)
+      ) {
+        latestEmergencyFix = {
+          lat: last.coords.latitude,
+          lng: last.coords.longitude,
+          altitude: last.coords.altitude ?? null,
+          accuracy: last.coords.accuracy ?? null,
+          speed: last.coords.speed ?? null,
+          timestamp: last.timestamp,
+          dirty: true,
+        };
+        setNativeLocalLocation(
+          last.coords.latitude,
+          last.coords.longitude,
+          last.coords.accuracy ?? 999,
+          last.timestamp
+        ).catch(() => {});
       }
 
-      if (lat === null || lng === null) {
-        const cached = await getLastKnownLocation();
-        if (cached && Math.abs(Date.now()-Date.parse(cached.last_synced_at))<60000 && (Math.abs(cached.lat) > 0.001 || Math.abs(cached.lng) > 0.001)) {
-          lat = cached.lat;
-          lng = cached.lng;
-          altitude = cached.altitude ?? null;
-          accuracy = cached.accuracy ?? null;
-        fixTime=Date.parse(cached.last_synced_at);
-        } else {
-          return;
+      const sub = await Location.watchPositionAsync(
+        {
+          accuracy: Location.Accuracy.High,
+          timeInterval: 500,
+          distanceInterval: 0,
+        },
+        (loc) => {
+          if (emergencyActiveDevice !== deviceUuid) return;
+          if (!loc?.coords || loc.mocked) return;
+          const { latitude, longitude, altitude, accuracy, speed } = loc.coords;
+          if (Math.abs(latitude) <= 0.001 && Math.abs(longitude) <= 0.001) return;
+          latestEmergencyFix = {
+            lat: latitude,
+            lng: longitude,
+            altitude: altitude ?? null,
+            accuracy: accuracy ?? null,
+            speed: speed ?? null,
+            timestamp: loc.timestamp || Date.now(),
+            dirty: true,
+          };
+          setNativeLocalLocation(latitude, longitude, accuracy ?? 999, loc.timestamp || Date.now()).catch(() => {});
         }
+      );
+
+      if (emergencyActiveDevice !== deviceUuid) {
+        sub.remove();
+        return;
       }
-
-      const phoneModel = getDeviceModelName();
-
-      await sendHighFrequencyTelemetry({
-        device_uuid: deviceUuid,
-        lat,
-        lng,
-        altitude,
-        accuracy,
-        speed,
-        phone_model: phoneModel,
-        status: 'SOS_STREAM',
-        sos_type: 'LOCATION_TRACKING',
-        timestamp: new Date(fixTime).toISOString(),
-      });
-      console.log('[LocationTracker] 📍 5s Breadcrumb sent:', lat, lng, 'Accuracy:', accuracy);
+      emergencyWatchSub = sub;
     } catch (err) {
-      console.debug('[LocationTracker] 5s stream cycle error:', err);
+      console.debug('[LocationTracker] Emergency watch setup warning:', err);
     }
   };
 
-  pushLocationBreadcrumb();
-  highFrequencyDisasterTimer = setInterval(pushLocationBreadcrumb, 5000);
+  const pushTick = async () => {
+    if (emergencyInFlight || !emergencyActiveDevice) return;
+    let fix = latestEmergencyFix;
+    if (!fix) {
+      const cached = await getLastKnownLocation();
+      const cachedMs = cached ? Date.parse(cached.last_synced_at) : 0;
+      if (
+        cached &&
+        Number.isFinite(cachedMs) &&
+        Math.abs(Date.now() - cachedMs) < 90000 &&
+        (Math.abs(cached.lat) > 0.001 || Math.abs(cached.lng) > 0.001)
+      ) {
+        fix = {
+          lat: cached.lat,
+          lng: cached.lng,
+          altitude: cached.altitude ?? null,
+          accuracy: cached.accuracy ?? null,
+          speed: null,
+          timestamp: cachedMs,
+          dirty: true,
+        };
+        latestEmergencyFix = fix;
+      } else {
+        return;
+      }
+    }
+
+    const nowMs = Date.now();
+    // Push on every fresh GPS fix (up to 500ms cadence), or 2s keepalive while stationary in SOS
+    if (!fix.dirty && nowMs - lastEmergencyPushAtMs < 2000) return;
+
+    emergencyInFlight = true;
+    const sentFixTime = fix.timestamp;
+    fix.dirty = false;
+    lastEmergencyPushAtMs = nowMs;
+    try {
+      await sendHighFrequencyTelemetry({
+        device_uuid: deviceUuid,
+        lat: fix.lat,
+        lng: fix.lng,
+        altitude: fix.altitude,
+        accuracy: fix.accuracy,
+        speed: fix.speed,
+        phone_model: getDeviceModelName(),
+        status: 'SOS_STREAM',
+        sos_type: emergencyReason,
+        timestamp: new Date(sentFixTime).toISOString(),
+      });
+    } catch (err) {
+      if (latestEmergencyFix && latestEmergencyFix.timestamp === sentFixTime) {
+        latestEmergencyFix.dirty = true;
+      }
+      console.debug('[LocationTracker] 500ms stream cycle error:', err);
+    } finally {
+      emergencyInFlight = false;
+    }
+  };
+
+  seedFromLastKnown();
+  pushTick();
+  highFrequencyDisasterTimer = setInterval(pushTick, 500);
 };
 
 export const stop5SecDisasterLocationStream = () => {
+  emergencyActiveDevice = null;
   if (highFrequencyDisasterTimer) {
     clearInterval(highFrequencyDisasterTimer);
     highFrequencyDisasterTimer = null;
-    console.log('[LocationTracker] 5-Second Disaster GPS Telemetry Stream stopped.');
+    console.log('[LocationTracker] Adaptive 500ms Emergency GPS Telemetry Stream stopped.');
   }
+  if (emergencyWatchSub) {
+    try {
+      emergencyWatchSub.remove();
+    } catch {}
+    emergencyWatchSub = null;
+  }
+  latestEmergencyFix = null;
+  emergencyInFlight = false;
+  lastEmergencyPushAtMs = 0;
 };
+
+export const startEmergencyLiveLocationStream = start5SecDisasterLocationStream;
+export const stopEmergencyLiveLocationStream = stop5SecDisasterLocationStream;

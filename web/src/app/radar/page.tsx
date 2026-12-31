@@ -607,6 +607,16 @@ export default function TacticalRadarPage() {
                 </div>
 
                 <div className="space-y-3 max-h-[560px] overflow-y-auto pr-1">
+                  {activeSafeRoutes.length === 0 && (
+                    <div className="p-4 rounded-2xl bg-sky-50 border border-sky-200 text-xs text-slate-700 leading-relaxed space-y-1.5">
+                      <div className="font-bold text-slate-900">Live Flood-Safe Routing Ready</div>
+                      <p>
+                        No static corridor is stored for this location. Use <strong>Safe Building</strong>,{" "}
+                        <strong>Highest Ground</strong>, or <strong>Pick Start</strong> on the map to compute a live
+                        evacuation path over real OpenStreetMap roads, Copernicus elevation, and citizen-marked flooded zones.
+                      </p>
+                    </div>
+                  )}
                   {activeSafeRoutes.map((route, idx) => (
                     <div
                       key={route.id}

@@ -180,19 +180,32 @@ export const HomeScreen: React.FC = () => {
     isUserInDangerZone ||
     sosStatus === 'SOS';
 
-  // Feed Lock 1 (Zone Disaster) into native DTN cache gate without clobbering manual DTN tests!
+  // Feed Lock 1 (Zone Disaster) into native DTN cache gate AND run adaptive 500ms live GPS stream ONLY during active emergency!
   useEffect(() => {
     if (forcedSiren?.active) {
       armedByDangerEffectRef.current = true;
       setZoneDisasterActive(true, 'ACTIVE_SIREN').catch(() => {});
+      if (deviceUuid && deviceUuid !== 'local_device') {
+        start5SecDisasterLocationStream(deviceUuid, 'ACTIVE_SIREN');
+      }
     } else if (isUserInDangerZone) {
       armedByDangerEffectRef.current = true;
       setZoneDisasterActive(true, 'RED_FLOOD_PREDICTION').catch(() => {});
-    } else if (armedByDangerEffectRef.current) {
-      armedByDangerEffectRef.current = false;
-      setZoneDisasterActive(false, '').catch(() => {});
+      if (deviceUuid && deviceUuid !== 'local_device') {
+        start5SecDisasterLocationStream(deviceUuid, 'RED_FLOOD_PREDICTION');
+      }
+    } else if (sosStatus === 'SOS') {
+      if (deviceUuid && deviceUuid !== 'local_device') {
+        start5SecDisasterLocationStream(deviceUuid, 'SOS_LIVE_TRACK');
+      }
+    } else {
+      stop5SecDisasterLocationStream();
+      if (armedByDangerEffectRef.current) {
+        armedByDangerEffectRef.current = false;
+        setZoneDisasterActive(false, '').catch(() => {});
+      }
     }
-  }, [forcedSiren?.active, isUserInDangerZone]);
+  }, [forcedSiren?.active, isUserInDangerZone, sosStatus, deviceUuid]);
 
   useEffect(() => {
     initDeviceUuid();

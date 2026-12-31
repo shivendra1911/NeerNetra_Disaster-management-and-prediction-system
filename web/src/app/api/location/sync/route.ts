@@ -64,7 +64,8 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ status: "ignored_mock_device" }, { headers: corsHeaders });
     }
 
-    const batteryPct = Number(body.battery_pct ?? body.battery_level ?? 90);
+    const rawBat = body.battery_pct ?? body.battery_level;
+    const batteryPct = Number.isFinite(Number(rawBat)) && Number(rawBat) > 0 ? Math.min(100, Math.round(Number(rawBat))) : undefined;
     const citizen: CitizenLocation = {
       id: `cit-${device_uuid.replace(/[^a-zA-Z0-9_-]/g, "")}`,
       device_uuid,

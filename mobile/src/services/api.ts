@@ -37,8 +37,9 @@ const apiFetch = async (endpoint: string, options: RequestInit = {}): Promise<Re
   return requestWithTimeout(workingBaseUrl+endpoint,options,10000);
 };
 
-const SUPABASE_REST_URL = 'https://nratutjgjodkbysxyxem.supabase.co/rest/v1';
-const SUPABASE_ANON_KEY = 'sb_publishable_sqCaR-QnTPSE2PVW3FmCtg_AKwBWJpN';
+// All cloud reads/writes go through the live HTTPS Vercel API (Firestore-backed).
+const SUPABASE_REST_URL = '';
+const SUPABASE_ANON_KEY = '';
 
 export const fetchCurrentPrediction = async (
   zoneId: string = 'local_sector',
@@ -55,8 +56,8 @@ export const fetchCurrentPrediction = async (
     }
   }
 
-  // 1. Fast path: Direct Internet Query to Supabase Cloud
-  try {
+  // 1. Direct Cloud Query to Supabase (skipped when unconfigured / defunct)
+  if (SUPABASE_REST_URL && SUPABASE_ANON_KEY) try {
     const cloudRes = await requestWithTimeout(
       `${SUPABASE_REST_URL}/sos_alerts?device_id=eq.ADMIN_SIREN_DISPATCH&order=created_at.desc&limit=1`,
       {
@@ -255,8 +256,8 @@ export interface GovernmentGuidelinesResponse {
 }
 
 export const fetchOfficialGuidelines = async (lat?: number, lng?: number): Promise<OfficialNotification[]> => {
-  // 1. Direct Cloud Query to Supabase (primary source of real authority broadcasts)
-  try {
+  // 1. Direct Cloud Query to Supabase (skipped when unconfigured / defunct)
+  if (SUPABASE_REST_URL && SUPABASE_ANON_KEY) try {
     const res = await requestWithTimeout(
       `${SUPABASE_REST_URL}/sos_alerts?device_id=eq.GOVT_DIRECTIVE&order=created_at.desc&limit=25`,
       {
