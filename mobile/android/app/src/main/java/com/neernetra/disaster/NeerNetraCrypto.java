@@ -203,6 +203,40 @@ public final class NeerNetraCrypto {
         );
     }
 
+    public static String canonicalHazardMessage(String reporterId, String hazardId, String vote,
+                                                double lat, double lng, int radiusM, long tsSec) {
+        return String.format(
+            Locale.US,
+            "h1|%s|%s|%s|%s|%s|%d|%d",
+            reporterId != null ? reporterId.trim() : "",
+            hazardId != null ? hazardId.trim() : "",
+            vote != null ? vote.trim().toUpperCase(Locale.US) : "FLOOD",
+            fixed5(lat),
+            fixed5(lng),
+            Math.max(10, Math.min(200, radiusM)),
+            tsSec
+        );
+    }
+
+    /** Verifies a mesh-synced flood/roadblock hazard vote (ECDSA P-256 + Sybil PoW + TOFU pin). */
+    public boolean verifyHazardVote(String reporterId, String spkiB64, String sigB64, String pow,
+                                    String hazardId, String vote, double lat, double lng,
+                                    int radiusM, long tsSec) {
+        if (spkiB64 == null || spkiB64.isEmpty() || sigB64 == null || sigB64.isEmpty()) return false;
+        if (!verifySybilPow(spkiB64, pow, POW_ZERO_BITS)) return false;
+        String key = reporterId != null ? reporterId.trim().toLowerCase(Locale.US) : "";
+        if (!key.isEmpty()) {
+            String pinned = pins().getString(key, null);
+            if (pinned != null && !pinned.equals(spkiB64)) {
+                Log.w(TAG, "TOFU key substitution blocked on hazard vote for " + reporterId);
+                return false;
+            }
+        }
+        String canonical = canonicalHazardMessage(reporterId, hazardId, vote, lat, lng, radiusM, tsSec);
+        if (!verifyEcdsa(spkiB64, canonical, sigB64)) return false;
+        return pinVerified(reporterId, spkiB64);
+    }
+
     public String signCanonical(String canonicalMsg) {
         if (identityPrivateKey == null || canonicalMsg == null) return "";
         try {

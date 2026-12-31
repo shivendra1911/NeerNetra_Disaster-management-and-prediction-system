@@ -831,6 +831,19 @@ export const setBleOnlyMode = async (enabled: boolean): Promise<boolean> => {
 };
 
 export interface SharedPin { id: string; name: string; lat: number; lng: number; at: number; sos: boolean }
+export interface SharedHazardZone {
+  id: string;
+  lat: number;
+  lng: number;
+  radiusM: number;
+  kind: string;
+  confirmCount: number;
+  clearCount: number;
+  confirmed: boolean;
+  reportedByMe: boolean;
+  updatedAt: number;
+}
+
 export async function currentMapPins(): Promise<SharedPin[]> {
   if (!NeerNetraGatt?.currentMapPins) return [];
   return JSON.parse(await NeerNetraGatt.currentMapPins());
@@ -839,6 +852,35 @@ export async function shareMapPin(lat: number, lng: number): Promise<number> {
   if (!NeerNetraGatt?.shareMapPin) throw Error('Android mesh unavailable');
   return NeerNetraGatt.shareMapPin(lat, lng);
 }
+export async function currentHazards(): Promise<SharedHazardZone[]> {
+  if (!NeerNetraGatt?.currentHazards) return [];
+  try {
+    const parsed = JSON.parse(await NeerNetraGatt.currentHazards());
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+export async function reportHazardPin(
+  lat: number,
+  lng: number,
+  existingId: string,
+  vote: 'FLOOD' | 'CLEAR'
+): Promise<number> {
+  if (!NeerNetraGatt?.reportHazardPin) throw Error('Android mesh unavailable');
+  return NeerNetraGatt.reportHazardPin(lat, lng, existingId || '', vote);
+}
+export const subscribeToHazardsUpdated = (cb: (zones: SharedHazardZone[]) => void): (() => void) => {
+  if (Platform.OS !== 'android' || !NeerNetraGatt) return () => {};
+  if (!emitter) emitter = new NativeEventEmitter(NeerNetraGatt);
+  const sub = emitter.addListener('onNativeHazardsUpdated', (ev: { hazardsJson?: string }) => {
+    try {
+      const list = ev?.hazardsJson ? JSON.parse(ev.hazardsJson) : [];
+      if (Array.isArray(list)) cb(list);
+    } catch {}
+  });
+  return () => sub.remove();
+};
 
 export const checkBleRoute = async (id: string): Promise<{message: string; elapsed: number}> => {
   if (Platform.OS !== 'android' || !NeerNetraGatt?.checkBleRoute) {

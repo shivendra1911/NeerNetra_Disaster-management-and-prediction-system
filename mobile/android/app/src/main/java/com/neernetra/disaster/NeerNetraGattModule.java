@@ -1289,6 +1289,20 @@ public class NeerNetraGattModule extends ReactContextBaseJavaModule {
     }
 
     @ReactMethod
+    public void reportHazardPin(double lat, double lng, String existingId, String vote, Promise promise) {
+        try {
+            promise.resolve(NeerNetraNativeMeshManager.getInstance(getReactApplicationContext()).reportHazardPin(lat, lng, existingId, vote));
+        } catch (Exception e) {
+            promise.reject("HAZARD", e);
+        }
+    }
+
+    @ReactMethod
+    public void currentHazards(Promise promise) {
+        promise.resolve(NeerNetraNativeMeshManager.getInstance(getReactApplicationContext()).currentHazards());
+    }
+
+    @ReactMethod
     public void checkBleRoute(String target, Promise promise) {
         NeerNetraNativeMeshManager.getInstance(getReactApplicationContext()).checkBleRoute(target, (message, elapsed) -> {
             WritableMap result = Arguments.createMap();

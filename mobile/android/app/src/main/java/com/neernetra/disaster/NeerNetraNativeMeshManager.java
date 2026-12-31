@@ -141,6 +141,10 @@ public class NeerNetraNativeMeshManager {
     public static final int PKT_CACHE_CLEAR = 18;
     public static final int PKT_SILENT_WITNESS = 19;
     private static final int PKT_MAP_PIN = 20;
+    private static final int PKT_HAZARD_PIN = 21;
+    private static final long HAZARD_TTL_MS = 2 * 3_600_000L; // 2h expiry unless refreshed
+    private static final double HAZARD_MERGE_RADIUS_M = 45.0; // merge taps on same junction
+    private static final int HAZARD_MAX_ACTIVE = 24;
 
     // Hybrid Phi-Accrual + SWIM Gone-Silent constants
     private static final double SILENT_PHI_LATE = 3.0;
@@ -349,6 +353,7 @@ public class NeerNetraNativeMeshManager {
     // Slice reassembly (supports 0x53 standard <=255 slices & 0x54 extended <=65535 slices)
     private final BleFrames frames = new BleFrames();
     private final Map<String, JSONObject> mapPins = new ConcurrentHashMap<>();
+    private final Map<String, JSONObject> hazardZones = new ConcurrentHashMap<>();
     private final BleRouteCheck routeCheck = new BleRouteCheck();
     private final Map<String, Long> nativePeerLastSeen = new ConcurrentHashMap<>();
     private final Map<String, Long> seenMessageIds = new ConcurrentHashMap<>();
@@ -742,6 +747,7 @@ public class NeerNetraNativeMeshManager {
         dtnDisk=new DtnDisk(new File(appContext.getFilesDir(),DTN_CACHE_FILENAME));
         loadDtnCacheFromDisk();
         restoreSilentLedger();
+        restoreHazards();
         evaluateDtnState();
         // Ensure Wi-Fi mesh respects persisted BLE-Only Demo preference on boot
         try {
@@ -1642,6 +1648,8 @@ public class NeerNetraNativeMeshManager {
                 Log.i(TAG, "Native Central connected to peripheral " + addr);
                 // Force immediate signed_hb attachment on next beacon so new peers can verify/witness right away
                 lastSignedHbBeaconMs = 0L;
+                // Sync active flood hazards to newly connected peer after MTU/discovery settles
+                mainHandler.postDelayed(NeerNetraNativeMeshManager.this::gossipHazardsToPeers, 4500L);
                 cancelPendingReverseConnect(addr);
                 peripheralMtus.put(addr, 23);
                 peripheralReady.put(addr, false);
@@ -2662,6 +2670,264 @@ public class NeerNetraNativeMeshManager {
         return new JSONArray(mapPins.values()).toString();
     }
 
+    // ── Crowd-Confirmed, ECDSA-Signed Flood Hazard Zones (PKT_HAZARD_PIN) ─────
+    private synchronized void persistHazards() {
+        try {
+            pruneHazardsLocked();
+            appContext.getSharedPreferences("mesh_hazards_v1", Context.MODE_PRIVATE).edit()
+                .putString("zones", new JSONArray(hazardZones.values()).toString()).apply();
+        } catch (Exception e) {
+            Log.w(TAG, "Hazard persist failed: " + e.getMessage());
+        }
+    }
+
+    private synchronized void restoreHazards() {
+        try {
+            String raw = appContext.getSharedPreferences("mesh_hazards_v1", Context.MODE_PRIVATE).getString("zones", "[]");
+            JSONArray arr = new JSONArray(raw);
+            long now = System.currentTimeMillis();
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                String id = o.optString("id", "");
+                if (id.isEmpty() || now - o.optLong("updatedAt", 0) > HAZARD_TTL_MS) continue;
+                hazardZones.put(id, o);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Hazard restore failed: " + e.getMessage());
+        }
+    }
+
+    private void pruneHazardsLocked() {
+        long cutoff = System.currentTimeMillis() - HAZARD_TTL_MS;
+        hazardZones.values().removeIf(o -> o == null || o.optLong("updatedAt", 0) < cutoff);
+    }
+
+    private static boolean hasIdInArray(JSONArray arr, String id) {
+        if (arr == null || id == null) return false;
+        for (int i = 0; i < arr.length(); i++) {
+            if (id.equalsIgnoreCase(arr.optString(i))) return true;
+        }
+        return false;
+    }
+
+    private static JSONArray removeIdFromArray(JSONArray arr, String id) {
+        JSONArray out = new JSONArray();
+        if (arr == null) return out;
+        for (int i = 0; i < arr.length(); i++) {
+            String v = arr.optString(i);
+            if (!v.isEmpty() && !v.equalsIgnoreCase(id)) out.put(v);
+        }
+        return out;
+    }
+
+    private String findNearbyHazardIdLocked(double lat, double lng) {
+        for (JSONObject z : hazardZones.values()) {
+            if (z == null) continue;
+            if (isWithinMeters(lat, lng, z.optDouble("lat"), z.optDouble("lng"), HAZARD_MERGE_RADIUS_M)) {
+                return z.optString("id", "");
+            }
+        }
+        return "";
+    }
+
+    private synchronized JSONObject applyHazardVoteLocked(String reporterId, String hazardId, String vote,
+                                                          double lat, double lng, int radiusM, long tsMs,
+                                                          boolean isLocal, JSONObject signedEnvelope) {
+        pruneHazardsLocked();
+        String normVote = "CLEAR".equalsIgnoreCase(vote) ? "CLEAR" : "FLOOD";
+        String key = (hazardId != null && !hazardId.isEmpty()) ? hazardId : findNearbyHazardIdLocked(lat, lng);
+        if ("FLOOD".equals(normVote) && (key == null || key.isEmpty())) {
+            if (hazardZones.size() >= HAZARD_MAX_ACTIVE) return null;
+            key = String.format(Locale.US, "hz_%.4f_%.4f_%d", lat, lng, (tsMs / 1000L) % 10000);
+        }
+        if (key == null || key.isEmpty()) return null;
+
+        JSONObject existing = hazardZones.get(key);
+        if ("CLEAR".equals(normVote)) {
+            if (existing == null) return null;
+            JSONArray clears = existing.optJSONArray("clearIds");
+            if (clears == null) clears = new JSONArray();
+            if (!hasIdInArray(clears, reporterId)) clears.put(reporterId);
+            JSONArray confirms = removeIdFromArray(existing.optJSONArray("confirmIds"), reporterId);
+            // Remove immediately if sole owner clears their own report, or >= 2 independent phones agree road is clear
+            if (clears.length() >= 2 || (isLocal && confirms.length() == 0)) {
+                hazardZones.remove(key);
+                persistHazards();
+                return null;
+            }
+            try {
+                existing.put("clearIds", clears);
+                existing.put("confirmIds", confirms);
+                existing.put("clearCount", clears.length());
+                existing.put("confirmCount", confirms.length());
+                existing.put("confirmed", confirms.length() >= 2);
+                existing.put("updatedAt", Math.max(existing.optLong("updatedAt", 0), tsMs));
+                if (signedEnvelope != null) existing.put("lastEnv", signedEnvelope);
+            } catch (Exception ignored) {}
+            persistHazards();
+            return existing;
+        }
+
+        // FLOOD vote: merge nearby tap into existing zone if within 45 m
+        if (existing == null) {
+            String nearby = findNearbyHazardIdLocked(lat, lng);
+            if (!nearby.isEmpty()) {
+                key = nearby;
+                existing = hazardZones.get(key);
+            }
+        }
+        try {
+            JSONObject obj = existing != null ? existing : new JSONObject();
+            JSONArray confirms = obj.optJSONArray("confirmIds");
+            if (confirms == null) confirms = new JSONArray();
+            if (!hasIdInArray(confirms, reporterId)) confirms.put(reporterId);
+            JSONArray clears = removeIdFromArray(obj.optJSONArray("clearIds"), reporterId);
+            boolean byMe = obj.optBoolean("reportedByMe", false) || isLocal;
+
+            obj.put("id", key);
+            if (existing == null) {
+                obj.put("lat", lat);
+                obj.put("lng", lng);
+                obj.put("createdAt", tsMs);
+            }
+            obj.put("radiusM", Math.max(25, Math.min(120, radiusM)));
+            obj.put("kind", "FLOOD");
+            obj.put("updatedAt", Math.max(obj.optLong("updatedAt", 0), tsMs));
+            obj.put("confirmIds", confirms);
+            obj.put("clearIds", clears);
+            obj.put("confirmCount", confirms.length());
+            obj.put("clearCount", clears.length());
+            obj.put("confirmed", byMe || confirms.length() >= 2);
+            obj.put("reportedByMe", byMe);
+            if (signedEnvelope != null) obj.put("lastEnv", signedEnvelope);
+            hazardZones.put(key, obj);
+            persistHazards();
+            return obj;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private void emitHazardsUpdated() {
+        try {
+            WritableMap m = Arguments.createMap();
+            m.putString("hazardsJson", currentHazards());
+            emitEventMapToReactNative("onNativeHazardsUpdated", m);
+        } catch (Exception ignored) {}
+    }
+
+    public int reportHazardPin(double lat, double lng, String existingId, String vote) throws Exception {
+        if (!Double.isFinite(lat) || !Double.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180 || (lat == 0 && lng == 0)) {
+            throw new IllegalArgumentException("Invalid coordinates");
+        }
+        NeerNetraCrypto crypto = NeerNetraCrypto.getInstance(appContext);
+        if (!crypto.isReady()) throw new IllegalStateException("Identity key not ready");
+        String me = getOrCreateLocalNodeId(appContext);
+        String normVote = "CLEAR".equalsIgnoreCase(vote) ? "CLEAR" : "FLOOD";
+        long nowMs = System.currentTimeMillis();
+        long tsSec = nowMs / 1000L;
+        int radiusM = 50;
+        String hzId = existingId != null ? existingId.trim() : "";
+        if (hzId.isEmpty() && "FLOOD".equals(normVote)) {
+            synchronized (this) {
+                hzId = findNearbyHazardIdLocked(lat, lng);
+                if (hzId.isEmpty()) hzId = String.format(Locale.US, "hz_%.4f_%.4f_%d", lat, lng, tsSec % 10000);
+            }
+        }
+        String canonical = NeerNetraCrypto.canonicalHazardMessage(me, hzId, normVote, lat, lng, radiusM, tsSec);
+        String sig = crypto.signCanonical(canonical);
+        JSONObject data = new JSONObject()
+            .put("hid", hzId)
+            .put("vote", normVote)
+            .put("lat", lat)
+            .put("lng", lng)
+            .put("r", radiusM)
+            .put("ts", tsSec)
+            .put("pub", crypto.getPublicKeySpkiB64())
+            .put("pow", crypto.getPowNonce())
+            .put("sig", sig);
+        JSONObject env = new JSONObject()
+            .put("t", PKT_HAZARD_PIN)
+            .put("s", me)
+            .put("sn", getLocalNodeName(appContext, me))
+            .put("d", "BROADCAST")
+            .put("m", "hz_" + UUID.randomUUID().toString().substring(0, 12))
+            .put("ttl", 10)
+            .put("p", data);
+        applyHazardVoteLocked(me, hzId, normVote, lat, lng, radiusM, nowMs, true, env);
+        emitHazardsUpdated();
+        return sendBytesToAllTransports(env.toString().getBytes(StandardCharsets.UTF_8), null, null);
+    }
+
+    private boolean handleIncomingHazardVote(String senderId, JSONObject data, JSONObject rawEnv) {
+        if (data == null || senderId == null || senderId.isEmpty()) return false;
+        String hid = data.optString("hid", "");
+        String vote = data.optString("vote", "FLOOD");
+        double lat = data.optDouble("lat", 0);
+        double lng = data.optDouble("lng", 0);
+        int radiusM = data.optInt("r", 50);
+        long tsSec = data.optLong("ts", 0);
+        long nowMs = System.currentTimeMillis();
+        long tsMs = tsSec * 1000L;
+        if (!Double.isFinite(lat) || !Double.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180 || (lat == 0 && lng == 0)) return false;
+        if (tsMs < nowMs - HAZARD_TTL_MS || tsMs > nowMs + 120_000L) return false;
+        if (hid.isEmpty()) return false;
+        String pub = data.optString("pub", "");
+        String pow = data.optString("pow", "");
+        String sig = data.optString("sig", "");
+        NeerNetraCrypto crypto = NeerNetraCrypto.getInstance(appContext);
+        if (!crypto.verifyHazardVote(senderId, pub, sig, pow, hid, vote, lat, lng, radiusM, tsSec)) {
+            Log.w(TAG, "Dropped unsigned/spoofed PKT_HAZARD_PIN from " + senderId);
+            return false;
+        }
+        String me = getOrCreateLocalNodeId(appContext);
+        if (senderId.equalsIgnoreCase(me)) return false;
+        applyHazardVoteLocked(senderId, hid, vote, lat, lng, radiusM, tsMs, false, rawEnv);
+        emitHazardsUpdated();
+        return true;
+    }
+
+    private void gossipHazardsToPeers() {
+        try {
+            List<JSONObject> toSend = new ArrayList<>();
+            synchronized (this) {
+                pruneHazardsLocked();
+                for (JSONObject z : hazardZones.values()) {
+                    JSONObject env = z.optJSONObject("lastEnv");
+                    if (env != null) toSend.add(env);
+                    if (toSend.size() >= 6) break;
+                }
+            }
+            for (JSONObject env : toSend) {
+                // Assign fresh replay msgId? No — keep original so peers dedup cleanly!
+                sendBytesToAllTransports(env.toString().getBytes(StandardCharsets.UTF_8), null, null);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    public synchronized String currentHazards() {
+        pruneHazardsLocked();
+        JSONArray out = new JSONArray();
+        for (JSONObject z : hazardZones.values()) {
+            try {
+                JSONObject copy = new JSONObject()
+                    .put("id", z.optString("id"))
+                    .put("lat", z.optDouble("lat"))
+                    .put("lng", z.optDouble("lng"))
+                    .put("radiusM", z.optInt("radiusM", 50))
+                    .put("kind", z.optString("kind", "FLOOD"))
+                    .put("confirmCount", z.optInt("confirmCount", 1))
+                    .put("clearCount", z.optInt("clearCount", 0))
+                    .put("confirmed", z.optBoolean("confirmed", false))
+                    .put("reportedByMe", z.optBoolean("reportedByMe", false))
+                    .put("updatedAt", z.optLong("updatedAt", 0));
+                out.put(copy);
+            } catch (Exception ignored) {}
+        }
+        return out.toString();
+    }
+
     private int sendRouteFrame(String frame, String exclude) {
         return floodBytesToAllBleLinks(frame.getBytes(StandardCharsets.UTF_8), exclude, null);
     }
@@ -2734,6 +3000,7 @@ public class NeerNetraNativeMeshManager {
             case "CACHE_ACK": return PKT_CACHE_ACK;
             case "CACHE_CLEAR": return PKT_CACHE_CLEAR;
             case "SILENT_WITNESS": return PKT_SILENT_WITNESS;
+            case "HAZARD_PIN": return PKT_HAZARD_PIN;
             default: return -1;
         }
     }
@@ -2875,9 +3142,9 @@ public class NeerNetraNativeMeshManager {
                         heardLinks.add(fromTransportOrDevice);
                     }
                     int heard = heardLinks.size();
-                    int kThreshold = (type == PKT_SOS || type == PKT_QUORUM_ALERT || type == PKT_CALL_REQ || type == PKT_CACHE_ACK || type == PKT_CACHE_CLEAR || type == PKT_SILENT_WITNESS) ? 3 : MANAGED_FLOOD_K;
+                    int kThreshold = (type == PKT_SOS || type == PKT_QUORUM_ALERT || type == PKT_CALL_REQ || type == PKT_CACHE_ACK || type == PKT_CACHE_CLEAR || type == PKT_SILENT_WITNESS || type == PKT_HAZARD_PIN) ? 3 : MANAGED_FLOOD_K;
                     // Only suppress when we have dense surroundings (>= 4 active links); edge/bridge nodes always relay!
-                    if (type != PKT_SOS && type != PKT_SILENT_WITNESS && type != PKT_QUORUM_ALERT && heard >= kThreshold && getConnectedLinkCount() >= 4) {
+                    if (type != PKT_SOS && type != PKT_SILENT_WITNESS && type != PKT_QUORUM_ALERT && type != PKT_HAZARD_PIN && heard >= kThreshold && getConnectedLinkCount() >= 4) {
                         Runnable pending = pendingManagedRelays.remove(msgId);
                         if (pending != null) {
                             mainHandler.removeCallbacks(pending);
@@ -2900,6 +3167,7 @@ public class NeerNetraNativeMeshManager {
                 if(sample==null || "IGNORED".equals(observeMotion(sample,now)))return;
             }
             if (type == PKT_MAP_PIN && !saveMapPin(senderId, senderName, payloadObj, false)) return;
+            if (type == PKT_HAZARD_PIN && !handleIncomingHazardVote(senderId, payloadObj, packet)) return;
             if (type == PKT_SOS) saveMapPin(senderId, senderName, payloadObj, true);
             if (type == PKT_SAFE) mapPins.remove(senderId);
             if (type == PKT_SILENT_WITNESS && !handleIncomingSilentWitness(senderId, payloadObj)) return;
@@ -2937,7 +3205,7 @@ public class NeerNetraNativeMeshManager {
                 if (payloadObj != null) {
                     double pLat = payloadObj.optDouble("lat", 0.0);
                     double pLng = payloadObj.optDouble("lng", 0.0);
-                    if (type != PKT_MAP_PIN && type != PKT_TREMOR_REPORT && (Math.abs(pLat) > 0.001 || Math.abs(pLng) > 0.001)) {
+                    if (type != PKT_MAP_PIN && type != PKT_HAZARD_PIN && type != PKT_TREMOR_REPORT && (Math.abs(pLat) > 0.001 || Math.abs(pLng) > 0.001)) {
                         dr.lat = pLat;
                         dr.lng = pLng;
                     }
@@ -2961,7 +3229,7 @@ public class NeerNetraNativeMeshManager {
                         ? peerRssiByMac.getOrDefault(fromTransportOrDevice, -65)
                         : -60;
                     if (existingPath == null || existingPath.length() <= 1) {
-                        if (type != PKT_MAP_PIN && type != PKT_TREMOR_REPORT) recordPeerContact(senderId, dr.name, rxRssi, dr.lat, dr.lng, dr.battery > 0 ? dr.battery : 85, now);
+                        if (type != PKT_MAP_PIN && type != PKT_HAZARD_PIN && type != PKT_TREMOR_REPORT) recordPeerContact(senderId, dr.name, rxRssi, dr.lat, dr.lng, dr.battery > 0 ? dr.battery : 85, now);
                     }
                     if (payloadObj != null) {
                         JSONObject hbObj = payloadObj.optJSONObject("signed_hb");

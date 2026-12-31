@@ -130,7 +130,8 @@ export async function saveNetwork(p: Point): Promise<Network> {
     `way${around}["landuse"~"^(reservoir|basin)$"];` +
     `node${around}["emergency"="assembly_point"];` +
     `node${around}["amenity"~"^(shelter|community_centre|townhall|hospital|school|college|university)$"];` +
-    `);(._;>;);out body;`;
+    `way${around}["amenity"~"^(shelter|community_centre|townhall|hospital|school|college|university)$"];` +
+    `);(._;>;);out body center;`;
   const endpoints = [
     'https://overpass-api.de/api/interpreter',
     'https://overpass.openstreetmap.fr/api/interpreter',

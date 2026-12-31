@@ -16,7 +16,14 @@ type ElementOSM = {
   nodes?: number[];
   lat?: number;
   lon?: number;
+  center?: {lat: number; lon: number};
 };
+
+export interface HazardBlock extends Point {
+  radiusM?: number;
+  /** True = hard block (marked by you or 2+ phones confirmed). False = 1-phone warning (soft avoid). */
+  confirmed?: boolean;
+}
 
 /**
  * Edge tuple flags (bitmask) stored at index 3 of each Network edge (optional for older cached files):
@@ -157,6 +164,31 @@ export function buildNetwork(center: Point, data: {elements: ElementOSM[]; remar
     if (way.type !== 'way' || !way.nodes?.length) continue;
     const t = way.tags || {};
     const ids = way.nodes;
+
+    // Collect real OSM building/campus safe havens mapped as polygon ways (very common in India!)
+    if (
+      way.center &&
+      valid({lat: way.center.lat, lng: way.center.lon}) &&
+      (t.emergency === 'assembly_point' ||
+        /^(shelter|community_centre|townhall|hospital|school|college|university)$/.test(t.amenity || ''))
+    ) {
+      const p = {lat: way.center.lat, lng: way.center.lon};
+      if (metres(p, center) <= 1650) {
+        const kind: SafeHaven['kind'] =
+          t.emergency === 'assembly_point'
+            ? 'assembly'
+            : t.amenity === 'hospital'
+            ? 'hospital'
+            : t.amenity === 'shelter' || t.amenity === 'community_centre' || t.amenity === 'townhall'
+            ? 'shelter'
+            : 'school';
+        const nm = t.name || (kind === 'hospital' ? 'Hospital' : kind === 'school' ? 'School' : kind === 'assembly' ? 'Assembly Point' : 'Shelter');
+        if (!havens.some((h) => metres(h, p) < 40)) {
+          havens.push({lat: p.lat, lng: p.lng, name: nm, kind});
+        }
+      }
+      continue;
+    }
 
     // Collect real waterways (rivers, streams, canals, drains) for flood-proximity risk
     if (
@@ -305,7 +337,7 @@ function edgePhysics(
   stageDepthM: number,
   dem: DemGrid | null | undefined,
   waterways: WaterSegment[],
-  blocks: Point[],
+  blocks: HazardBlock[],
   isFloodMode: boolean
 ): {
   len: number;
@@ -325,15 +357,19 @@ function edgePhysics(
   const isUnpaved = (flags & EDGE_UNPAVED) !== 0;
   const isMajor = (flags & EDGE_MAJOR) !== 0;
 
-  // Hard exclusion around user-reported flooded/blocked points (50 m) + Gaussian buffer (to 140 m)
+  // Hard exclusion around CONFIRMED flooded spots (radiusM, default 50 m) + soft warning around 1-phone reports
   let blockRisk = 0;
   for (let i = 0; i < blocks.length; i++) {
-    const dist = project(blocks[i], a, b).d;
-    if (dist <= 50) {
+    const hz = blocks[i];
+    const r = hz.radiusM ?? 50;
+    const isHard = hz.confirmed !== false; // default true keeps plain Point[] callers 100% hard-blocked
+    const dist = project(hz, a, b).d;
+    if (isHard && dist <= r) {
       return {len, cost: Infinity, walkSec: Infinity, waterDepthM: 0, hr: 9, elevGain: 0, minRelH: null, blocked: true, riskTag: true};
     }
-    if (dist < 140) {
-      blockRisk += Math.exp(-(dist * dist) / (2 * 65 * 65));
+    if (dist < r * 2.8) {
+      const weight = isHard ? 1.8 : 4.5; // unconfirmed 1-phone report strongly prefers detour without dead-locking sole exit
+      blockRisk += weight * Math.exp(-(dist * dist) / (2 * (r * 1.3) * (r * 1.3)));
     }
   }
 
@@ -394,7 +430,7 @@ function edgePhysics(
   }
 
   // Multi-objective flood-safe cost multiplier (>= 1.0 so A* Euclidean heuristic stays admissible!)
-  let mult = 1.0 + 1.8 * blockRisk;
+  let mult = 1.0 + blockRisk;
   let riskTag = blockRisk > 0.2;
 
   if (isFloodMode) {
@@ -454,7 +490,7 @@ function buildGraphAdj(
   net: Network,
   start: Point,
   end: Point,
-  blocks: Point[],
+  blocks: HazardBlock[],
   stageDepthM: number,
   dem: DemGrid | null | undefined,
   isFloodMode: boolean,
@@ -503,7 +539,7 @@ function buildGraphAdj(
       const same = cuts[j - 1][0] === cuts[j][0];
       if (same) {
         // Zero-length junction connector linking a snapped endpoint to its intersection node
-        if (!blocks.some((p) => metres(p, pts[u]) <= 50)) {
+        if (!blocks.some((p) => p.confirmed !== false && metres(p, pts[u]) <= (p.radiusM ?? 50))) {
           const zEdge: AdjEdge = {to: v, cost: 0, len: 0, walkSec: 0, waterDepthM: 0, hr: 0, elevGain: 0, minRelH: null, riskTag: false};
           pushEdge(u, v, zEdge);
           pushEdge(v, u, {...zEdge, to: u});
@@ -628,7 +664,7 @@ function runAStar(pts: Record<number, Point>, adj: Map<number, AdjEdge[]>, start
   return null;
 }
 
-export function walk(net: Network, start: Point, end: Point, blocks: Point[], opts: WalkOptions = {}): RouteResult {
+export function walk(net: Network, start: Point, end: Point, blocks: HazardBlock[], opts: WalkOptions = {}): RouteResult {
   const scenario: FloodScenario = opts.scenario || 'dry';
   const isFloodMode = scenario !== 'dry';
   const dem = opts.dem || null;
@@ -638,7 +674,7 @@ export function walk(net: Network, start: Point, end: Point, blocks: Point[], op
 
   const fail = (message: string): RouteResult => ({line: [], message, dataQuality, scenario});
   if (!valid(start) || !valid(end)) return fail('Waiting for GPS location');
-  if (blocks.some((p) => metres(p, start) <= 50 || metres(p, end) <= 50)) {
+  if (blocks.some((p) => p.confirmed !== false && (metres(p, start) <= (p.radiusM ?? 50) || metres(p, end) <= (p.radiusM ?? 50)))) {
     return fail('Start or goal is inside a flooded spot');
   }
 
@@ -692,61 +728,89 @@ export function walk(net: Network, start: Point, end: Point, blocks: Point[], op
   };
 }
 
+export type HighGroundMode = 'shelter' | 'peak';
+
+export interface HighGroundOption {
+  target: Point;
+  label: string;
+  gainM: number | null;
+  distanceM: number;
+  etaMin: number;
+  mode: HighGroundMode;
+}
+
 /**
- * Finds the best reachable high-ground destination (prefers mapped assembly/shelter/school/hospital
- * points if elevated, otherwise highest reachable street node within 1.5 km).
+ * Finds the best reachable high-ground destination:
+ * - 'shelter': best reachable mapped school, hospital, shelter, or assembly point
+ * - 'peak': TRUE highest reachable dry street node within 1.5 km (grid-bucketed across ALL nodes, never skipped)
  */
 export function findHighGround(
   net: Network,
   start: Point,
-  blocks: Point[],
+  blocks: HazardBlock[],
   dem?: DemGrid | null,
-  scenario: FloodScenario = 'flood'
-): {target: Point; label: string; gainM: number | null; distanceM: number} | null {
+  scenario: FloodScenario = 'flood',
+  mode: HighGroundMode = 'shelter'
+): HighGroundOption | null {
   if (!valid(start)) return null;
   const zStart = sampleElevation(dem, start);
 
-  // Score mapped havens first (schools, hospitals, shelters, assembly points)
-  const candidates: Array<{p: Point; label: string; bonus: number}> = [];
-  const havens = net.havens || net.assembly.map((p) => ({lat: p.lat, lng: p.lng, name: 'Assembly Point', kind: 'assembly' as const}));
-  for (const h of havens) {
-    if (!valid(h)) continue;
-    const d = metres(start, h);
-    if (d < 40 || d > 1600) continue;
-    if (blocks.some((b) => metres(b, h) <= 55)) continue;
-    const bonus = h.kind === 'assembly' || h.kind === 'shelter' ? 6 : h.kind === 'hospital' ? 5 : 4;
-    candidates.push({p: {lat: h.lat, lng: h.lng}, label: h.name, bonus});
+  const candidates: Array<{p: Point; label: string; score: number; mode: HighGroundMode}> = [];
+
+  if (mode === 'shelter') {
+    const havens =
+      net.havens ||
+      net.assembly.map((p) => ({lat: p.lat, lng: p.lng, name: 'Assembly Point', kind: 'assembly' as const}));
+    for (const h of havens) {
+      if (!valid(h)) continue;
+      const d = metres(start, h);
+      if (d < 40 || d > 1650) continue;
+      if (blocks.some((b) => b.confirmed !== false && metres(b, h) <= (b.radiusM ?? 50) + 5)) continue;
+      const z = sampleElevation(dem, h) ?? zStart ?? 0;
+      const kindBonus = h.kind === 'assembly' || h.kind === 'shelter' ? 6 : h.kind === 'hospital' ? 5 : 4;
+      candidates.push({
+        p: {lat: h.lat, lng: h.lng},
+        label: h.name,
+        score: (z - (zStart ?? z)) + kindBonus - d * 0.004,
+        mode: 'shelter',
+      });
+    }
   }
 
-  // Also sample street nodes for highest reachable dry ground when DEM is available
-  if (dem) {
-    const nodeVals = Object.values(net.nodes);
-    const step = Math.max(1, Math.floor(nodeVals.length / 220));
-    for (let i = 0; i < nodeVals.length; i += step) {
-      const p = nodeVals[i];
-      const d = metres(start, p);
-      if (d < 80 || d > 1500) continue;
-      if (blocks.some((b) => metres(b, p) <= 55)) continue;
-      candidates.push({p, label: 'High Ground', bonus: 0});
+  // Grid-bucket ALL street nodes into ~150m cells and keep the highest node in each cell
+  if (mode === 'peak' || candidates.length === 0) {
+    if (dem) {
+      const cells = new Map<string, {p: Point; z: number; d: number}>();
+      const allNodes = Object.values(net.nodes);
+      for (let i = 0; i < allNodes.length; i++) {
+        const p = allNodes[i];
+        const d = metres(start, p);
+        if (d < 100 || d > 1500) continue;
+        if (blocks.some((b) => b.confirmed !== false && metres(b, p) <= (b.radiusM ?? 50) + 5)) continue;
+        const z = sampleElevation(dem, p);
+        if (z == null) continue;
+        const key = `${Math.floor(p.lat / 0.0014)}_${Math.floor(p.lng / 0.0014)}`;
+        const prev = cells.get(key);
+        if (!prev || z > prev.z || (z === prev.z && d < prev.d)) {
+          cells.set(key, {p, z, d});
+        }
+      }
+      for (const cell of cells.values()) {
+        candidates.push({
+          p: cell.p,
+          label: 'Highest Ground',
+          // Strongly prioritize real elevation gain; use distance only to break ties
+          score: (cell.z - (zStart ?? cell.z)) * 2.0 - cell.d * 0.0015,
+          mode: 'peak',
+        });
+      }
     }
   }
 
   if (!candidates.length) return null;
+  candidates.sort((a, b) => b.score - a.score);
 
-  candidates.sort((a, b) => {
-    const za = sampleElevation(dem, a.p) ?? (zStart ?? 0);
-    const zb = sampleElevation(dem, b.p) ?? (zStart ?? 0);
-    const da = metres(start, a.p);
-    const db = metres(start, b.p);
-    // Reward elevation gain strongly, penalize excess distance lightly
-    const scoreA = (za - (zStart ?? za)) + a.bonus - da * 0.004;
-    const scoreB = (zb - (zStart ?? zb)) + b.bonus - db * 0.004;
-    return scoreB - scoreA;
-  });
-
-  // Verify reachability on top 8 candidates using the actual flood-safe router
-  const top = candidates.slice(0, 8);
-  for (const c of top) {
+  for (const c of candidates.slice(0, 10)) {
     const res = walk(net, start, c.p, blocks, {dem, scenario});
     if (res.line.length >= 2) {
       const zTarget = sampleElevation(dem, c.p);
@@ -755,6 +819,8 @@ export function findHighGround(
         label: c.label,
         gainM: zStart != null && zTarget != null ? Math.round((zTarget - zStart) * 10) / 10 : null,
         distanceM: res.distanceM ?? Math.round(metres(start, c.p)),
+        etaMin: res.etaMin ?? Math.max(1, Math.round((res.distanceM ?? metres(start, c.p)) / 75)),
+        mode: c.mode,
       };
     }
   }
