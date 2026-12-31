@@ -35,9 +35,16 @@ export interface LiveTelemetryResponse {
     rain_mm_h: number;
     soil_moisture_vol: number;
     river_discharge_m3s: number;
-    elevation_m: number;
+    elevation_m: number | null;
     recent_earthquakes_count: number;
     max_recent_magnitude: number;
+    rain_24h_mm?: number;
+    rain_3d_mm?: number;
+    api_7d_mm?: number;
+    discharge_ratio?: number | null;
+    discharge_trend_1d?: number | null;
+    sensors_online?: number;
+    sensors_total?: number;
   };
 }
 
@@ -149,19 +156,22 @@ async function fetchOpenWeatherMap(
 }
 
 /**
- * Fetch real weather from Open-Meteo (Always active, free, live internet)
+ * Fetch real weather + past 7 days antecedent precipitation + current-hour soil moisture from Open-Meteo
  */
 async function fetchOpenMeteoWeather(lat: number, lng: number): Promise<{
   rain: number;
-  soilMoisturePct: number;
+  rain24h: number;
+  rain3d: number;
+  api7d: number;
+  soilMoisturePct: number | null;
   diag: APIDiagnosticStatus;
 }> {
   const start = Date.now();
-  const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(4)}&longitude=${lng.toFixed(4)}&current=precipitation,rain,relative_humidity_2m,weather_code&hourly=soil_moisture_0_to_1cm,soil_moisture_1_to_3cm&timezone=auto`;
+  const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(4)}&longitude=${lng.toFixed(4)}&current=precipitation,rain,relative_humidity_2m,weather_code&hourly=soil_moisture_0_to_1cm,soil_moisture_1_to_3cm&daily=precipitation_sum&past_days=7&forecast_days=1&timezone=Asia%2FKolkata`;
 
   try {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 4000);
+    const timeout = setTimeout(() => controller.abort(), 5000);
     const res = await fetch(url, { signal: controller.signal, cache: "no-store" });
     clearTimeout(timeout);
     const latency = Date.now() - start;
@@ -171,16 +181,40 @@ async function fetchOpenMeteoWeather(lat: number, lng: number): Promise<{
     }
 
     const data = await res.json();
-    const rain = Number(data.current?.precipitation || data.current?.rain || 0);
+    const rain = Number(data.current?.precipitation ?? data.current?.rain ?? 0);
 
-    let soilMoisturePct = 45;
-    if (data.hourly?.soil_moisture_0_to_1cm?.length) {
-      const vol = data.hourly.soil_moisture_0_to_1cm[0] || 0.25;
-      soilMoisturePct = Math.min(100, Math.max(10, Math.round((vol / 0.45) * 100)));
+    // Match ACTUAL current hour (never [0] midnight!) for volumetric soil moisture
+    let soilMoisturePct: number | null = null;
+    const hTimes: string[] = Array.isArray(data.hourly?.time) ? data.hourly.time : [];
+    const sm01: number[] = Array.isArray(data.hourly?.soil_moisture_0_to_1cm) ? data.hourly.soil_moisture_0_to_1cm : [];
+    const sm13: number[] = Array.isArray(data.hourly?.soil_moisture_1_to_3cm) ? data.hourly.soil_moisture_1_to_3cm : [];
+    if (hTimes.length && sm01.length) {
+      const curHourPrefix = String(data.current?.time || "").slice(0, 13);
+      let idx = curHourPrefix ? hTimes.findIndex((t) => t.startsWith(curHourPrefix)) : -1;
+      if (idx < 0) idx = Math.max(0, hTimes.length - 1);
+      const v0 = Number(sm01[idx]);
+      const v1 = Number(sm13[idx]);
+      const vol = Number.isFinite(v0) && Number.isFinite(v1) ? (v0 + v1) / 2 : Number.isFinite(v0) ? v0 : NaN;
+      if (Number.isFinite(vol)) {
+        soilMoisturePct = Math.min(100, Math.max(5, Math.round((vol / 0.45) * 100)));
+      }
     }
+
+    // Real antecedent precipitation (daily array ordered oldest -> today)
+    const dPrecip: number[] = Array.isArray(data.daily?.precipitation_sum)
+      ? data.daily.precipitation_sum.map((v: any) => (Number.isFinite(Number(v)) ? Math.max(0, Number(v)) : 0))
+      : [];
+    const pastClosed = dPrecip.length > 1 ? dPrecip.slice(0, -1) : dPrecip;
+    const rain24h = pastClosed.length ? pastClosed[pastClosed.length - 1] : rain;
+    const rain3d = pastClosed.slice(-3).reduce((a, b) => a + b, 0);
+    let api7d = 0;
+    for (const p of pastClosed.slice(-7)) api7d = api7d * 0.8 + p;
 
     return {
       rain,
+      rain24h: Number(rain24h.toFixed(2)),
+      rain3d: Number(rain3d.toFixed(2)),
+      api7d: Number(api7d.toFixed(2)),
       soilMoisturePct,
       diag: {
         service: "Open-Meteo Live Weather API",
@@ -195,7 +229,10 @@ async function fetchOpenMeteoWeather(lat: number, lng: number): Promise<{
     const latency = Date.now() - start;
     return {
       rain: 0,
-      soilMoisturePct: 50,
+      rain24h: 0,
+      rain3d: 0,
+      api7d: 0,
+      soilMoisturePct: null,
       diag: {
         service: "Open-Meteo Live Weather API",
         endpoint: "api.open-meteo.com/v1/forecast",
@@ -209,18 +246,20 @@ async function fetchOpenMeteoWeather(lat: number, lng: number): Promise<{
 }
 
 /**
- * Fetch real river discharge from Open-Meteo Flood API
+ * Fetch real river discharge & basin-normalized ratio from Open-Meteo GloFAS Flood API
  */
 async function fetchOpenMeteoRiverDischarge(lat: number, lng: number): Promise<{
-  dischargeCumecs: number;
+  dischargeCumecs: number | null;
+  dischargeRatio: number | null;
+  dischargeTrend1d: number | null;
   diag: APIDiagnosticStatus;
 }> {
   const start = Date.now();
-  const url = `https://flood-api.open-meteo.com/v1/flood?latitude=${lat.toFixed(4)}&longitude=${lng.toFixed(4)}&daily=river_discharge,river_discharge_mean,river_discharge_max`;
+  const url = `https://flood-api.open-meteo.com/v1/flood?latitude=${lat.toFixed(4)}&longitude=${lng.toFixed(4)}&daily=river_discharge,river_discharge_mean&past_days=3&forecast_days=1`;
 
   try {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 4000);
+    const timeout = setTimeout(() => controller.abort(), 5000);
     const res = await fetch(url, { signal: controller.signal, cache: "no-store" });
     clearTimeout(timeout);
     const latency = Date.now() - start;
@@ -230,11 +269,23 @@ async function fetchOpenMeteoRiverDischarge(lat: number, lng: number): Promise<{
     }
 
     const data = await res.json();
-    const dailyDischarge = data.daily?.river_discharge?.[0] || data.daily?.river_discharge_mean?.[0] || 150;
-    const dischargeCumecs = Number(dailyDischarge);
+    const qArr: Array<number | null> = Array.isArray(data.daily?.river_discharge) ? data.daily.river_discharge : [];
+    const mArr: Array<number | null> = Array.isArray(data.daily?.river_discharge_mean) ? data.daily.river_discharge_mean : [];
+    const validQ = qArr.map((v) => (v == null ? NaN : Number(v))).filter((v) => Number.isFinite(v) && v >= 0);
+    const validM = mArr.map((v) => (v == null ? NaN : Number(v))).filter((v) => Number.isFinite(v) && v > 0);
+    if (!validQ.length) {
+      throw new Error("No river discharge cell returned");
+    }
+    const qNow = validQ[validQ.length - 1];
+    const qPrev = validQ.length >= 2 ? validQ[validQ.length - 2] : qNow;
+    const qMean = validM.length ? validM[validM.length - 1] : Math.max(0.5, validQ.reduce((a, b) => a + b, 0) / validQ.length);
+    const dischargeRatio = Math.min(10, qNow / Math.max(0.5, qMean));
+    const dischargeTrend1d = Math.max(-3, Math.min(5, (qNow - qPrev) / Math.max(0.5, qMean)));
 
     return {
-      dischargeCumecs,
+      dischargeCumecs: Number(qNow.toFixed(2)),
+      dischargeRatio: Number(dischargeRatio.toFixed(4)),
+      dischargeTrend1d: Number(dischargeTrend1d.toFixed(4)),
       diag: {
         service: "Open-Meteo Global River Flood API",
         endpoint: "flood-api.open-meteo.com/v1/flood",
@@ -246,7 +297,9 @@ async function fetchOpenMeteoRiverDischarge(lat: number, lng: number): Promise<{
   } catch (err: any) {
     const latency = Date.now() - start;
     return {
-      dischargeCumecs: 120,
+      dischargeCumecs: null,
+      dischargeRatio: null,
+      dischargeTrend1d: null,
       diag: {
         service: "Open-Meteo Global River Flood API",
         endpoint: "flood-api.open-meteo.com/v1/flood",
@@ -320,21 +373,22 @@ async function fetchUSGSSeismicData(lat: number, lng: number): Promise<{
 /**
  * Fetch real terrain elevation from Open-Elevation API
  */
-async function fetchOpenElevation(lat: number, lng: number): Promise<number> {
+async function fetchOpenElevation(lat: number, lng: number): Promise<number | null> {
   try {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 3000);
     const res = await fetch(
-      `https://api.open-elevation.com/api/v1/lookup?locations=${lat.toFixed(4)},${lng.toFixed(4)}`,
+      `https://api.open-meteo.com/v1/elevation?latitude=${lat.toFixed(4)}&longitude=${lng.toFixed(4)}`,
       { signal: controller.signal, cache: "no-store" }
     );
     clearTimeout(timeout);
     if (res.ok) {
       const data = await res.json();
-      return Number(data.results?.[0]?.elevation || 1800);
+      const el = Number(data.elevation?.[0]);
+      if (Number.isFinite(el)) return Math.round(el);
     }
   } catch {}
-  return 1800;
+  return null;
 }
 
 /**
@@ -374,37 +428,47 @@ export async function getLiveTelemetry(
     if (weatherResult) activeProvider = "OpenWeatherMap API (Active Key)";
   }
 
-  // Fetch river discharge, earthquakes, and fallback weather concurrently
+  // Always fetch Open-Meteo for antecedent rainfall (past 7d) + root-zone soil moisture, in parallel with river/seismic/DEM
   const [openMeteoRes, riverRes, seismicRes, elevationM] = await Promise.all([
-    weatherResult ? Promise.resolve(null) : fetchOpenMeteoWeather(lat, lng),
+    fetchOpenMeteoWeather(lat, lng),
     fetchOpenMeteoRiverDischarge(lat, lng),
     fetchUSGSSeismicData(lat, lng),
     fetchOpenElevation(lat, lng),
   ]);
 
-  const activeWeather = weatherResult || openMeteoRes!;
+  const activeWeather = weatherResult || openMeteoRes;
   const diags: APIDiagnosticStatus[] = [
     activeWeather.diag,
     riverRes.diag,
     seismicRes.diag,
   ];
 
-  const anyOnline = diags.some((d) => d.status === "ONLINE");
+  const onlineCount = diags.filter((d) => d.status === "ONLINE").length;
+  const anyOnline = onlineCount > 0;
 
-  // Calculate river stage level (m) from river discharge and danger mark
-  const baselineDischarge = 250;
-  const dischargeRatio = Math.max(0.2, riverRes.dischargeCumecs / baselineDischarge);
+  // Basin-normalized river stage derived from real GloFAS Q / Q_mean (never hardcoded 250 m3/s baseline!)
+  const dischargeRatio = riverRes.dischargeRatio ?? 0.5;
   const calculatedRiverStage = Math.min(
     dangerMarkM * 1.35,
-    Math.max(1.8, dangerMarkM * 0.45 * Math.pow(dischargeRatio, 0.4))
+    Math.max(0.5, dangerMarkM * 0.55 * Math.pow(Math.max(0.1, dischargeRatio), 0.42))
   );
+
+  const soilPct =
+    (activeWeather.soilMoisturePct != null ? activeWeather.soilMoisturePct : openMeteoRes.soilMoisturePct) ?? 0;
 
   const telemetry: EnvironmentalTelemetry = {
     rainfall_mm: Number(activeWeather.rain.toFixed(1)),
-    soil_moisture_pct: Number(activeWeather.soilMoisturePct.toFixed(1)),
+    soil_moisture_pct: Number(soilPct.toFixed(1)),
     slope_deg: fallbackSlope,
     river_level_m: Number(calculatedRiverStage.toFixed(1)),
     seismic_mag: Number(seismicRes.maxMag.toFixed(1)),
+    rain_24h_mm: openMeteoRes.rain24h,
+    rain_3d_mm: openMeteoRes.rain3d,
+    api_7d_mm: openMeteoRes.api7d,
+    discharge_ratio: riverRes.dischargeRatio,
+    discharge_trend_1d: riverRes.dischargeTrend1d,
+    sensors_online: onlineCount,
+    sensors_total: diags.length,
   };
 
   const response: LiveTelemetryResponse = {
@@ -416,11 +480,18 @@ export async function getLiveTelemetry(
     timestamp: new Date().toISOString(),
     rawDetails: {
       rain_mm_h: activeWeather.rain,
-      soil_moisture_vol: activeWeather.soilMoisturePct,
-      river_discharge_m3s: riverRes.dischargeCumecs,
+      soil_moisture_vol: soilPct,
+      river_discharge_m3s: riverRes.dischargeCumecs ?? 0,
       elevation_m: elevationM,
       recent_earthquakes_count: seismicRes.count,
       max_recent_magnitude: seismicRes.maxMag,
+      rain_24h_mm: openMeteoRes.rain24h,
+      rain_3d_mm: openMeteoRes.rain3d,
+      api_7d_mm: openMeteoRes.api7d,
+      discharge_ratio: riverRes.dischargeRatio,
+      discharge_trend_1d: riverRes.dischargeTrend1d,
+      sensors_online: onlineCount,
+      sensors_total: diags.length,
     },
   };
 

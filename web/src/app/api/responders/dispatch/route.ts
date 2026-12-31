@@ -1,4 +1,5 @@
-﻿import { NextRequest, NextResponse } from "next/server";
+﻿import { randomUUID } from "node:crypto";
+import { NextRequest, NextResponse } from "next/server";
 import {
   EMERGENCY_RESPONDERS_GRID,
   DEFAULT_EMERGENCY_RESPONDERS,
@@ -55,7 +56,7 @@ export async function POST(req: NextRequest) {
 
     const dispatchedRecords = targetUnits.map((unit) => {
       const rec = {
-        dispatch_id: `DISPATCH-${Date.now().toString(36).toUpperCase()}-${Math.floor(Math.random() * 1000)}`,
+        dispatch_id: `REQ-${randomUUID().slice(0, 8).toUpperCase()}`,
         responder_id: unit.id,
         unit_name: unit.unit_name,
         agency: unit.type,
@@ -63,7 +64,7 @@ export async function POST(req: NextRequest) {
         target_coords: targetCoords,
         dispatched_at: new Date().toISOString(),
         eta_minutes: unit.eta_minutes,
-        status: "DISPATCHED",
+        status: "LOGGED_LOCALLY",
       };
       dispatchHistory.unshift(rec);
       return rec;
@@ -72,12 +73,11 @@ export async function POST(req: NextRequest) {
     return NextResponse.json(
       {
         success: true,
-        message: `Successfully dispatched ${dispatchedRecords.length} emergency units to incident coordinates`,
+        persisted_external_cad: false,
+        message: `Logged ${dispatchedRecords.length} dispatch request(s) locally. No external NDRF/108 CAD link is configured.`,
         incident_description: incidentDescription,
         target_coordinates: targetCoords,
         dispatched_units: dispatchedRecords,
-        emergency_radio_link: "AIR_TAC_NET_CH12_462.5625MHZ",
-        siren_activation_code: "CD_SIREN_ALARM_3_MIN_CONTINUOUS",
         timestamp: new Date().toISOString(),
       },
       { headers: corsHeaders }

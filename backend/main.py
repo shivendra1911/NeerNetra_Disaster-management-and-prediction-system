@@ -639,44 +639,77 @@ def send_firebase_fcm_alert(
     return summary
 
 def run_zone_inference(zone_id: str, sensors: Dict[str, Any]) -> Dict[str, Any]:
-    try:
-        from ai_model.inference_engine import predict_flood_risk
-        pred = predict_flood_risk(sensors)
-        return {
-            "flood_probability_percent": pred["flood_probability_percent"],
-            "alert_color": pred["alert_color"],
-            "primary_trigger": pred["primary_trigger"],
-            "explanation": pred["explanation"],
-            "factors": pred["factors"]
-        }
-    except Exception as e:
-        rain = sensors.get("rainfall_mm_hr", sensors.get("rainfall_mm", 0.0))
-        seismic = sensors.get("seismic_magnitude", sensors.get("seismic_mag", 0.0))
-        discharge = sensors.get("river_discharge_m3s", 300.0)
-
-        if rain > 150 or seismic > 4.5 or discharge > 1200:
-            prob = 88.5
-            color = "RED"
-            trigger = "Seismic Glacial Lake Outburst (GLOF)" if seismic > 4.5 else "Cloudburst Torrential Downpour"
-            expl = f"Extreme hydrological trigger active: {rain}mm rain, {seismic}M seismic."
-        elif rain > 70 or discharge > 600:
-            prob = 54.0
-            color = "ORANGE"
-            trigger = "Moderate Downpour & Saturation"
-            expl = "River discharge and soil moisture approaching danger thresholds."
+    rain = float(sensors.get("rainfall_mm_hr", sensors.get("rainfall_mm", 0.0)) or 0.0)
+    rain24 = float(sensors.get("rain_24h_mm", rain * 3.0) or 0.0)
+    rain3d = float(sensors.get("rain_3d_mm", rain24) or 0.0)
+    api7d = float(sensors.get("api_7d_mm", rain3d) or 0.0)
+    soil = float(sensors.get("soil_moisture_pct", 0.0) or 0.0)
+    slope = float(sensors.get("terrain_slope_deg", sensors.get("slope_deg", 10.0)) or 0.0)
+    seismic = float(sensors.get("seismic_magnitude", sensors.get("seismic_mag", 0.0)) or 0.0)
+    q_now = float(sensors.get("river_discharge_m3s", 0.0) or 0.0)
+    q_ratio = sensors.get("discharge_ratio")
+    if q_ratio is None:
+        baselines = model_clf.get("basin_baselines", {}) if isinstance(model_clf, dict) else {}
+        b_mean = float((baselines.get(zone_id) or {}).get("q_mean", 0.0) or 0.0)
+        if b_mean > 0 and q_now > 0:
+            q_ratio = q_now / b_mean
         else:
-            prob = 12.5
-            color = "GREEN"
-            trigger = "Normal Telemetry Baseline"
-            expl = "All sensor telemetry remains within safe operational limits."
+            lvl = float(sensors.get("river_water_level_m", sensors.get("river_level_m", 0.0)) or 0.0)
+            q_ratio = lvl / 5.0
+    q_ratio = float(max(0.0, min(10.0, q_ratio)))
+    q_trend = float(sensors.get("discharge_trend_1d", 0.0) or 0.0)
 
-        return {
-            "flood_probability_percent": prob,
-            "alert_color": color,
-            "primary_trigger": trigger,
-            "explanation": expl,
-            "factors": sensors
-        }
+    # Prefer the trained HistGradientBoosting dual-model bundle (neernetra-glofas-hgb-v2.1)
+    if isinstance(model_clf, dict) and "model" in model_clf:
+        try:
+            import numpy as np
+            hgb = model_clf["model"]
+            wx_clf = model_clf.get("weather_model")
+            x_full = np.array([[rain24, rain3d, api7d, soil, q_ratio, q_trend, min(60.0, max(0.0, slope)) / 45.0]], dtype=np.float64)
+            prob_full = float(hgb.predict_proba(x_full)[0, 1])
+            prob_wx = 0.0
+            if wx_clf is not None:
+                x_wx = np.array([[np.log1p(max(0.0, rain24)), np.log1p(max(0.0, rain3d)), np.log1p(max(0.0, api7d)), soil, min(60.0, max(0.0, slope)) / 45.0]], dtype=np.float64)
+                prob_wx = float(wx_clf.predict_proba(x_wx)[0, 1])
+            prob = max(prob_full, prob_wx * 0.92)
+            trigger = "Normal Telemetry Baseline"
+            if seismic >= 4.4 and slope >= 35.0:
+                prob = max(prob, 0.90)
+                trigger = f"Cryo-Seismic GLOF Physics Rule ({seismic:.1f}M tremor)"
+            elif q_ratio >= 2.2:
+                trigger = f"Elevated River Discharge ({q_ratio:.1f}x basin mean)"
+            elif rain >= 20.0:
+                trigger = f"Heavy Active Rainfall ({rain:.1f} mm/h)"
+            elif api7d >= 60.0:
+                trigger = f"Saturated Catchment (API-7d {api7d:.0f} mm)"
+            pct = round(min(99.0, max(0.5, prob * 100.0)), 1)
+            color = "RED" if pct >= 75 else "ORANGE" if pct >= 55 else "YELLOW" if pct >= 35 else "GREEN"
+            return {
+                "flood_probability_percent": pct,
+                "alert_color": color,
+                "primary_trigger": trigger,
+                "model_version": model_clf.get("model_version", "neernetra-glofas-hgb-v2.1"),
+                "explanation": f"Evaluated by trained GloFAS+Open-Meteo model (Q/mean={q_ratio:.2f}, API-7d={api7d:.1f}mm, soil={soil:.0f}%).",
+                "factors": sensors,
+            }
+        except Exception as ml_err:
+            print(f"[ML Inference Error] {ml_err}")
+
+    # Conservative fallback if model artifact is missing (never invents fake accuracy)
+    if seismic >= 4.5 and slope >= 35.0:
+        prob, color, trigger = 88.0, "RED", "Cryo-Seismic GLOF Physics Rule"
+    elif rain >= 50.0 or q_ratio >= 2.5:
+        prob, color, trigger = 65.0, "ORANGE", "Extreme Rainfall / Discharge Threshold"
+    else:
+        prob, color, trigger = 10.0, "GREEN", "Fallback Baseline (model unavailable)"
+    return {
+        "flood_probability_percent": prob,
+        "alert_color": color,
+        "primary_trigger": trigger,
+        "model_version": "fallback-rules",
+        "explanation": "Model artifact unavailable; conservative physics threshold applied.",
+        "factors": sensors,
+    }
 
 @app.get("/")
 def root():

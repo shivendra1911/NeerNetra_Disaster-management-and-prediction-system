@@ -59,7 +59,9 @@ export async function GET(request: Request) {
       if (forceAutoDispatch && isCritical) {
         if (!lastDispatch || now - lastDispatch.timestamp > 5 * 60 * 1000) {
           const alertId = `auto-sos-${zone.id}-${Date.now().toString(36)}`;
-          const targetNodes = Math.floor(1200 + Math.random() * 450);
+          const targetNodes = Array.isArray((global as any).__NEERNETRA_CITIZENS__)
+            ? (global as any).__NEERNETRA_CITIZENS__.length
+            : 0;
           const safeRoutesForZone = getSafeRoutesForZone(zone);
           const primarySafeRoute = safeRoutesForZone?.[0];
           const safeRouteText = primarySafeRoute

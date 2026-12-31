@@ -62,22 +62,25 @@ export async function POST(req: NextRequest) {
           ? Boolean(body.trigger_acoustic_siren)
           : true,
       dispatched_at: new Date().toISOString(),
-      status: "ACTIVE_IN_EDGE_MESH",
-      target_nodes_count: Math.floor(1200 + Math.random() * 400),
-      delivery_rate_pct: 98.4,
+      status: "QUEUED_CLOUD_DIRECTIVE",
+      target_nodes_count: Array.isArray((global as any).__NEERNETRA_CITIZENS__)
+        ? (global as any).__NEERNETRA_CITIZENS__.length
+        : 0,
+      delivery_rate_pct: 0,
     };
 
     global.__NEERNETRA_ALERTS_HISTORY__ = [newAlert, ...(global.__NEERNETRA_ALERTS_HISTORY__ || [])];
 
-    // 1. Sync Directive to Supabase Cloud for real-time mobile reception across cellular 4G/5G
+    // 1. Sync Directive to Firestore/Cloud for real-time mobile reception across cellular 4G/5G
     try {
+      const directiveLat = Number.isFinite(Number(body.lat)) ? Number(body.lat) : 0;
+      const directiveLng = Number.isFinite(Number(body.lng)) ? Number(body.lng) : 0;
       await supabase.from("sos_alerts").insert({
         device_id: "GOVT_DIRECTIVE",
-        lat: 30.557,
-        lng: 79.564,
+        lat: directiveLat,
+        lng: directiveLng,
         sos_type: "GOVT_DIRECTIVE",
         status: "ACTIVE",
-        battery_level: 100,
         notes: JSON.stringify({
           id: newAlert.alert_id,
           title: newAlert.title,
@@ -127,12 +130,12 @@ export async function POST(req: NextRequest) {
         console.warn("[Broadcast API] In-memory siren record warning:", memErr);
       }
 
-      // Sync to Supabase Cloud for remote / cellular mobile APKs
+      // Sync to Firestore/Cloud for remote / cellular mobile APKs (skip hardcoded fallback coords!)
       try {
         await supabase.from("sos_alerts").insert({
           device_id: "ADMIN_SIREN_DISPATCH",
-          lat: alertLat,
-          lng: alertLng,
+          lat: Number.isFinite(Number(body.lat)) ? Number(body.lat) : 0,
+          lng: Number.isFinite(Number(body.lng)) ? Number(body.lng) : 0,
           sos_type: "CIVIL_DEFENSE_SIREN",
           status: "ACTIVE_SIREN",
           battery_level: 100,
@@ -151,13 +154,15 @@ export async function POST(req: NextRequest) {
         console.warn("[Broadcast API] Supabase siren insert fallback:", sirenErr);
       }
 
-      // Forward to FastAPI backend for Firebase FCM Push Notification broadcast
-      try {
-        fetch(`http://127.0.0.1:8000/api/alert/broadcast?zone_id=${encodeURIComponent(newAlert.zone_id)}`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-        }).catch(() => {});
-      } catch {}
+      // Forward to FastAPI backend only when explicitly configured (never poke 127.0.0.1 in serverless prod!)
+      if (process.env.BACKEND_API_URL) {
+        try {
+          fetch(`${process.env.BACKEND_API_URL.replace(/\/+$/, "")}/api/alert/broadcast?zone_id=${encodeURIComponent(newAlert.zone_id)}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+          }).catch(() => {});
+        } catch {}
+      }
     }
 
     return NextResponse.json(

@@ -38,16 +38,37 @@ export default function HydrographPanel({ activeZone }: HydrographPanelProps) {
 
   const countdown = formatCountdown(leadSeconds);
 
-  const fallbackHydrograph: HydrographPoint[] = [
-    { time: "-3h", level_m: (activeZone.telemetry?.river_level_m || 1.2) * 0.95, discharge_cumecs: 45, isPredicted: false },
-    { time: "-2h", level_m: (activeZone.telemetry?.river_level_m || 1.2) * 0.98, discharge_cumecs: 48, isPredicted: false },
-    { time: "-1h", level_m: (activeZone.telemetry?.river_level_m || 1.2) * 0.99, discharge_cumecs: 50, isPredicted: false },
-    { time: "NOW", level_m: (activeZone.telemetry?.river_level_m || 1.2), discharge_cumecs: 52, isPredicted: false },
-    { time: "+1h", level_m: (activeZone.telemetry?.river_level_m || 1.2) * 1.02, discharge_cumecs: 54, isPredicted: true },
-    { time: "+2h", level_m: (activeZone.telemetry?.river_level_m || 1.2) * 1.04, discharge_cumecs: 55, isPredicted: true },
-    { time: "+3h", level_m: (activeZone.telemetry?.river_level_m || 1.2) * 1.01, discharge_cumecs: 51, isPredicted: true },
-  ];
-  const hydrograph = (activeZone.hydrograph && activeZone.hydrograph.length > 0) ? activeZone.hydrograph : fallbackHydrograph;
+  const hydrograph = activeZone.hydrograph && activeZone.hydrograph.length > 0 ? activeZone.hydrograph : [];
+  if (hydrograph.length < 2) {
+    return (
+      <div className="rounded-2xl bg-white shadow-xs overflow-hidden flex flex-col border border-slate-200 text-slate-900">
+        <div className="px-5 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-[#faf9f5]">
+          <div className="flex items-center gap-3">
+            <div className="w-9 h-9 rounded-xl bg-white border border-slate-300 flex items-center justify-center text-slate-900 shadow-2xs shrink-0">
+              <Waves className="w-5 h-5 text-slate-900" aria-hidden />
+            </div>
+            <div>
+              <h2 className="text-xs font-black text-slate-950 uppercase tracking-wider flex flex-wrap items-center gap-2 pr-10 sm:pr-0">
+                <span>Basin River Forecast</span>
+                <span className="text-[9px] px-2 py-0.5 rounded-full bg-slate-200 text-slate-800 font-bold shrink-0">
+                  GLOFAS + OPEN-METEO
+                </span>
+              </h2>
+              <p className="text-[11px] font-medium text-slate-500">
+                No verified station hydrograph series is available for this location yet.
+              </p>
+            </div>
+          </div>
+          <span className="text-[10px] font-bold uppercase tracking-wider px-2.5 py-1 rounded-full bg-slate-100 text-slate-600 border border-slate-200 self-start sm:self-center">
+            Danger mark: {activeZone.dangerMarkM}m
+          </span>
+        </div>
+        <div className="p-6 text-center text-xs text-slate-500">
+          Live precipitation, soil saturation, river discharge, and seismic risk are evaluated directly by the forecast model.
+        </div>
+      </div>
+    );
+  }
   const maxLevel = Math.max(
     activeZone.dangerMarkM * 1.25,
     ...hydrograph.map((p) => p.level_m)
@@ -104,13 +125,13 @@ export default function HydrographPanel({ activeZone }: HydrographPanelProps) {
           </div>
           <div>
             <h2 className="text-xs font-black text-slate-950 uppercase tracking-wider flex flex-wrap items-center gap-2 pr-10 sm:pr-0">
-              <span>Inundation Hydrograph & Flood Wave Arrival</span>
+              <span>Basin River Forecast</span>
               <span className="text-[9px] px-2 py-0.5 rounded-full bg-slate-200 text-slate-800 font-bold shrink-0">
-                KINEMATIC WAVE ML
+                GLOFAS + OPEN-METEO
               </span>
             </h2>
             <p className="text-[11px] font-medium text-slate-500">
-              India-WRIS Station Gauge Telemetry + Upstream Catchment Runoff Model
+              Modeled discharge &amp; rainfall series (not direct CWC gauge feed)
             </p>
           </div>
         </div>

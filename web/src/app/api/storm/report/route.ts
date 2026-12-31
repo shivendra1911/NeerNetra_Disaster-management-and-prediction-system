@@ -19,7 +19,13 @@ export async function POST(req: NextRequest) {
     body = await req.json();
   } catch {}
 
-  const deviceUuid = String(body.device_uuid || "").trim() || `dev_storm_${Math.random().toString(36).substring(2, 8)}`;
+  const deviceUuid = String(body.device_uuid || "").trim();
+  if (!deviceUuid) {
+    return NextResponse.json(
+      { success: false, error: "device_uuid is required." },
+      { status: 400, headers: corsHeaders }
+    );
+  }
   if (!isValidGps(body.lat, body.lng)) {
     return NextResponse.json(
       { success: false, error: "Valid GPS coordinates (lat, lng) are required." },

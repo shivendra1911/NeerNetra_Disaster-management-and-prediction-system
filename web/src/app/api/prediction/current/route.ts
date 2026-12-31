@@ -36,24 +36,6 @@ export async function GET(req: NextRequest) {
     zoneDangerMark = 5.0;
     zoneWarningMark = 3.5;
   } else {
-    // Check if external FastAPI backend is reachable on port 8000
-    try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 800);
-      const backendRes = await fetch(
-        `http://127.0.0.1:8000/api/prediction/current?zone_id=${zoneId}`,
-        {
-          signal: controller.signal,
-          cache: "no-store",
-        }
-      );
-      clearTimeout(timeoutId);
-      if (backendRes.ok) {
-        const data = await backendRes.json();
-        return NextResponse.json(data, { headers: corsHeaders });
-      }
-    } catch {}
-
     const zone =
       INDIA_FLOOD_ZONES.find((z) => z.id === zoneId) || INDIA_FLOOD_ZONES[0];
     centerLat = zone.center[0];
@@ -85,6 +67,10 @@ export async function GET(req: NextRequest) {
     flood_probability_percent: aiResult.flood_probability_percent,
     alert_color: aiResult.alert_color,
     risk_level: aiResult.risk_level,
+    model_version: aiResult.model_version,
+    weather_lead_probability_percent: aiResult.weather_lead_probability_percent,
+    hydro_met_probability_percent: aiResult.hydro_met_probability_percent,
+    confidence_score: aiResult.confidence_score,
     primary_trigger: aiResult.primary_trigger,
     is_cryo_seismic_glof: aiResult.is_cryo_seismic_glof,
     last_updated: liveData.timestamp,

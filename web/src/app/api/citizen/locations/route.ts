@@ -390,7 +390,13 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
-    const device_uuid = body.device_uuid || `node-${Math.random().toString(36).substring(2, 7)}`;
+    const device_uuid = String(body.device_uuid || "").trim();
+    if (!device_uuid) {
+      return NextResponse.json(
+        { error: "device_uuid is required." },
+        { status: 400, headers: corsHeaders }
+      );
+    }
     if (!isGenuineDevice(device_uuid, body.name)) {
       return NextResponse.json({ status: "ignored_mock_device" }, { headers: corsHeaders });
     }

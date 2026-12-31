@@ -1,0 +1,188 @@
+{
+  "model_version": "neernetra-glofas-dual-v2.1",
+  "trained_at": "2026-12-31T10:03:57.139075+00:00",
+  "data_source": "Open-Meteo Historical Archive + GloFAS v4 River Discharge (2021-2025, 6 Indian basins)",
+  "target_definition": "Next-day (t+1) river discharge >= basin 95th-percentile threshold (2021-2024 baseline)",
+  "train_rows": 8730,
+  "test_rows": 2184,
+  "test_year": 2025,
+  "positive_rate_test": 0.1039,
+  "caveat": "Trained on GloFAS 0.05-deg modeled discharge (not CWC gauge observations). Cloudburst flash floods on tiny unmapped streams and GLOF moraine breaches rely on the Weather-Only lead branch and explicit Cryo-Seismic physics rule.",
+  "full_model": {
+    "features": [
+      "rain_24h_mm",
+      "rain_3d_mm",
+      "api_7d_mm",
+      "soil_moisture_pct",
+      "discharge_ratio",
+      "discharge_trend_1d",
+      "slope_norm"
+    ],
+    "log1p_indices": [],
+    "mean": [
+      4.770458,
+      14.338454,
+      23.891874,
+      71.420273,
+      1.001904,
+      0.000265,
+      0.3148
+    ],
+    "scale": [
+      10.665794,
+      26.023395,
+      33.356751,
+      22.069512,
+      1.08124,
+      0.356688,
+      0.292881
+    ],
+    "coef": [
+      0.494292,
+      -0.060918,
+      -0.661252,
+      -0.405777,
+      2.707104,
+      -0.047355,
+      0.353507
+    ],
+    "intercept": -5.464152,
+    "metrics_2025": {
+      "roc_auc": 0.9817,
+      "pr_auc": 0.8795,
+      "brier": 0.0258,
+      "precision_05": 0.8806,
+      "recall_05": 0.7797
+    }
+  },
+  "weather_model": {
+    "features": [
+      "rain_24h_mm",
+      "rain_3d_mm",
+      "api_7d_mm",
+      "soil_moisture_pct",
+      "slope_norm"
+    ],
+    "log1p_indices": [
+      0,
+      1,
+      2
+    ],
+    "mean": [
+      0.897608,
+      1.591201,
+      2.2967,
+      71.420273,
+      0.3148
+    ],
+    "scale": [
+      1.15739,
+      1.53182,
+      1.485342,
+      22.069512,
+      0.292881
+    ],
+    "coef": [
+      0.129389,
+      -0.01316,
+      2.257259,
+      -0.82379,
+      -0.04528
+    ],
+    "intercept": -4.010639,
+    "metrics_2025": {
+      "roc_auc": 0.8304,
+      "pr_auc": 0.3446,
+      "brier": 0.0827,
+      "precision_05": 1.0,
+      "recall_05": 0.0088
+    }
+  },
+  "metrics_2025_holdout": {
+    "weather_only_lr": {
+      "roc_auc": 0.8304,
+      "pr_auc": 0.3446,
+      "brier": 0.0827,
+      "precision_05": 1.0,
+      "recall_05": 0.0088
+    },
+    "full_hydro_met_lr": {
+      "roc_auc": 0.9817,
+      "pr_auc": 0.8795,
+      "brier": 0.0258,
+      "precision_05": 0.8806,
+      "recall_05": 0.7797
+    },
+    "full_random_forest": {
+      "roc_auc": 0.9924,
+      "pr_auc": 0.954,
+      "brier": 0.0186,
+      "precision_05": 0.9614,
+      "recall_05": 0.8767
+    },
+    "full_hist_gradient_boost": {
+      "roc_auc": 0.9947,
+      "pr_auc": 0.9687,
+      "brier": 0.0122,
+      "precision_05": 0.9539,
+      "recall_05": 0.9119
+    },
+    "naive_persistence_baseline": {
+      "roc_auc": 0.9781,
+      "pr_auc": 0.8298,
+      "brier": 0.035,
+      "precision_05": 0.737,
+      "recall_05": 0.9383
+    }
+  },
+  "basin_baselines": {
+    "chamoli_01": {
+      "id": "chamoli_01",
+      "name": "Chamoli / Rishiganga",
+      "q_mean": 1.85,
+      "q_p95": 5.12,
+      "q_p90": 4.62,
+      "rows": 1819
+    },
+    "guwahati_01": {
+      "id": "guwahati_01",
+      "name": "Guwahati / Brahmaputra",
+      "q_mean": 1.89,
+      "q_p95": 7.57,
+      "q_p90": 5.22,
+      "rows": 1819
+    },
+    "wayanad_01": {
+      "id": "wayanad_01",
+      "name": "Wayanad / Chaliyar",
+      "q_mean": 1.29,
+      "q_p95": 4.7,
+      "q_p90": 3.49,
+      "rows": 1819
+    },
+    "patna_01": {
+      "id": "patna_01",
+      "name": "Patna / Ganga",
+      "q_mean": 9517.87,
+      "q_p95": 33883.43,
+      "q_p90": 27288.77,
+      "rows": 1819
+    },
+    "mathura_01": {
+      "id": "mathura_01",
+      "name": "Mathura / Yamuna",
+      "q_mean": 378.18,
+      "q_p95": 1163.13,
+      "q_p90": 932.25,
+      "rows": 1819
+    },
+    "srinagar_01": {
+      "id": "srinagar_01",
+      "name": "Srinagar / Jhelum",
+      "q_mean": 182.33,
+      "q_p95": 411.1,
+      "q_p90": 306.61,
+      "rows": 1819
+    }
+  }
+}

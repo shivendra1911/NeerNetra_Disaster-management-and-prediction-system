@@ -100,6 +100,7 @@ export default function BuildingCollapsePanel({
   };
 
   const handleSimulateShock = async () => {
+    if (process.env.NODE_ENV === "production") return;
     setIsSimulating(true);
     let coords = {
       lat: activeZoneCenter ? activeZoneCenter[0] : 27.6048,
@@ -137,6 +138,7 @@ export default function BuildingCollapsePanel({
   };
 
   const handleSimulateQuorum = async () => {
+    if (process.env.NODE_ENV === "production") return;
     setIsSimulating(true);
     let coords = {
       lat: activeZoneCenter ? activeZoneCenter[0] : 27.6048,

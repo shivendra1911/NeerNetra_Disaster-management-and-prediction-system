@@ -1923,7 +1923,7 @@ export default function EmergencyMap({
                     : "bg-[#161a20] text-white/70 border border-white/10 hover:bg-white/10 hover:text-white"
                 }`}
               >
-                <span>⏱️ Last Known ({realCitizens.filter((c) => !c.is_live).length})</span>
+                <span>⏱️ Last Known ({realCitizens.filter((c) => c.status !== "SOS" && (!c.is_live || c.is_cached_dtn)).length})</span>
               </button>
             </div>
           </div>
