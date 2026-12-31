@@ -112,9 +112,9 @@ export const NearbyVictimsHelpCard: React.FC<NearbyVictimsHelpCardProps> = ({
         <View style={styles.titleGroup}>
           <AlertCircle size={18} color="#ef4444" />
           <View>
-            <Text style={styles.title}>NEARBY PEOPLE IN RANGE</Text>
+            <Text style={styles.title}>Nearby</Text>
             <Text style={styles.subtitle}>
-              {peers.length} Bluetooth mesh peers detected
+              {peers.length} in range
             </Text>
           </View>
         </View>
@@ -134,16 +134,11 @@ export const NearbyVictimsHelpCard: React.FC<NearbyVictimsHelpCardProps> = ({
             onPress={() => setFilter('SOS')}
           >
             <Text style={[styles.filterText, filter === 'SOS' && styles.filterTextWhite]}>
-              {sosCriticalCount > 0 ? `🚨 SOS (${sosCriticalCount})` : 'SOS'}
+              {sosCriticalCount > 0 ? `SOS (${sosCriticalCount})` : 'SOS'}
             </Text>
           </TouchableOpacity>
         </View>
       </View>
-
-      {/* Description */}
-      <Text style={styles.desc}>
-        Contact nearby citizens directly over offline Bluetooth mesh — no internet needed.
-      </Text>
 
       {/* Peer List */}
       <View style={styles.list}>
@@ -151,8 +146,8 @@ export const NearbyVictimsHelpCard: React.FC<NearbyVictimsHelpCardProps> = ({
           <View style={styles.emptyState}>
             <Text style={styles.emptyText}>
               {filter === 'SOS'
-                ? 'No SOS signals detected nearby.'
-                : 'Scanning for nearby Bluetooth mesh citizens...'}
+                ? 'No SOS nearby'
+                : 'Searching nearby…'}
             </Text>
           </View>
         ) : (
@@ -206,8 +201,8 @@ export const NearbyVictimsHelpCard: React.FC<NearbyVictimsHelpCardProps> = ({
                       } else {
                         await meshEngine.initiateCall(peer.id, peer.name);
                         Alert.alert(
-                          '📡 BLE Intercom Calling...',
-                          `Sending offline mesh call request to ${peer.name} (zero internet/cellular needed).\n\nWaiting for ${peer.name} to accept on their device...`,
+                          'Calling…',
+                          `Calling ${peer.name} nearby.`,
                           [
                             {
                               text: 'Cancel',
@@ -221,7 +216,7 @@ export const NearbyVictimsHelpCard: React.FC<NearbyVictimsHelpCardProps> = ({
                     activeOpacity={0.8}
                   >
                     <Phone size={13} color="#ffffff" />
-                    <Text style={styles.callBtnText}>Call over Mesh</Text>
+                    <Text style={styles.callBtnText}>Call</Text>
                   </TouchableOpacity>
 
                   <TouchableOpacity
@@ -230,14 +225,14 @@ export const NearbyVictimsHelpCard: React.FC<NearbyVictimsHelpCardProps> = ({
                       if (onMessageVictim) onMessageVictim(peer);
                       else
                         Alert.alert(
-                          'Mesh Chat',
-                          `Opening BLE offline text chat with ${peer.name}...`
+                          'Messages',
+                          `Opening chat with ${peer.name}.`
                         );
                     }}
                     activeOpacity={0.8}
                   >
                     <MessageSquare size={13} color="#0f172a" />
-                    <Text style={styles.msgBtnText}>Send Message</Text>
+                    <Text style={styles.msgBtnText}>Chat</Text>
                   </TouchableOpacity>
                 </View>
               </View>

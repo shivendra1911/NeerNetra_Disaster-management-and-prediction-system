@@ -37,9 +37,9 @@ function buildMapHtml(tileRootUri: string, initialOffline: boolean) {
 html,body{height:100%;width:100%;margin:0;padding:0;overflow:hidden;background:#e2e8f0;}
 #map{position:absolute;top:0;left:0;right:0;bottom:0;background:#e2e8f0;}
 .leaflet-tooltip{font:700 11px -apple-system,sans-serif;border:none;border-radius:8px;box-shadow:0 2px 8px rgba(15,23,42,.18);padding:3px 7px;color:#0f172a;}
-.leaflet-control-zoom{border:none!important;box-shadow:0 4px 14px rgba(15,23,42,.18)!important;border-radius:12px!important;overflow:hidden;margin:0 12px 142px 0!important;}
+.leaflet-control-zoom{border:none!important;box-shadow:0 4px 14px rgba(15,23,42,.18)!important;border-radius:12px!important;overflow:hidden;margin:62px 12px 0 0!important;}
 .leaflet-control-zoom a{width:34px!important;height:34px!important;line-height:34px!important;color:#0f172a!important;font-weight:700!important;}
-.leaflet-control-attribution{font-size:9px!important;background:rgba(255,255,255,.72)!important;border-radius:6px 0 0 0;padding:1px 5px!important;}
+.leaflet-control-attribution{font-size:9px!important;background:rgba(255,255,255,.78)!important;border-radius:6px!important;padding:2px 6px!important;margin:62px 0 0 12px!important;box-shadow:0 1px 4px rgba(15,23,42,.1)!important;}
 .nn-grid-tile{box-sizing:border-box;border-right:1px solid rgba(15,23,42,0.06);border-bottom:1px solid rgba(15,23,42,0.06);background:#edf2f7;}
 @keyframes nnPulse{0%{transform:scale(0.8);opacity:.65}70%{transform:scale(2.1);opacity:0}100%{opacity:0}}
 .nn-me-wrap{position:relative;width:18px;height:18px;}
@@ -56,9 +56,9 @@ let missingLocalWarned = false;
 window.onerror = msg => send({err: String(msg)});
 
 const map = L.map('map', {preferCanvas: true, zoomControl: false, maxZoom: 18, minZoom: 3}).setView([22.5, 78.9], 5);
-L.control.zoom({position: 'bottomright'}).addTo(map);
+L.control.zoom({position: 'topright'}).addTo(map);
 map.attributionControl.setPrefix(false);
-map.attributionControl.setPosition('topright');
+map.attributionControl.setPosition('topleft');
 map.attributionControl.addAttribution('© Esri · OSM');
 
 const ONLINE_URLS = {

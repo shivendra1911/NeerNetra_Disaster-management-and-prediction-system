@@ -746,6 +746,7 @@ const styles = StyleSheet.create({
 
   /* 4-Quadrant Metric Layout */
   metricsQuadrant: {
+    marginTop: 12,
     backgroundColor: '#F8F9F5',
     borderRadius: 18,
     padding: 16,
