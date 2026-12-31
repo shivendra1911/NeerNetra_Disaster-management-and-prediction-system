@@ -95,12 +95,17 @@ export async function GET(req: NextRequest) {
               (s.device_uuid === alert.device_id && s.timestamp === alert.created_at)
           );
           if (!exists) {
-            let model = `Node [${String(alert.device_id).slice(-4)}]`;
+            let model = "";
             let parsedAcc: number | null = null;
             let parsedAlt: number | null = null;
             if (alert.notes) {
               const parts = String(alert.notes).split("|");
-              if (parts[0] && parts[0].trim()) model = parts[0].trim();
+              const candidate = parts[0] ? parts[0].trim() : "";
+              const isActionNote =
+                !candidate ||
+                candidate.startsWith("{") ||
+                /Confirmed SAFE|Immediate assistance|Periodic live|Safety check-in|TOUCH_FREE_MOTION_SAFE|Gyro\/Motion/i.test(candidate);
+              if (!isActionNote) model = candidate;
               const accMatch = String(alert.notes).match(/Acc:\s*±?(\d+(?:\.\d+)?)m/i);
               if (accMatch) parsedAcc = Number(accMatch[1]);
               const altMatch = String(alert.notes).match(/Alt:\s*(-?\d+(?:\.\d+)?)m/i);
@@ -109,7 +114,7 @@ export async function GET(req: NextRequest) {
             stream.push({
               id: alert.id || `cloud-${alert.device_id}-${alert.created_at}`,
               device_uuid: alert.device_id,
-              phone_model: model,
+              phone_model: model || `Node [${String(alert.device_id).slice(-4)}]`,
               lat: Number(alert.lat),
               lng: Number(alert.lng),
               altitude: parsedAlt,

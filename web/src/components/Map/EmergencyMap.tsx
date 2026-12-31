@@ -639,6 +639,7 @@ export default function EmergencyMap({
   const [showCollapseClusters, setShowCollapseClusters] = useState<boolean>(true);
   const [liveCollapseClusters, setLiveCollapseClusters] = useState<CollapseCluster[]>(propCollapseClusters || []);
   const [liveSilentClusters, setLiveSilentClusters] = useState<any[]>([]);
+  const [liveHazards, setLiveHazards] = useState<any[]>([]);
   const [showLandslideSectors, setShowLandslideSectors] = useState<boolean>(true);
   const [landslideSectors, setLandslideSectors] = useState<MapLandslideSector[]>([]);
   const [focusTarget, setFocusTarget] = useState<[number, number] | null>(null);
@@ -690,7 +691,10 @@ export default function EmergencyMap({
     const fetchSilent = async () => {
       if (typeof document !== "undefined" && document.hidden) return;
       try {
-        const res = await fetch("/api/survival/active-clusters", { cache: "no-store" });
+        const [res, hzRes] = await Promise.all([
+          fetch("/api/survival/active-clusters", { cache: "no-store" }),
+          fetch("/api/hazards", { cache: "no-store" }),
+        ]);
         if (res.ok) {
           const data = await res.json();
           if (isMounted && Array.isArray(data?.clusters)) {
@@ -699,6 +703,12 @@ export default function EmergencyMap({
                 (c: any) => c.cause === "SILENT_CLUSTER" || c.cause === "SUSPECT_SILENT"
               )
             );
+          }
+        }
+        if (hzRes.ok) {
+          const hzData = await hzRes.json();
+          if (isMounted && Array.isArray(hzData?.zones)) {
+            setLiveHazards(hzData.zones);
           }
         }
       } catch {}
@@ -850,11 +860,11 @@ export default function EmergencyMap({
 
   return (
     <div className="relative w-full h-full min-h-[480px] rounded-2xl overflow-hidden border border-white/10 bg-[#161a20] shadow-sm">
-      {/* Live Google Maps Status Indicator & Active Collapse Focus */}
-      <div className="absolute top-3 left-3 z-[1000] flex flex-wrap items-center gap-2">
+      {/* Live Map Telemetry Indicator & Active Collapse Focus */}
+      <div className="absolute top-3 left-14 z-[1000] flex flex-wrap items-center gap-2">
         <div className="bg-[#161a20]/90 backdrop-blur-md border border-white/15 px-3 py-1.5 rounded-xl text-[11px] font-bold text-white shadow-xl flex items-center gap-2">
           <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
-          <span>Google Maps Engine • Live PostGIS Telemetry</span>
+          <span>Live Cloud Telemetry</span>
         </div>
 
         {liveCollapseClusters.length > 0 && (() => {
@@ -1376,6 +1386,36 @@ export default function EmergencyMap({
               </Popup>
             </Marker>
           ))}
+
+        {/* Mesh-Synced Flooded Roads (amber dashed = 1 report, red solid = confirmed) */}
+        {liveHazards.map((hz) => (
+          <Circle
+            key={`hz-${hz.id}`}
+            center={[hz.lat, hz.lng]}
+            radius={hz.radiusM || 50}
+            pathOptions={{
+              color: hz.confirmed ? "#dc2626" : "#d97706",
+              fillColor: hz.confirmed ? "#dc2626" : "#f59e0b",
+              fillOpacity: hz.confirmed ? 0.25 : 0.16,
+              weight: hz.confirmed ? 2.5 : 2,
+              dashArray: hz.confirmed ? undefined : "6, 5",
+            }}
+          >
+            <Popup>
+              <div className="p-2 space-y-1 text-slate-900 min-w-[180px] font-sans">
+                <div className="text-xs font-bold">
+                  {hz.confirmed ? "Confirmed Flooded Road" : "Reported Flooded Road"}
+                </div>
+                <div className="text-[11px] text-slate-600">
+                  {hz.confirmCount || 1} {(hz.confirmCount || 1) === 1 ? "report" : "reports"} · {hz.radiusM || 50} m zone
+                </div>
+                <div className="text-[10px] font-mono text-slate-500">
+                  {Number(hz.lat).toFixed(5)}, {Number(hz.lng).toFixed(5)}
+                </div>
+              </div>
+            </Popup>
+          </Circle>
+        ))}
 
         {/* Gone-Silent Survival Ledger Clusters (Dashed Amber/Crimson Rings) */}
         {liveSilentClusters.map((sc) => {

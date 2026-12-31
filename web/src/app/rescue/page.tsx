@@ -7,6 +7,7 @@ import CitizenTrackingMatrix from "@/components/Dashboard/CitizenTrackingMatrix"
 import DisasterLocationStream from "@/components/Dashboard/DisasterLocationStream";
 import EmergencyResponderGrid from "@/components/Dashboard/EmergencyResponderGrid";
 import SurvivalLedgerPanel from "@/components/Dashboard/SurvivalLedgerPanel";
+import FloodedRoadsPanel from "@/components/Dashboard/FloodedRoadsPanel";
 import LandslideConsensusPanel from "@/components/Dashboard/LandslideConsensusPanel";
 import DTNMeshCachePanel from "@/components/Dashboard/DTNMeshCachePanel";
 import MobilePairingModal from "@/components/Dashboard/MobilePairingModal";
@@ -54,11 +55,28 @@ import AddButtonModal, {
   CustomActionButton,
   getStoredCustomButtons,
 } from "@/components/Dashboard/AddButtonModal";
+import { fetchCurrentPrediction } from "@/lib/api";
 import { autonomousAlertEngine, MobileSirenState } from "@/lib/autonomousAlertEngine";
 
 export default function RescueCitizenGridPage() {
   const [selectedZone, setSelectedZone] = useState<HazardZone>(INDIA_FLOOD_ZONES[0]);
+  const [liveRiskPercent, setLiveRiskPercent] = useState<number | null>(null);
   const [citizens, setCitizens] = useState<CitizenLocation[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    setLiveRiskPercent(null);
+    fetchCurrentPrediction(selectedZone)
+      .then((pred) => {
+        if (active && typeof pred?.flood_probability_percent === "number") {
+          setLiveRiskPercent(pred.flood_probability_percent);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [selectedZone.id]);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
   const [isMobileModalOpen, setIsMobileModalOpen] = useState<boolean>(false);
   const [isRegionalModalOpen, setIsRegionalModalOpen] = useState<boolean>(false);
@@ -428,7 +446,7 @@ export default function RescueCitizenGridPage() {
           onOpenRegionalBroadcast={() => setIsRegionalModalOpen(true)}
           onOpenSafeRoutesGuidelines={() => setIsGuidelineModalOpen(true)}
           onDetectLiveLocation={detectLiveLocation}
-          floodRiskPercent={selectedZone.currentRisk}
+          floodRiskPercent={liveRiskPercent ?? selectedZone.currentRisk}
           soundEnabled={soundEnabled}
           onToggleSound={handleToggleSound}
           isMobileSirenActive={sirenState.isDispatchedToMobile}
@@ -541,6 +559,14 @@ export default function RescueCitizenGridPage() {
                 }}
               />
 
+              <FloodedRoadsPanel
+                onFocusCoordinates={(lat, lng) => {
+                  if (typeof window !== "undefined") {
+                    window.location.href = `/radar?lat=${lat}&lng=${lng}`;
+                  }
+                }}
+              />
+
               <LandslideConsensusPanel
                 onShowToast={(msg) => {
                   setDispatchNotice(msg);
@@ -565,7 +591,7 @@ export default function RescueCitizenGridPage() {
         </main>
 
         {/* Footer in Deep Muted Neutral Palette */}
-        <footer className="border-t border-slate-800 bg-[#0f172a]/95 backdrop-blur-xl px-6 py-5 text-center text-xs text-slate-300 flex flex-col sm:flex-row items-center justify-between gap-3 mt-10 font-sans shadow-lg">
+        <footer className="border-t border-slate-800 bg-[#0f172a]/95 backdrop-blur-xl px-6 py-5 pr-24 text-center text-xs text-slate-300 flex flex-col sm:flex-row items-center justify-between gap-3 mt-10 font-sans shadow-lg">
           <div className="font-bold text-[#f8fafc]">
             NeerNetra &bull; India Flash Flood Early Warning System &bull; SIH 2026
           </div>
@@ -593,7 +619,7 @@ export default function RescueCitizenGridPage() {
         isOpen={isRegionalModalOpen}
         onClose={() => setIsRegionalModalOpen(false)}
         activeZone={selectedZone}
-        riskPercent={selectedZone.currentRisk}
+        riskPercent={liveRiskPercent ?? selectedZone.currentRisk}
       />
 
       <SafeRouteGuidelineModal

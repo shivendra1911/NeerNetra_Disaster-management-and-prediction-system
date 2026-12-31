@@ -120,63 +120,47 @@ export async function GET(req: NextRequest) {
     });
   }
 
-  // 3. Official standard NDRF / SDMA preventive directives
+  // 3. Calm preparedness guidance (never claim fake active flooding when no official directive exists)
   guidelines.push({
-    id: "dir-ndrf-evac-" + zone.id,
-    title: "MANDATORY HIGH-GROUND DIRECTIVE: " + zone.name,
-    source: "National Disaster Response Force (NDRF)",
-    organization: "National Disaster Response Force (NDRF)",
-    summary: "Rapid river swelling detected. All inhabitants within 1.5 km of river basin must ascend towards designated reinforced multi-hazard safe haven immediately.",
-    full_text: "Rapid river swelling detected. All inhabitants within 1.5 km of river basin must ascend towards designated reinforced multi-hazard safe haven immediately. Do not attempt to cross flooded roadways or culverts.",
-    body: "Rapid river swelling detected. All inhabitants within 1.5 km of river basin must ascend towards designated reinforced multi-hazard safe haven immediately. Do not attempt to cross flooded roadways or culverts.",
-    source_type: "NATIONAL_CALAMITY",
-    severity: "CRITICAL",
-    ref_code: "NDRF-EVAC-2026",
-    timestamp: new Date().toISOString(),
-    contact_hotline: "1078",
-    action_advice: "Ascend at least 15 meters above baseline river level. Carry dry water and medical kits.",
-    verified: true,
-  });
-
-  guidelines.push({
-    id: "dir-sdma-utility-" + zone.id,
-    title: "MUNICIPAL PROTOCOL: UTILITY ISOLATION",
-    source: "State Disaster Management Authority (SDMA)",
-    organization: "State Disaster Management Authority (SDMA)",
-    summary: "Shut down primary electrical circuit breakers and LPG gas cylinders before vacating ground structures. Avoid submerged transformer boxes.",
-    full_text: "Shut down primary electrical circuit breakers and LPG gas cylinders before vacating ground structures. Avoid submerged transformer boxes and fallen electrical lines.",
-    body: "Shut down primary electrical circuit breakers and LPG gas cylinders before vacating ground structures. Avoid submerged transformer boxes and fallen electrical lines.",
+    id: "prep-high-ground",
+    title: "Flood Preparedness: Know Higher Ground",
+    source: "NDMA Safety Guide",
+    organization: "NDMA Safety Guide",
+    summary: "Save the offline map area while connected so safe roads, shelters, and elevation remain available if mobile data stops.",
+    full_text: "Save the offline map area while connected so safe roads, shelters, and elevation remain available if mobile data stops. During rising water, avoid underpasses and bridges near fast-moving drains.",
+    body: "Save the offline map area while connected so safe roads, shelters, and elevation remain available if mobile data stops.",
     source_type: "LOCAL_GOVT",
-    severity: "WARNING",
-    ref_code: "SDMA-PWR-04",
+    severity: "INFO",
+    ref_code: "NDMA-PREP-01",
     timestamp: new Date().toISOString(),
-    contact_hotline: "1070",
-    action_advice: "Turn off main power breaker. Do not walk through floodwaters near power poles.",
+    contact_hotline: "1078 (NDRF)",
+    action_advice: "Keep your phone charged above 50% during heavy rain warnings.",
     verified: true,
   });
 
   guidelines.push({
-    id: "dir-news-weather-" + zone.id,
-    title: "IMD FLASH ADVISORY: Cloudburst / Heavy Inundation",
-    source: "India Meteorological Department (IMD)",
-    organization: "India Meteorological Department (IMD)",
-    summary: "Heavy to extremely heavy precipitation radar signatures observed over catchment tributaries. High possibility of sudden flash surge within 30-90 minutes.",
-    full_text: "Heavy to extremely heavy precipitation radar signatures observed over catchment tributaries. High possibility of sudden flash surge within 30-90 minutes.",
-    body: "Heavy to extremely heavy precipitation radar signatures observed over catchment tributaries. High possibility of sudden flash surge within 30-90 minutes.",
-    source_type: "LOCAL_NEWS",
-    severity: "ADVISORY",
-    ref_code: "IMD-RADAR-ALERT",
+    id: "prep-utilities",
+    title: "Safety Tip: Water & Electricity",
+    source: "SDMA Safety Guide",
+    organization: "SDMA Safety Guide",
+    summary: "Switch off main electrical breakers if water enters ground-floor rooms, and stay away from submerged poles or open manholes.",
+    full_text: "Switch off main electrical breakers if water enters ground-floor rooms, and stay away from submerged poles or open manholes.",
+    body: "Switch off main electrical breakers if water enters ground-floor rooms, and stay away from submerged poles or open manholes.",
+    source_type: "LOCAL_GOVT",
+    severity: "INFO",
+    ref_code: "SDMA-TIP-02",
     timestamp: new Date().toISOString(),
-    contact_hotline: "112",
-    action_advice: "Maintain offline BLE mesh connection on NeerNetra app for real-time coordinates.",
+    contact_hotline: "1070 (SDMA)",
+    action_advice: "Never wade through moving water deeper than knee height.",
     verified: true,
   });
 
+  const hasCritical = guidelines.some((g) => g.severity === "CRITICAL");
   const responsePayload: GovernmentGuidelinesResponse = {
     total: guidelines.length,
     last_updated: new Date().toISOString(),
     disaster_zone: zone.name,
-    active_emergency_level: "RED_HIGH_ALERT",
+    active_emergency_level: hasCritical ? "ALERT" : "STANDBY",
     guidelines,
   };
 

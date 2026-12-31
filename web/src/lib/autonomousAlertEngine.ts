@@ -95,23 +95,7 @@ class AutonomousAlertEngine {
       // fallback
     }
 
-    const deviceCounts: Record<string, number> = {
-      chamoli_01: 14820,
-      kedarnath_02: 38400,
-      joshimath_03: 11250,
-      uttarkashi_04: 19600,
-      rishikesh_05: 54300,
-      brahmaputra_06: 82000,
-      chalakudy_07: 42100,
-      kosi_08: 71500,
-      teesta_09: 29800,
-      parvati_10: 16700,
-      mahanadi_11: 63000,
-      jhelum_12: 48900,
-    };
-
-    this.targetDevicesCount =
-      registeredApks > 0 ? registeredApks : (deviceCounts[zoneId] || 1500);
+    this.targetDevicesCount = registeredApks;
 
     this.notify();
 

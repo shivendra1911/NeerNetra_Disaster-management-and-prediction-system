@@ -104,7 +104,7 @@ export default function EmergencyResponderGrid({
               <h3 className="text-sm font-extrabold uppercase tracking-wider text-slate-800 font-display">
                 Emergency Response Grid
               </h3>
-              <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-slate-800 text-[#f8fafc] font-bold">
+              <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-slate-800 text-[#f8fafc] font-bold whitespace-nowrap shrink-0">
                 {responders.length} Ready
               </span>
             </div>

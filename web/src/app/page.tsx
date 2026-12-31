@@ -788,7 +788,7 @@ export default function NationalSentinelPage() {
         <div className="flex flex-wrap items-center gap-3 text-xs">
           <span className="flex items-center gap-1.5 text-emerald-400 font-semibold">
             <span className="w-2 h-2 rounded-full bg-emerald-500 inline-block live-dot-green" />
-            12 Basins Online
+            {INDIA_FLOOD_ZONES.length} Basins Online
           </span>
           <span className="text-slate-700">|</span>
           <span className="text-slate-400 font-normal">Emergency Hotlines: NDRF 1078 &bull; SDMA 1070 &bull; Ambulance 108</span>

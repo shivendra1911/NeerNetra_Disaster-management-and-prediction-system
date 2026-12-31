@@ -49,7 +49,7 @@ export default function LandslideConsensusPanel({onFocusCoordinates}:LandslideCo
     return ()=>{mounted=false;clearTimeout(t);};
   },[]);
   return <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4 text-slate-800">
-    <header><h3 className="text-base font-bold">Ground motion · review queue</h3>
+    <header><h3 className="text-base font-bold text-slate-900">Ground motion · review queue</h3>
       <p className="text-xs text-slate-500">{status}</p></header>
     <p className="text-xs leading-5">One vote per device within 60 seconds and 2.5 km of the first report.
       Review at one third of estimated active phones, rounded up, with a minimum of two.

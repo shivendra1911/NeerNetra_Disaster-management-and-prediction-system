@@ -562,6 +562,7 @@ public class NeerNetraNativeMeshManager {
                 if (hasValidatedInternet) {
                     for (String id : recoveredPeersPendingSync.keySet()) flushSilentRecoveriesNow(id);
                     if (!silentLedger.isEmpty()) flushSilentClaimsNow();
+                    if (!hazardZones.isEmpty()) flushHazardsNow();
                 }
                 evaluateDtnState();
                 if (!isScanningNative && bluetoothAdapter != null && bluetoothAdapter.isEnabled()) {
@@ -2857,6 +2858,10 @@ public class NeerNetraNativeMeshManager {
             .put("p", data);
         applyHazardVoteLocked(me, hzId, normVote, lat, lng, radiusM, nowMs, true, env);
         emitHazardsUpdated();
+        if (hasValidatedInternet) {
+            final JSONObject uploadEnv = env;
+            meshExecutor.execute(() -> uploadHazardEnvelopes(Collections.singletonList(uploadEnv)));
+        }
         return sendBytesToAllTransports(env.toString().getBytes(StandardCharsets.UTF_8), null, null);
     }
 
@@ -2885,7 +2890,72 @@ public class NeerNetraNativeMeshManager {
         if (senderId.equalsIgnoreCase(me)) return false;
         applyHazardVoteLocked(senderId, hid, vote, lat, lng, radiusM, tsMs, false, rawEnv);
         emitHazardsUpdated();
+        if (hasValidatedInternet && rawEnv != null) {
+            final JSONObject uploadEnv = rawEnv;
+            meshExecutor.execute(() -> uploadHazardEnvelopes(Collections.singletonList(uploadEnv)));
+        }
         return true;
+    }
+
+    private void flushHazardsNow() {
+        List<JSONObject> batch = new ArrayList<>();
+        synchronized (this) {
+            pruneHazardsLocked();
+            for (JSONObject z : hazardZones.values()) {
+                JSONObject env = z.optJSONObject("lastEnv");
+                if (env != null && !z.optBoolean("portalSynced", false)) {
+                    batch.add(env);
+                }
+                if (batch.size() >= 15) break;
+            }
+        }
+        if (!batch.isEmpty()) {
+            meshExecutor.execute(() -> {
+                if (uploadHazardEnvelopes(batch)) {
+                    synchronized (NeerNetraNativeMeshManager.this) {
+                        for (JSONObject z : hazardZones.values()) {
+                            JSONObject e = z.optJSONObject("lastEnv");
+                            if (e != null && batch.contains(e)) {
+                                try { z.put("portalSynced", true); } catch (Exception ignored) {}
+                            }
+                        }
+                        persistHazards();
+                    }
+                }
+            });
+        }
+    }
+
+    private boolean uploadHazardEnvelopes(List<JSONObject> envs) {
+        if (envs == null || envs.isEmpty()) return false;
+        HttpURLConnection conn = null;
+        try {
+            String base = (lastWorkingGatewayUrl != null && !lastWorkingGatewayUrl.isEmpty())
+                ? lastWorkingGatewayUrl : "https://data-sih-three.vercel.app";
+            JSONArray arr = new JSONArray();
+            for (JSONObject e : envs) arr.put(e);
+            JSONObject body = new JSONObject().put("votes", arr);
+            byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
+            URL url = new URL(base + "/api/hazards");
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(6000);
+            conn.setReadTimeout(8000);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.getOutputStream().write(payload);
+            int code = conn.getResponseCode();
+            if (code >= 200 && code < 300) {
+                Log.i(TAG, "Synced " + envs.size() + " signed flood hazard vote(s) to portal (" + code + ")");
+                return true;
+            }
+            Log.w(TAG, "Hazard portal upload returned HTTP " + code);
+        } catch (Exception e) {
+            Log.w(TAG, "Hazard portal upload deferred: " + e.getMessage());
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+        return false;
     }
 
     private void gossipHazardsToPeers() {

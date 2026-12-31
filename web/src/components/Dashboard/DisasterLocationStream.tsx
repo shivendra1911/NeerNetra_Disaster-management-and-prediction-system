@@ -97,10 +97,17 @@ export default function DisasterLocationStream() {
     );
 
     const map = new Map<string, { model: string; points: Breadcrumb[] }>();
+    const isGenericModel = (m?: string) => !m || /^Node \[/i.test(m) || m === "Connected Node" || /Confirmed SAFE|Immediate assistance/i.test(m);
     cleanBreadcrumbs.forEach((b) => {
-      const list = map.get(b.device_uuid) || { model: b.phone_model || "Connected Node", points: [] };
-      list.points.push(b);
-      map.set(b.device_uuid, list);
+      const existing = map.get(b.device_uuid);
+      if (!existing) {
+        map.set(b.device_uuid, { model: b.phone_model || "Connected Node", points: [b] });
+      } else {
+        if (isGenericModel(existing.model) && !isGenericModel(b.phone_model)) {
+          existing.model = b.phone_model!;
+        }
+        existing.points.push(b);
+      }
     });
 
     const nodes: NodeDevice[] = [];

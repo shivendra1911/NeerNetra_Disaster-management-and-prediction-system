@@ -102,6 +102,39 @@ export function canonicalWitnessMessage(c: WitnessClaimInput): string {
 }
 
 /** Verify ECDSA P-256 signature (DER base64) against SPKI DER base64 public key. */
+export interface HazardVoteInput {
+  reporter_id: string;
+  hid: string;
+  vote: "FLOOD" | "CLEAR";
+  lat: number;
+  lng: number;
+  r: number;
+  ts: number;
+  pub: string;
+  pow: string;
+  sig: string;
+}
+
+export function canonicalHazardMessage(v: HazardVoteInput): string {
+  const laStr = Number(v.lat || 0).toFixed(5);
+  const lnStr = Number(v.lng || 0).toFixed(5);
+  const tsSec = v.ts > 10_000_000_000 ? Math.floor(v.ts / 1000) : Math.floor(Number(v.ts) || 0);
+  const r = Math.max(10, Math.min(200, Math.round(Number(v.r) || 50)));
+  const vote = v.vote === "CLEAR" ? "CLEAR" : "FLOOD";
+  return `h1|${String(v.reporter_id || "").trim()}|${String(v.hid || "").trim()}|${vote}|${laStr}|${lnStr}|${r}|${tsSec}`;
+}
+
+export function verifyHazardVote(v: HazardVoteInput, pin = true): { ok: boolean; reason?: string } {
+  const pub = String(v.pub || "").trim();
+  const sig = String(v.sig || "").trim();
+  if (!pub || !sig) return { ok: false, reason: "missing_pub_or_sig" };
+  if (!verifySybilPow(pub, v.pow)) return { ok: false, reason: "invalid_pow" };
+  const msg = canonicalHazardMessage(v);
+  if (!verifyEcdsaP256(pub, msg, sig)) return { ok: false, reason: "bad_ecdsa_signature" };
+  if (pin && !checkAndPinDeviceKey(v.reporter_id, pub)) return { ok: false, reason: "tofu_key_mismatch" };
+  return { ok: true };
+}
+
 export function verifyEcdsaP256(spkiB64: string, message: string, sigB64: string): boolean {
   try {
     if (!spkiB64 || !sigB64) return false;

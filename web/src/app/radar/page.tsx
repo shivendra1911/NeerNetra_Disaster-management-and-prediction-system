@@ -24,7 +24,7 @@ import {
   EmergencyResponder,
   CollapseCluster,
 } from "@/lib/types";
-import { fetchActiveClusters } from "@/lib/api";
+import { fetchActiveClusters, fetchCurrentPrediction } from "@/lib/api";
 import { subscribeToSOSEvents } from "@/lib/supabase";
 import {
   Compass,
@@ -72,7 +72,23 @@ const MapWrapper = dynamic(() => import("@/components/Map/MapWrapper"), {
 
 export default function TacticalRadarPage() {
   const [selectedZone, setSelectedZone] = useState<HazardZone>(INDIA_FLOOD_ZONES[0]);
+  const [liveRiskPercent, setLiveRiskPercent] = useState<number | null>(null);
   const [sosEvents, setSOSEvents] = useState<SOSEvent[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    setLiveRiskPercent(null);
+    fetchCurrentPrediction(selectedZone)
+      .then((pred) => {
+        if (active && typeof pred?.flood_probability_percent === "number") {
+          setLiveRiskPercent(pred.flood_probability_percent);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [selectedZone.id]);
   const [clusters, setClusters] = useState<SOSCluster[]>([]);
   const [collapseClusters, setCollapseClusters] = useState<CollapseCluster[]>([]);
   const [mapCenter, setMapCenter] = useState<[number, number]>(INDIA_FLOOD_ZONES[0].center);
@@ -122,20 +138,20 @@ export default function TacticalRadarPage() {
           }
           const incidentZone: HazardZone = {
             id: `incident_${pLat.toFixed(3)}_${pLng.toFixed(3)}` as any,
-            name: `Incident Sector (${pLat.toFixed(4)}°N, ${pLng.toFixed(4)}°E)`,
-            district: "Emergency Sector",
+            name: `Focused Sector (${pLat.toFixed(4)}°N, ${pLng.toFixed(4)}°E)`,
+            district: "Live Location",
             center: [pLat, pLng],
-            currentRisk: 88,
-            alertColor: "RED",
+            currentRisk: 0,
+            alertColor: "GREEN",
             dangerMarkM: 5.0,
             warningMarkM: 3.5,
-            leadTimeMinutes: 30,
-            primaryTrigger: "Active Incident Focus Telemetry",
+            leadTimeMinutes: 0,
+            primaryTrigger: "Live phone location focus",
             telemetry: {
               rainfall_mm: 0,
-              soil_moisture_pct: 50,
-              slope_deg: 12,
-              river_level_m: 2.1,
+              soil_moisture_pct: 0,
+              slope_deg: 0,
+              river_level_m: 0,
               seismic_mag: 0,
             },
             hydrograph: [],
@@ -497,7 +513,7 @@ export default function TacticalRadarPage() {
           onOpenRegionalBroadcast={() => setIsRegionalModalOpen(true)}
           onOpenSafeRoutesGuidelines={() => setIsGuidelineModalOpen(true)}
           onDetectLiveLocation={detectLiveLocation}
-          floodRiskPercent={selectedZone.currentRisk}
+          floodRiskPercent={liveRiskPercent ?? selectedZone.currentRisk}
           soundEnabled={soundEnabled}
           onToggleSound={handleToggleSound}
           isMobileSirenActive={sirenState.isDispatchedToMobile}
@@ -549,27 +565,6 @@ export default function TacticalRadarPage() {
             {/* GIS Tactical Map Container */}
             <div className="lg:col-span-8 flex flex-col space-y-4">
               <div className="w-full h-[580px] lg:h-[660px] rounded-2xl overflow-hidden border border-slate-300 shadow-sm relative bg-white">
-                {/* Floating Map Header Chip with User Color-Coding */}
-                <div className="absolute top-3 left-3 z-[400] flex items-center gap-2 bg-white/95 backdrop-blur-md px-3.5 py-1.5 rounded-full border border-slate-300 shadow-md text-slate-900 font-sans">
-                  <span className={`w-2 h-2 rounded-full ${
-                    selectedZone.currentRisk >= 70
-                      ? "bg-red-600 animate-pulse"
-                      : selectedZone.currentRisk >= 35
-                      ? "bg-amber-500 animate-pulse"
-                      : "bg-emerald-600 animate-pulse"
-                  }`} />
-                  <span className="text-xs font-bold text-slate-950 font-display uppercase">{selectedZone.name}</span>
-                  <span className={`text-[9px] font-black px-2.5 py-0.5 rounded-full uppercase tracking-wider ${
-                    selectedZone.currentRisk >= 70
-                      ? "bg-red-50 text-red-700 border border-red-300"
-                      : selectedZone.currentRisk >= 35
-                      ? "bg-amber-50 text-amber-800 border border-amber-300"
-                      : "bg-emerald-50 text-emerald-800 border border-emerald-300"
-                  }`}>
-                    {selectedZone.currentRisk.toFixed(0)}% RISK
-                  </span>
-                </div>
-
                 <MapWrapper
                   center={mapCenter}
                   zoom={mapZoom}
@@ -735,7 +730,7 @@ export default function TacticalRadarPage() {
         isOpen={isRegionalModalOpen}
         onClose={() => setIsRegionalModalOpen(false)}
         activeZone={selectedZone}
-        riskPercent={selectedZone.currentRisk}
+        riskPercent={liveRiskPercent ?? selectedZone.currentRisk}
       />
 
       <SafeRouteGuidelineModal

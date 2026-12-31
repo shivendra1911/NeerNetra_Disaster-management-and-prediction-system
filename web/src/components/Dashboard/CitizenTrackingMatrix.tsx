@@ -210,8 +210,8 @@ export default function CitizenTrackingMatrix({
                         🍞 FOOD / WATER
                       </span>
                     ) : (
-                      <span className="text-[9px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-slate-200/80 text-slate-700 border border-slate-300">
-                        📍 TRACKING
+                      <span className="text-[9px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-slate-200/80 text-slate-700 border border-slate-300 whitespace-nowrap">
+                        {citizen.is_live ? "LIVE" : "LAST SEEN"}
                       </span>
                     )}
                   </div>
@@ -231,7 +231,9 @@ export default function CitizenTrackingMatrix({
                         ? "🌊 Rising Water Level Threat"
                         : citizen.sos_type === "FOOD_WATER"
                         ? "🍞 Essential Rations & Clean Water Needed"
-                        : "📍 Live GPS Tracking Active"}
+                        : citizen.is_live
+                        ? "Live GPS update"
+                        : "Last saved location"}
                     </span>
                     {citizen.medical_distress && citizen.medical_distress !== "NONE" && (
                       <span className="text-[9px] font-bold px-2 py-0.5 rounded-full bg-red-500/10 text-red-700 border border-red-500/20 shrink-0 uppercase tracking-wider">
