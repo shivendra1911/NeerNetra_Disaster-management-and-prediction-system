@@ -1,5 +1,6 @@
 import React, {useState, useEffect, useMemo, useRef} from 'react';
 import {View, Text, Pressable, ScrollView, Alert, StyleSheet} from 'react-native';
+import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {WebView} from 'react-native-webview';
 import * as Location from 'expo-location';
 import type {LocationSyncPayload, MeshPeer} from '../types';
@@ -183,8 +184,10 @@ export const MapScreen: React.FC<MapScreenProps> = ({
   onBack,
   targetHavenCoords,
 }) => {
+  const insets = useSafeAreaInsets();
   const web = useRef<WebView>(null);
-  const initialOfflineRef = useRef(networkMode === 'OFFLINE_QUEUED' || networkMode === 'BLE_MESH');
+  // Only start in Offline mode when truly without internet (BLE_MESH can run alongside Wi-Fi/4G!)
+  const initialOfflineRef = useRef(networkMode === 'OFFLINE_QUEUED');
   const [layer, setLayer] = useState<MapLayerMode>(initialOfflineRef.current ? 'offline' : 'topo');
   const [ready, setReady] = useState(false);
   const [watch, setWatch] = useState<Fix | null>(null);
@@ -430,13 +433,24 @@ export const MapScreen: React.FC<MapScreenProps> = ({
         />
       </View>
 
-      <View style={{padding: 12, gap: 6, backgroundColor: '#fff', borderTopWidth: 1, borderColor: '#e2e8f0'}}>
+      <View
+        style={{
+          padding: 12,
+          paddingBottom: Math.max(insets.bottom, 16) + 8,
+          gap: 6,
+          backgroundColor: '#fff',
+          borderTopWidth: 1,
+          borderColor: '#e2e8f0',
+        }}
+      >
         <Text style={s.title}>
           {block
             ? 'Tap centre of blocked area'
             : route?.message ||
               (net
                 ? 'Tap a street or pin for a walking route'
+                : tileMeta
+                ? 'Terrain cached offline — tap Update Map for streets'
                 : 'Tap "Save Map" online once to cache terrain + streets')}
         </Text>
         {isRedZone && (

@@ -218,11 +218,13 @@ export async function POST(req: NextRequest) {
       continue;
     }
 
-    const detectedMs =
-      (Number(claimForVerify.detected_ts) > 10_000_000_000
-        ? Number(claimForVerify.detected_ts)
-        : Number(claimForVerify.detected_ts) * 1000);
-    if (!Number.isSafeInteger(detectedMs) || detectedMs > nowMs + 120_000 || detectedMs <= ledger.reset_all_ms ||
+    const rawDet = Number(claimForVerify.detected_ts);
+    const detectedMs = rawDet > 10_000_000_000 ? rawDet : rawDet * 1000;
+    const detIsSec = rawDet <= 10_000_000_000;
+    const beforeReset = detIsSec
+      ? detectedMs + 999 < ledger.reset_all_ms
+      : detectedMs <= ledger.reset_all_ms;
+    if (!Number.isSafeInteger(detectedMs) || detectedMs > nowMs + 120_000 || beforeReset ||
         nowMs - detectedMs > MAX_AGE_MS) {
       lastReject = { status: 400, reason: "expired_claim" };
       continue;

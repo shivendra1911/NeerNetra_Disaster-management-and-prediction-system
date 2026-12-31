@@ -14,6 +14,7 @@ import {
   Share,
   TouchableWithoutFeedback,
 } from 'react-native';
+import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import { BluetoothWalkieTalkie } from '../components/BluetoothWalkieTalkie';
 import { NearbyVictimsHelpCard } from '../components/NearbyVictimsHelpCard';
 import { MeshRelayFeed } from '../components/MeshRelayFeed';
@@ -823,6 +824,7 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
   const [showCallModal, setShowCallModal] = useState(false);
   const [selectedMessagePeer, setSelectedMessagePeer] = useState<Recipient | null>(null);
   const [bleOnlyEnabled, setBleOnlyEnabled] = useState<boolean>(false);
+  const insets = useSafeAreaInsets();
   const [dtnStatus, setDtnStatus] = useState<DtnCacheStatus | null>(null);
   const [silentStatus, setSilentStatus] = useState<SilentLedgerStatus | null>(null);
   const [syncingDtn, setSyncingDtn] = useState<boolean>(false);
@@ -1079,7 +1081,15 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
                 </View>
               </View>
 
-              {!!dtnStatus?.lastUploadError&&<Text style={{color:'#a43e12',fontWeight:'700'}}>{dtnStatus.lastUploadError}</Text>}
+              {!!dtnStatus?.lastUploadError && (
+                <View style={{ backgroundColor: '#FEF3C7', borderColor: '#FCD34D', borderWidth: 1, borderRadius: 8, paddingHorizontal: 8, paddingVertical: 5 }}>
+                  <Text style={{ color: '#92400E', fontSize: 11, fontWeight: '700' }} numberOfLines={2}>
+                    {dtnStatus.lastUploadError.includes('HTTP 503')
+                      ? 'Portal busy (HTTP 503) — saved safely, retrying automatically'
+                      : dtnStatus.lastUploadError}
+                  </Text>
+                </View>
+              )}
               {dtnStatus?.diskSaved&&dtnStatus.pendingCount>0&&<Text style={styles.dtnSubMetaText}>Stored on this phone. A relay report still needs a portal receipt.</Text>}
               <View style={styles.dtnSummaryRow}>
                 <Text style={styles.dtnMetaText}>
@@ -1171,7 +1181,10 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
                           {ent.nm || `Citizen [${ent.id.slice(-4)}]`}
                         </Text>
                         <Text style={styles.dtnListSub} numberOfLines={1}>
-                          {coordLabel} · {ent.hop}h · {ent.bat}% · {sigLabel}
+                          {coordLabel} · {ent.hop}h · {ent.bat}%
+                        </Text>
+                        <Text style={[styles.dtnListSub, { color: sigLabel === 'Verified' ? '#047857' : '#64748B', fontWeight: '600' }]}>
+                          {sigLabel}
                         </Text>
                       </View>
                       <View
@@ -1345,7 +1358,7 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
         </View>
 
 
-        <View style={styles.bottomPadding} />
+        <View style={{ height: Math.max(insets.bottom, 24) + 28 }} />
       </ScrollView>
 
       {/* Modals */}

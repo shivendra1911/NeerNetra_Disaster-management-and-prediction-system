@@ -52,21 +52,34 @@ export async function saveNetwork(p: Point): Promise<Network> {
   const around = `(around:1400,${center.lat},${center.lng})`;
   const q =
     `[out:json][timeout:20];(way${around}["highway"~"^(residential|unclassified|living_street|tertiary|secondary|footway|path|pedestrian|service|steps|track|cycleway)$"];node${around}["emergency"="assembly_point"];);(._;>;);out body;`;
-  const controller = new AbortController();
-  const t = setTimeout(() => controller.abort(), 30000);
-  try {
-    const r = await fetch('https://overpass-api.de/api/interpreter?data=' + encodeURIComponent(q), {
-      signal: controller.signal,
-      headers: {Accept: 'application/json'},
-    });
-    if (!r.ok) throw Error('OSM server returned ' + r.status);
-    const net = buildNetwork(center, await r.json());
-    await FS.writeAsStringAsync(STREETS_PATH + '.tmp', JSON.stringify(net));
-    await FS.moveAsync({from: STREETS_PATH + '.tmp', to: STREETS_PATH});
-    return net;
-  } finally {
-    clearTimeout(t);
+  const endpoints = [
+    'https://overpass-api.de/api/interpreter',
+    'https://overpass.kumi.systems/api/interpreter',
+  ];
+  let lastErr: unknown = Error('OSM servers unavailable');
+  for (const base of endpoints) {
+    const controller = new AbortController();
+    const t = setTimeout(() => controller.abort(), 20000);
+    try {
+      const r = await fetch(base + '?data=' + encodeURIComponent(q), {
+        signal: controller.signal,
+        headers: {Accept: 'application/json'},
+      });
+      if (!r.ok) {
+        lastErr = Error('OSM server returned ' + r.status);
+        continue;
+      }
+      const net = buildNetwork(center, await r.json());
+      await FS.writeAsStringAsync(STREETS_PATH + '.tmp', JSON.stringify(net));
+      await FS.moveAsync({from: STREETS_PATH + '.tmp', to: STREETS_PATH});
+      return net;
+    } catch (e) {
+      lastErr = e;
+    } finally {
+      clearTimeout(t);
+    }
   }
+  throw lastErr;
 }
 
 /** Downloads real raster terrain/topo tiles around `p` (~2 km, z12-z15) for true offline display anywhere. */
