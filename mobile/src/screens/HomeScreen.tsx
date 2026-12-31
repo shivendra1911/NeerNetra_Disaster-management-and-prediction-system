@@ -26,7 +26,6 @@ import {
   fetchCurrentPrediction,
   flushOfflineSOSQueue,
   sendSOSPayload,
-  getNearestSafeRoute,
   getDeviceModelName,
 } from '../services/api';
 import {
@@ -82,7 +81,6 @@ import {
 } from '../services/barometerStormDetector';
 import { batteryPreservationManager } from '../services/batteryPreservationManager';
 import {
-  landslideSentinel,
   LandslideAlert,
 } from '../services/landslideSentinel';
 
@@ -149,6 +147,17 @@ export const HomeScreen: React.FC = () => {
     isGroupCall?: boolean;
     status?: 'CALLING' | 'CONNECTED';
   } | null>(null);
+  useEffect(() => {
+    if (!activeCallPeer || activeCallPeer.isGroupCall || activeCallPeer.status !== 'CALLING') return;
+    const id = activeCallPeer.id;
+    const timer = setTimeout(() => {
+      setActiveCallPeer(null);
+      meshEngine.endCall(id).catch(() => {});
+      Alert.alert('No answer', 'Check the BLE path to this node before retrying.');
+    }, 45000);
+    return () => clearTimeout(timer);
+  }, [activeCallPeer]);
+
   const [incomingCaller, setIncomingCaller] = useState<{
     id: string;
     name: string;
@@ -202,10 +211,7 @@ export const HomeScreen: React.FC = () => {
             setRemainingCountdown(0);
             checkOfflineQueue();
           },
-          () => {
-            console.log('[HomeScreen] Auto-confirming SAFE via Touch-Free Gyro/Motion Sensor!');
-            handleConfirmSafe(true);
-          },
+          undefined,
           true // force start countdown!
         );
       } else {
@@ -278,16 +284,6 @@ export const HomeScreen: React.FC = () => {
       },
     });
 
-    // 4. Wayanad Night-Mode Landslide Harmonic Tremor Sentinel
-    landslideSentinel.startMonitoring({
-      onLandslideTriggered: (alert) => {
-        setLandslideAlert(alert);
-      },
-      onAlertCancelled: () => {
-        setLandslideAlert(null);
-      },
-    });
-
     // 5. Live 50Hz Physical Bosch MEMS Hardware Telemetry Stream (Active Real-Time Fluctuations)
     const unsubHardwareSensorStream = startHardwareSensorStream((status) => {
       setHardwareSensorStatus(status);
@@ -307,10 +303,10 @@ export const HomeScreen: React.FC = () => {
         currentPressureHpa: currentHpa,
         baselinePressureHpa: currentHpa + dropHpa,
         timeWindowHours: 3,
-        title: isCritical ? '⛈️ RAPID CYCLONIC PRESSURE COLLAPSE' : '⚠️ SEVERE SQUALL / MONSOON DROP DETECTED',
+        title: 'Rapid pressure change',
         message: isCritical
-          ? `Atmospheric pressure dropped by ${dropHpa.toFixed(1)} hPa in <=3h! Extreme cloudburst imminent.`
-          : `Atmospheric pressure dropped by ${dropHpa.toFixed(1)} hPa in <=3h. Severe convective thunderstorm approaching.`,
+          ? `Atmospheric pressure dropped by ${dropHpa.toFixed(1)} hPa in <=3h! Check official weather alerts.`
+          : `Atmospheric pressure dropped by ${dropHpa.toFixed(1)} hPa in <=3h. Check official weather alerts.`,
         timestamp: Date.now(),
       });
     });
@@ -328,6 +324,15 @@ export const HomeScreen: React.FC = () => {
       ) {
         return;
       }
+      if (alertType === 'LANDSLIDE') {
+        if (!ev.localReview) return;
+        setLandslideAlert({
+          title: 'Nearby motion reports · review',
+          message: ev.affectedCount+' of '+ev.totalNodes+' estimated active phones reported sustained motion in one minute. Cause unknown. Check official updates.',
+          timestamp: now
+        });
+        return;
+      }
       setForcedSiren({
         active: true,
         zoneName: ev.sectorId || 'Affected Sector',
@@ -337,16 +342,7 @@ export const HomeScreen: React.FC = () => {
       } as any);
       setShowRedAlertOverlay(true);
       setSosStatus('SOS');
-      if (alertType === 'LANDSLIDE') {
-        setLandslideAlert({
-          title: ev.title || '⛰️ LANDSLIDE CONFIRMED BY 1/3RD SECTOR CONSENSUS',
-          message: ev.message || 'Evacuate to high ground immediately!',
-          tremorFrequencyHz: 18.5,
-          durationSeconds: 30,
-          timestamp: now,
-          location: { lat: Number(ev.lat || 0), lng: Number(ev.lng || 0) },
-        });
-      } else if (ev.affectedCount) {
+      if (ev.affectedCount) {
         setQuorumCount(Number(ev.affectedCount));
       }
     });
@@ -366,7 +362,7 @@ export const HomeScreen: React.FC = () => {
       buildingCollapseDetector.stopMonitoring();
       barometerStormDetector.stopMonitoring();
       batteryPreservationManager.stopMonitoring();
-      landslideSentinel.stopMonitoring();
+
     };
   }, []);
 
@@ -394,11 +390,6 @@ export const HomeScreen: React.FC = () => {
       // Clean up any previous mesh/emitter subscriptions before registering fresh ones
       meshSubsRef.current.forEach((fn) => { try { fn(); } catch {} });
       meshSubsRef.current = [];
-
-      // Sync persistent native GPS location
-      if (cachedLoc?.lat && cachedLoc?.lng) {
-        setNativeLocalLocation(cachedLoc.lat, cachedLoc.lng).catch(() => {});
-      }
 
       // Multi-listener peer updates (no single-slot callback clobbering!)
       const unsubPeers = meshEngine.subscribePeers((newPeers: MeshPeer[]) => {
@@ -450,14 +441,9 @@ export const HomeScreen: React.FC = () => {
           });
         });
         const s3 = DeviceEventEmitter.addListener('NEERNETRA_CALL_ANSWERED', (data: any) => {
-          setActiveCallPeer((prev) => ({
-            id: data?.peerId || prev?.id || 'peer',
-            name: data?.responderName || prev?.name || 'Citizen Node',
-            distance: prev?.distance || 50,
-            hopCount: prev?.hopCount || 1,
-            isGroupCall: prev?.isGroupCall || false,
-            status: 'CONNECTED',
-          }));
+          setActiveCallPeer(prev => prev && (prev.isGroupCall ||
+            prev.id.toLowerCase() === String(data.peerId).toLowerCase())
+            ? {...prev, status: 'CONNECTED'} : prev);
         });
         const s4 = DeviceEventEmitter.addListener('NEERNETRA_CALL_ENDED', (data: any) => {
           try { Vibration.cancel(); } catch {}
@@ -495,6 +481,7 @@ export const HomeScreen: React.FC = () => {
       setPrediction(data);
       setNetworkMode('ONLINE');
 
+      if(!data)return;
       const insideDangerZone =
         data.alert_color === 'RED' &&
         data.flood_probability_percent > 60 &&
@@ -514,20 +501,31 @@ export const HomeScreen: React.FC = () => {
             setRemainingCountdown(0);
             checkOfflineQueue();
           },
-          () => {
-            console.log('[HomeScreen] Auto-confirming SAFE via Touch-Free Gyro/Motion Sensor!');
-            handleConfirmSafe(true);
-          }
+          undefined
         );
       }
     } catch (e) {
+      setPrediction(null);
       setNetworkMode('BLE_MESH');
     }
   };
 
+  useEffect(()=>{
+    let mounted=true;
+    const retry=async()=>{
+      try{
+        const count=await flushOfflineSOSQueue();
+        if(mounted && count)await checkOfflineQueue();
+      }catch{/* Keep unreadable reports for recovery. */}
+    };
+    void retry();
+    const timer=setInterval(retry,30000);
+    return ()=>{mounted=false;clearInterval(timer);};
+  },[]);
+
   const checkOfflineQueue = async () => {
-    const queue = await getOfflineSOSQueue();
-    setQueuedCount(queue.length);
+    try{setQueuedCount((await getOfflineSOSQueue()).length);}
+    catch{Alert.alert('Cannot read saved reports','Check device storage.');}
     setPeerCount(meshEngine.getConnectedPeers().length);
     setLastLocation(await getLastKnownLocation());
   };
@@ -579,22 +577,20 @@ export const HomeScreen: React.FC = () => {
     setSosStatus('SAFE');
     // Also cancel any active collapse/landslide detector state cleanly
     buildingCollapseDetector.confirmUserSafe(true).catch(() => {});
-    landslideSentinel.cancelAlert();
-    let lat = lastLocation?.lat;
-    let lng = lastLocation?.lng;
-    try {
-      const liveGps = await getCurrentDeviceLocation();
-      if (liveGps && liveGps.lat && liveGps.lng) {
-        lat = liveGps.lat;
-        lng = liveGps.lng;
-      }
-    } catch {}
 
-    if (!lat || !lng) {
+    const live=await getCurrentDeviceLocation();
+    const cachedAt=Date.parse(lastLocation?.last_synced_at || '');
+    const fix=live || (lastLocation && Math.abs(Date.now()-cachedAt)<=60000 ?
+      {...lastLocation,timestamp:cachedAt} : null);
+    const lat=fix?.lat,lng=fix?.lng;
+
+    if (lat==null || lng==null) {
       Alert.alert('Location Needed', 'Waiting for a GPS fix before sending your location.');
       return;
     }
 
+    await recordLocalDtnSnapshot(false,'SAFE_CONFIRM',lat,lng,fix?.accuracy??1000,fix?.timestamp??0).catch(()=>false);
+    meshEngine.broadcastSafe().catch(()=>{});
     await sendSOSPayload({
       device_uuid: deviceUuid,
       lat,
@@ -611,15 +607,11 @@ export const HomeScreen: React.FC = () => {
 
   const handleSOSTrigger = async (type: SOSType) => {
     setSosStatus('SOS');
-    let lat = lastLocation?.lat;
-    let lng = lastLocation?.lng;
-    try {
-      const liveGps = await getCurrentDeviceLocation();
-      if (liveGps && liveGps.lat && liveGps.lng) {
-        lat = liveGps.lat;
-        lng = liveGps.lng;
-      }
-    } catch {}
+    const live=await getCurrentDeviceLocation();
+    const cachedAt=Date.parse(lastLocation?.last_synced_at || '');
+    const fix=live || (lastLocation && Math.abs(Date.now()-cachedAt)<=60000 ?
+      {...lastLocation,timestamp:cachedAt} : null);
+    const lat=fix?.lat,lng=fix?.lng;
 
     const payload = {
       device_uuid: deviceUuid,
@@ -634,12 +626,12 @@ export const HomeScreen: React.FC = () => {
 
     // Auto-arm offline cache & broadcast over BLE mesh immediately
     setZoneDisasterActive(true, `LOCAL_SOS_${type}`).catch(() => {});
-    if (networkMode === 'BLE_MESH') {
-      (meshEngine as any).broadcastSOS(payload);
-    }
-    recordLocalDtnSnapshot(true, type, payload.lat, payload.lng, 20).catch(() => {});
-    if (payload.lat && payload.lng) {
-      await sendSOSPayload(payload);
+    const stored=await recordLocalDtnSnapshot(true,type,payload.lat,payload.lng,fix?.accuracy??1000,fix?.timestamp??0).catch(()=>false);
+    if(!stored)Alert.alert('Local rescue cache unavailable','Trying the immediate radio and network paths.');
+    await meshEngine.broadcastSOS(payload).catch(()=>{});
+    if (fix) {
+      const result=await sendSOSPayload(payload);
+      if(!result.success && !stored)Alert.alert('Report delivery pending',result.message);
     }
     start5SecDisasterLocationStream(deviceUuid);
     await checkOfflineQueue();
@@ -676,52 +668,11 @@ export const HomeScreen: React.FC = () => {
     }
   };
 
-  const handleSimulateCollapse = async () => {
-    await handleSimulateQuorumCollapse();
-  };
-
-  const handleSimulateQuorumCollapse = async () => {
-    const res = await simulateSilentCluster(3);
-    if (!res || res.error) {
-      Alert.alert(
-        'Location Needed',
-        res?.error || 'Enable GPS and wait for a fix so the missing-node cluster plots at your real location.'
-      );
-      return;
-    }
-    setSilentLedgerStatus(res);
-    setQuorumCount(res.clusterCount || res.silentCount || 3);
-    Alert.alert(
-      'Silence Cluster Simulated',
-      `${res.clusterCount} ECDSA-signed missing nodes recorded at your real GPS and queued for Rescue Portal sync.`
-    );
-  };
-
-  const handleSimulateLandslide = async () => {
-    let loc = lastLocation ? { lat: lastLocation.lat, lng: lastLocation.lng } : null;
-    if (!loc) {
-      try {
-        loc = await getCurrentDeviceLocation();
-      } catch {}
-    }
-    if (!loc) {
-      Alert.alert('Location Needed', 'Enable GPS and wait for a fix so the landslide alert plots at your real location.');
-      return;
-    }
-    landslideSentinel.simulateLandslideTremor(loc);
-  };
-
-  const handleSimulateStormDrop = () => {
-    barometerStormDetector.simulatePressureDrop(4.5);
-  };
-
-  const handleToggleLowPowerBeacon = () => {
-    if (isLowPowerBeaconActive) {
-      batteryPreservationManager.simulateBatteryRestored();
-    } else {
-      batteryPreservationManager.simulateCriticalBattery(12);
-    }
-  };
+  useEffect(() => {
+    if(!landslideAlert)return;
+    const t=setTimeout(()=>setLandslideAlert(null),60000);
+    return ()=>clearTimeout(t);
+  },[landslideAlert]);
 
   return (
     <View style={styles.container}>
@@ -784,17 +735,16 @@ export const HomeScreen: React.FC = () => {
                 setLandslideAlert(null);
               }}
             >
-              <Text style={styles.landslideBtnText}>EVACUATE TO HIGH GROUND</Text>
+              <Text style={styles.landslideBtnText}>OPEN MAP</Text>
             </TouchableOpacity>
             <TouchableOpacity
               style={styles.landslideSafeBtn}
               activeOpacity={0.8}
               onPress={() => {
-                disarmAllAlertsLocally('LANDSLIDE');
-                landslideSentinel.cancelAlert();
+                setLandslideAlert(null);
               }}
             >
-              <Text style={styles.landslideSafeBtnText}>SILENCE & CANCEL</Text>
+              <Text style={styles.landslideSafeBtnText}>DISMISS</Text>
             </TouchableOpacity>
           </View>
         </View>
@@ -804,7 +754,7 @@ export const HomeScreen: React.FC = () => {
       {isLowPowerBeaconActive && (
         <View style={styles.lowPowerBanner}>
           <Text style={styles.lowPowerText}>
-            🪫 100+ HOUR LOW-POWER USAR BLE BEACON ACTIVE (&le;15% BATTERY)
+            🪫 LOW-POWER USAR BLE BEACON ACTIVE (&le;15% BATTERY)
           </Text>
         </View>
       )}
@@ -817,9 +767,9 @@ export const HomeScreen: React.FC = () => {
           queuedCount={queuedCount}
           onSyncPress={async () => {
             setSyncing(true);
-            await flushOfflineSOSQueue();
-            await checkOfflineQueue();
-            setSyncing(false);
+            try{await flushOfflineSOSQueue();await checkOfflineQueue();}
+            catch{Alert.alert('Sync failed','Saved reports could not be read.');}
+            finally{setSyncing(false);}
           }}
           syncing={syncing}
         />
@@ -859,15 +809,10 @@ export const HomeScreen: React.FC = () => {
             networkMode={networkMode}
             onRefresh={loadPrediction}
             onNavigate={(tab, coords) => {
-              if (coords) setTargetHavenCoords(coords);
+              setTargetHavenCoords(coords ?? null);
               setCurrentTab(tab);
             }}
             onConfirmSafe={() => handleConfirmSafe(false)}
-            onSimulateCollapse={handleSimulateCollapse}
-            onSimulateQuorumCollapse={handleSimulateQuorumCollapse}
-            onSimulateLandslide={handleSimulateLandslide}
-            onSimulateStormDrop={handleSimulateStormDrop}
-            onToggleLowPowerBeacon={handleToggleLowPowerBeacon}
             isLowPowerBeaconActive={isLowPowerBeaconActive}
             quorumCount={quorumCount}
             stormAlertActive={Boolean(stormAlert)}
@@ -893,8 +838,9 @@ export const HomeScreen: React.FC = () => {
             peers={peers}
             networkMode={networkMode}
             onInitiateCall={(peer: any) => {
-              setActiveCallPeer({ ...peer, status: 'CALLING' });
-              (meshEngine as any).initiateCall(peer.id, peer.name).catch(() => {});
+              const id=peer.nodeId||peer.id;
+              if(!id||/^(group_call|broadcast|self|me)$/i.test(id))return Alert.alert('Choose one phone ID');
+              meshEngine.initiateCall(id,peer.name,false,peer.bleOnly===true).catch(()=>Alert.alert('Call failed'));
             }}
             onInitiateGroupCall={() => {
               setActiveCallPeer({
@@ -920,7 +866,7 @@ export const HomeScreen: React.FC = () => {
       <RedZoneAlertOverlay
         visible={showRedAlertOverlay}
         zoneName={forcedSiren?.zoneName || prediction?.zone_name || 'Civil Emergency Hazard Zone'}
-        floodProbability={forcedSiren ? 88.5 : prediction?.flood_probability_percent || 80.0}
+        floodProbability={forcedSiren ? undefined : prediction?.flood_probability_percent}
         triggerReason={forcedSiren?.message || prediction?.primary_trigger || 'Civil Defense Emergency Siren Dispatched by NDRF / SDMA'}
         onTriggerSOS={() => {
           handleSOSTrigger('TRAPPED');

@@ -23,11 +23,6 @@ import {
 } from '../services/gattServerBridge';
 
 interface SentinelsDashboardCardProps {
-  onSimulateCollapse: () => void;
-  onSimulateQuorumCollapse: () => void;
-  onSimulateLandslide: () => void;
-  onSimulateStormDrop: () => void;
-  onToggleLowPowerBeacon: () => void;
   isLowPowerBeaconActive: boolean;
   quorumCount?: number;
   stormAlertActive?: boolean;
@@ -37,11 +32,6 @@ interface SentinelsDashboardCardProps {
 }
 
 export const SentinelsDashboardCard: React.FC<SentinelsDashboardCardProps> = ({
-  onSimulateCollapse,
-  onSimulateQuorumCollapse,
-  onSimulateLandslide,
-  onSimulateStormDrop,
-  onToggleLowPowerBeacon,
   isLowPowerBeaconActive,
   quorumCount = 0,
   stormAlertActive = false,
@@ -54,8 +44,8 @@ export const SentinelsDashboardCard: React.FC<SentinelsDashboardCardProps> = ({
   const trackingCount = silentLedgerStatus?.trackingCount ?? 0;
   const cryptoReady = silentLedgerStatus?.cryptoReady ?? false;
   const [showDiagnostics, setShowDiagnostics] = useState(false);
-  const [localImu, setLocalImu] = useState<number>(0.99);
-  const [localGyro, setLocalGyro] = useState<number>(0.02);
+  const [localImu, setLocalImu] = useState<number>();
+  const [localGyro, setLocalGyro] = useState<number>();
 
   useEffect(() => {
     let accelSub: any = null;
@@ -148,13 +138,13 @@ export const SentinelsDashboardCard: React.FC<SentinelsDashboardCardProps> = ({
           </View>
           <View style={{ flex: 1 }}>
             <View style={styles.itemHeader}>
-              <Text style={styles.itemName}>1/3rd Sector Landslide Sentinel</Text>
+              <Text style={styles.itemName}>Shared motion reports</Text>
               <Text style={[styles.statusTag, { color: landslideAlertActive ? '#DC2626' : '#D97706', borderColor: '#FDE68A' }]}>
-                {landslideAlertActive ? 'QUORUM HIT' : '1/3RD ARMED'}
+                {landslideAlertActive ? 'REVIEW' : '60 S WINDOW'}
               </Text>
             </View>
             <Text style={styles.itemSub}>
-              Sub-surface harmonic tremors • Confirmed when &ge; 1/3rd of area devices report
+              Review sustained motion from one third of active phones within 60 s. Minimum two phones.
             </Text>
           </View>
         </View>
@@ -166,13 +156,13 @@ export const SentinelsDashboardCard: React.FC<SentinelsDashboardCardProps> = ({
           </View>
           <View style={{ flex: 1 }}>
             <View style={styles.itemHeader}>
-              <Text style={styles.itemName}>Cloudburst & Storm Guard</Text>
+              <Text style={styles.itemName}>Pressure change</Text>
               <Text style={[styles.statusTag, { color: stormAlertActive ? '#DC2626' : '#0284C7', borderColor: '#BAE6FD' }]}>
-                {stormAlertActive ? 'SQUALL ALERT' : 'MONITORING'}
+                {stormAlertActive ? 'PRESSURE DROP' : hardwareSensorStatus?.barometer ? 'MONITORING' : 'UNAVAILABLE'}
               </Text>
             </View>
             <Text style={styles.itemSub}>
-              Continuous barometric pressure tracking • Co-validated localized squalls
+              Pressure changes require a local barometer.
             </Text>
           </View>
         </View>
@@ -184,13 +174,13 @@ export const SentinelsDashboardCard: React.FC<SentinelsDashboardCardProps> = ({
           </View>
           <View style={{ flex: 1 }}>
             <View style={styles.itemHeader}>
-              <Text style={styles.itemName}>100+ Hr Emergency Beacon</Text>
+              <Text style={styles.itemName}>Low power beacon</Text>
               <Text style={[styles.statusTag, { color: '#7E22CE', borderColor: '#E9D5FF' }]}>
                 {isLowPowerBeaconActive ? 'BEACON ACTIVE' : 'STANDBY ≤15%'}
               </Text>
             </View>
             <Text style={styles.itemSub}>
-              Ultra-low power search & rescue signal • Preserves battery for over 4 days
+              Battery life varies by phone, signal and load.
             </Text>
           </View>
         </View>
@@ -200,7 +190,7 @@ export const SentinelsDashboardCard: React.FC<SentinelsDashboardCardProps> = ({
       <View style={styles.shieldAssuranceBar}>
         <CheckCircle size={14} color="#059669" />
         <Text style={styles.shieldAssuranceText}>
-          Real-time Bosch MEMS sensors active in background • 0% false alarms via consensus
+          Phone motion may have many causes. Verify reports independently.
         </Text>
       </View>
 
@@ -211,7 +201,7 @@ export const SentinelsDashboardCard: React.FC<SentinelsDashboardCardProps> = ({
         activeOpacity={0.7}
       >
         <Text style={styles.diagnosticsToggleText}>
-          {showDiagnostics ? 'Hide Verification & Simulation Panel' : 'Simulation & Hardware Verification Tools'}
+          {showDiagnostics ? 'Hide hardware readings' : 'Hardware readings and settings'}
         </Text>
         {showDiagnostics ? (
           <ChevronUp size={14} color="#6B7280" />
@@ -232,7 +222,7 @@ export const SentinelsDashboardCard: React.FC<SentinelsDashboardCardProps> = ({
                   ? `${localImu.toFixed(2)}g`
                   : hardwareSensorStatus?.lastVectorMagnitudeG !== undefined
                   ? `${hardwareSensorStatus.lastVectorMagnitudeG.toFixed(2)}g`
-                  : '0.99g'}
+                  : 'Unavailable'}
               </Text>
             </View>
             <View style={styles.hwChip}>
@@ -242,7 +232,7 @@ export const SentinelsDashboardCard: React.FC<SentinelsDashboardCardProps> = ({
                   ? `${localGyro.toFixed(2)} rad/s`
                   : hardwareSensorStatus?.lastGyroOmega !== undefined
                   ? `${hardwareSensorStatus.lastGyroOmega.toFixed(2)} rad/s`
-                  : '0.01 rad/s'}
+                  : 'Unavailable'}
               </Text>
             </View>
             <View style={styles.hwChip}>
@@ -250,55 +240,13 @@ export const SentinelsDashboardCard: React.FC<SentinelsDashboardCardProps> = ({
               <Text style={styles.hwChipValue}>
                 {hardwareSensorStatus?.lastPressureHpa !== undefined
                   ? `${hardwareSensorStatus.lastPressureHpa.toFixed(1)} hPa`
-                  : '1013.2 hPa'}
+                  : 'Unavailable'}
               </Text>
             </View>
           </View>
 
           <Text style={[styles.diagnosticsTitle, { marginTop: 12 }]}>DISASTER SCENARIO SIMULATION</Text>
           <View style={styles.simulationGrid}>
-            <TouchableOpacity
-              style={[styles.simBtn, { borderColor: '#FCA5A5', width: '100%' }]}
-              onPress={onSimulateQuorumCollapse}
-              activeOpacity={0.8}
-            >
-              <Radio size={11} color="#DC2626" />
-              <Text style={[styles.simBtnText, { color: '#DC2626' }]}>Simulate Silence (3 Signed Missing Nodes)</Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={[styles.simBtn, { borderColor: '#FCD34D' }]}
-              onPress={onSimulateLandslide}
-              activeOpacity={0.8}
-            >
-              <Radio size={11} color="#D97706" />
-              <Text style={[styles.simBtnText, { color: '#D97706' }]}>1/3rd Sector Landslide Quorum</Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={[styles.simBtn, { borderColor: '#BAE6FD' }]}
-              onPress={onSimulateStormDrop}
-              activeOpacity={0.8}
-            >
-              <Play size={11} color="#0284C7" />
-              <Text style={[styles.simBtnText, { color: '#0284C7' }]}>Cloudburst Squall Alarm</Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={[
-                styles.simBtn,
-                { borderColor: '#DDD6FE', width: '100%' },
-                isLowPowerBeaconActive && { backgroundColor: 'rgba(126, 34, 206, 0.08)' },
-              ]}
-              onPress={onToggleLowPowerBeacon}
-              activeOpacity={0.8}
-            >
-              <Activity size={11} color="#7E22CE" />
-              <Text style={[styles.simBtnText, { color: '#7E22CE' }]}>
-                {isLowPowerBeaconActive ? 'Deactivate Low-Power Beacon' : 'Test 100+ Hr Beacon Mode'}
-              </Text>
-            </TouchableOpacity>
-
             <TouchableOpacity
               style={[
                 styles.simBtn,

@@ -76,21 +76,23 @@ export default function SurvivalLedgerPanel({
 }: SurvivalLedgerPanelProps) {
   const [clusters, setClusters] = useState<SurvivalClusterRow[]>([]);
   const [summary, setSummary] = useState({ cluster_count: 0, suspect_count: 0, total_missing: 0 });
+  const [unavailable, setUnavailable] = useState(false);
   const [simulating, setSimulating] = useState(false);
 
   const poll = async () => {
     if (typeof document !== "undefined" && document.hidden) return;
     try {
       const res = await fetch("/api/survival/active-clusters", { cache: "no-store" });
-      if (!res.ok) return;
+      if (!res.ok) { setUnavailable(true); return; }
       const data = await res.json();
+      setUnavailable(false);
       setClusters(Array.isArray(data.clusters) ? data.clusters : []);
       setSummary({
         cluster_count: Number(data.cluster_count) || 0,
         suspect_count: Number(data.suspect_count) || 0,
         total_missing: Number(data.total_missing) || 0,
       });
-    } catch {}
+    } catch { setUnavailable(true); }
   };
 
   useEffect(() => {
@@ -116,7 +118,7 @@ export default function SurvivalLedgerPanel({
       if (res.ok) {
         onShowToast?.(`Simulated 3 ECDSA-signed silent nodes in ${activeZoneName || "zone"}.`);
         await poll();
-      }
+      } else onShowToast?.("Drills require a local development server without Firestore.");
     } finally {
       setSimulating(false);
     }
@@ -133,17 +135,18 @@ export default function SurvivalLedgerPanel({
         if (action === "DISPATCH") onDispatchTeam?.(clusterId);
         else onShowToast?.(`Cluster marked ${action.toLowerCase()}.`);
         await poll();
-      }
-    } catch {}
+      } else onShowToast?.("Update failed. Refresh and retry.");
+    } catch { onShowToast?.("Update unconfirmed. Check connection."); }
   };
 
   const handleReset = async () => {
     try {
-      await fetch("/api/survival/resolve", {
+      const res = await fetch("/api/survival/resolve", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action: "RESET_ALL" }),
       });
+      if (!res.ok) { onShowToast?.("Reset failed. Refresh and retry."); return; }
       setClusters([]);
       setSummary({ cluster_count: 0, suspect_count: 0, total_missing: 0 });
     } catch {}
@@ -187,22 +190,22 @@ export default function SurvivalLedgerPanel({
       <div className="px-4 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2">
         <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-700">
           <ShieldCheck className="w-3.5 h-3.5" />
-          ECDSA-P256 Witness Verified
+          {unavailable ? "Updates unavailable. Last known data only." : "Signed witness reports"}
         </span>
-        <button
+        {process.env.NODE_ENV === "development" && <button
           type="button"
           onClick={handleSimulate}
           disabled={simulating}
           className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[10px] font-semibold transition-colors cursor-pointer disabled:opacity-50"
         >
-          {simulating ? "..." : "Simulate Silence"}
-        </button>
+          {simulating ? "..." : "Local drill"}
+        </button>}
       </div>
 
       <div className="divide-y divide-slate-100 max-h-[360px] overflow-y-auto">
         {clusters.length === 0 ? (
           <div className="px-4 py-8 text-center text-xs text-slate-400">
-            No missing silent nodes.
+            {unavailable ? "Cannot confirm current reports." : "No active silence reports."}
           </div>
         ) : (
           clusters.map((c) => {

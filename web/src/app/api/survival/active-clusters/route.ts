@@ -34,7 +34,8 @@ export async function OPTIONS() {
 }
 
 export async function GET() {
-  const ledger = await loadSurvivalLedger(false);
+  const ledger = await loadSurvivalLedger(false).catch(() => null);
+  if (!ledger) return NextResponse.json({ success: false, error: "Ledger unavailable or changed, retry." }, { status: 503, headers: corsHeaders });
   const cutoff = Date.now() - 24 * 60 * 60 * 1000;
   const activeVictims = Object.values(ledger.victims || {}).filter(
     (v) =>

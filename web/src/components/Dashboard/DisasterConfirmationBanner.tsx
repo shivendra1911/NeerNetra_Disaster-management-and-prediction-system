@@ -22,11 +22,7 @@ export default function DisasterConfirmationBanner({
 
   const fetchActiveDisasters = async () => {
     try {
-      const [clpRes, lsRes] = await Promise.all([
-        fetch("/api/collapse/active-clusters"),
-        fetch("/api/landslide/active-sectors"),
-      ]);
-
+      const clpRes=await fetch('/api/collapse/active-clusters');
       if (clpRes.ok) {
         const clpData = await clpRes.json();
         if (clpData.clusters && Array.isArray(clpData.clusters)) {
@@ -38,16 +34,6 @@ export default function DisasterConfirmationBanner({
         }
       }
 
-      if (lsRes.ok) {
-        const lsData = await lsRes.json();
-        if (lsData.sectors && Array.isArray(lsData.sectors)) {
-          const confirmedLs = lsData.sectors.filter((s: any) => {
-            const thr = s.quorum_threshold || 2;
-            return s.status === "CONFIRMED_LANDSLIDE" || (s.reporting_devices && s.reporting_devices.length >= thr);
-          });
-          setConfirmedLandslides(confirmedLs);
-        }
-      }
     } catch {}
   };
 
@@ -61,55 +47,6 @@ export default function DisasterConfirmationBanner({
   }, []);
 
   const totalConfirmed = confirmedClusters.length + confirmedLandslides.length;
-
-  const handleSimulateThreePhones = async () => {
-    setIsSimulating(true);
-    let coords = {
-      lat: activeZoneCenter ? activeZoneCenter[0] : 27.6048,
-      lng: activeZoneCenter ? activeZoneCenter[1] : 77.5996,
-    };
-
-    if (typeof window !== "undefined" && "geolocation" in navigator && !activeZoneCenter) {
-      try {
-        const pos = await new Promise<GeolocationPosition>((res, rej) =>
-          navigator.geolocation.getCurrentPosition(res, rej, { timeout: 1500 })
-        );
-        if (pos?.coords) {
-          coords = { lat: pos.coords.latitude, lng: pos.coords.longitude };
-        }
-      } catch {}
-    }
-
-    const areaName = activeZoneName || "Mathura (GLA University Campus / Yamuna Basin)";
-
-    try {
-      const phones = [
-        { uuid: `phone_alpha_${Date.now().toString(36).slice(-3)}`, lat: coords.lat, lng: coords.lng, g: 4.8 },
-        { uuid: `phone_bravo_${Date.now().toString(36).slice(-3)}`, lat: Number((coords.lat + 0.00015).toFixed(5)), lng: Number((coords.lng + 0.00018).toFixed(5)), g: 4.5 },
-        { uuid: `phone_charlie_${Date.now().toString(36).slice(-3)}`, lat: Number((coords.lat - 0.00015).toFixed(5)), lng: Number((coords.lng - 0.00015).toFixed(5)), g: 4.9 },
-      ];
-
-      for (const p of phones) {
-        await fetch("/api/collapse/report", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            device_uuid: p.uuid,
-            lat: p.lat,
-            lng: p.lng,
-            peak_g: p.g,
-            free_fall_ms: 360,
-            area_name: areaName,
-            confidence: 0.98,
-          }),
-        });
-      }
-
-      await fetchActiveDisasters();
-      setIsMinimized(false);
-    } catch {}
-    setIsSimulating(false);
-  };
 
   const handleLocate = (lat: number, lng: number) => {
     if (onFocusCoordinates) {

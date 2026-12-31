@@ -3,6 +3,7 @@ import { View, Text, TouchableOpacity, StyleSheet, ActivityIndicator, Alert } fr
 import { SOSStatus, SOSType, SOSPayload, NetworkMode } from '../types';
 import { getCurrentDeviceLocation } from '../services/locationService';
 import { sendSOSPayload } from '../services/api';
+import { recordLocalDtnSnapshot } from '../services/gattServerBridge';
 import { meshManager } from '../services/bluetoothMesh';
 import { SOSTypePicker } from './SOSTypePicker';
 import { Radio, AlertOctagon, CheckCircle2, HeartHandshake, MapPin, ChevronDown } from 'lucide-react-native';
@@ -47,13 +48,14 @@ export const TriageModal: React.FC<TriageModalProps> = ({
         timestamp: new Date().toISOString(),
       };
 
-      if (networkMode === 'BLE_MESH' || networkMode === 'OFFLINE_QUEUED') {
-        const meshRes = await meshManager.broadcastPacketOverMesh(payload);
-        setFeedbackMsg(`Relayed over BLE Mesh to ${meshRes.relayedByCount} nearby peer phones.`);
-      } else {
-        const apiRes = await sendSOSPayload(payload);
-        setFeedbackMsg(apiRes.message);
+      if(status==='SOS' || status==='SAFE'){
+        await recordLocalDtnSnapshot(status==='SOS',status==='SOS'?selectedSosType:'SAFE_CONFIRM',
+          coords.lat,coords.lng,coords.accuracy??1000,coords.timestamp).catch(()=>false);
+        if(status==='SOS')await meshManager.broadcastSOS(payload).catch(()=>{});
+        else await meshManager.broadcastSafe().catch(()=>{});
       }
+      const apiRes=await sendSOSPayload(payload);
+      setFeedbackMsg(apiRes.message);
 
       setLastSubmittedStatus(status);
       if (onStatusSubmitted) {
@@ -61,7 +63,7 @@ export const TriageModal: React.FC<TriageModalProps> = ({
       }
     } catch (err: any) {
       console.error('[TriageModal] Action error:', err);
-      Alert.alert('Dispatch Warning', 'Saved status locally. It will automatically sync when signal returns.');
+      Alert.alert('Dispatch Warning', 'Delivery unconfirmed. Check storage and connectivity.');
     } finally {
       setSubmitting(false);
     }
@@ -72,7 +74,7 @@ export const TriageModal: React.FC<TriageModalProps> = ({
       <View style={styles.header}>
         <Text style={styles.headerTitle}>CITIZEN TRIAGE BEACON</Text>
         <Text style={styles.headerSubtitle}>
-          Select your status to alert NDRF Command Center & nearby rescue teams.
+          Share your status with the portal. SOS also uses nearby relays.
         </Text>
       </View>
 

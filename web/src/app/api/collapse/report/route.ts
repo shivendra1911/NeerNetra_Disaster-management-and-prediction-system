@@ -61,15 +61,15 @@ export async function POST(req: NextRequest) {
   }
 
   // Accept both device_uuid (RN/web) and device_id (native Android background service)
-  const deviceUuid =
-    String(body.device_uuid || body.device_id || "").trim() ||
-    `col_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-  const lat = Number(body.lat);
-  const lng = Number(body.lng);
-  const peakG = Number.isFinite(Number(body.peak_g)) ? Number(body.peak_g) : 4.5;
-  const freeFallMs = Number.isFinite(Number(body.free_fall_ms)) ? Number(body.free_fall_ms) : 350;
-  const confidence = Number.isFinite(Number(body.confidence)) ? Math.min(1, Math.max(0, Number(body.confidence))) : 0.94;
-  const isSimulated = Boolean(body.simulate) || !isCountableActiveDevice(deviceUuid);
+  const deviceUuid=String(body.device_uuid||body.device_id||"").trim();
+  const lat=Number(body.lat),lng=Number(body.lng);
+  const peakG=body.peak_g,freeFallMs=body.free_fall_ms;
+  if(!isCountableActiveDevice(deviceUuid)||body.simulate||body.simulated||
+      !Number.isFinite(peakG)||peakG<=0||!Number.isFinite(freeFallMs)||freeFallMs<0){
+    return NextResponse.json({error:'Measured phone event required'},{status:422,headers:corsHeaders});
+  }
+  const isSimulated=false;
+  const confidence=Number.isFinite(body.confidence)?Math.min(1,Math.max(0,body.confidence)):0;
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const phoneModel =

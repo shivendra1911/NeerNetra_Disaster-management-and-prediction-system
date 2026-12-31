@@ -470,14 +470,6 @@ export default function NationalSentinelPage() {
       tone: sirenState.isDispatchedToMobile ? "danger" : "dark",
       title: sirenState.isDispatchedToMobile ? "Siren Active on Citizen APKs" : "Arm Mobile Siren Dispatch",
     },
-    {
-      id: "simulate-sos",
-      label: "Test Alert Sound",
-      icon: <Zap className="w-3.5 h-3.5" />,
-      onClick: handleTriggerSOS,
-      tone: "amber",
-      title: "Simulate test alert sound & SOS beacon",
-    },
     ...customButtons.map((btn) => ({
       id: btn.id,
       label: btn.label,

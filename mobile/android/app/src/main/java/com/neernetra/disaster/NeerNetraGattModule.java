@@ -277,9 +277,9 @@ public class NeerNetraGattModule extends ReactContextBaseJavaModule {
     }
 
     @ReactMethod
-    public void setLocalLocation(double lat, double lng, Promise promise) {
+    public void setLocalLocation(double lat, double lng, double accuracy, double at, Promise promise) {
         try {
-            NeerNetraNativeMeshManager.getInstance(getReactApplicationContext()).setLocalLocation(lat, lng);
+            NeerNetraNativeMeshManager.getInstance(getReactApplicationContext()).setLocalFix(lat, lng, accuracy, (long)at);
             promise.resolve(true);
         } catch (Exception e) {
             promise.resolve(false);
@@ -416,10 +416,10 @@ public class NeerNetraGattModule extends ReactContextBaseJavaModule {
     }
 
     @ReactMethod
-    public void recordLocalDtnSnapshot(boolean isSos, String reason, double lat, double lng, double acc, Promise promise) {
+    public void recordLocalDtnSnapshot(boolean isSos, String reason, double lat, double lng, double acc, double fixAt, Promise promise) {
         try {
             boolean ok = NeerNetraNativeMeshManager.getInstance(getReactApplicationContext())
-                .recordLocalDtnSnapshot(isSos, reason, lat, lng, acc);
+                .recordLocalDtnSnapshot(isSos, reason, lat, lng, acc, (long)fixAt);
             promise.resolve(ok);
         } catch (Exception e) {
             promise.resolve(false);
@@ -1277,6 +1277,28 @@ public class NeerNetraGattModule extends ReactContextBaseJavaModule {
     }
 
     @ReactMethod
+    public void shareMapPin(double lat, double lng, Promise promise) {
+        try {
+            promise.resolve(NeerNetraNativeMeshManager.getInstance(getReactApplicationContext()).shareMapPin(lat, lng));
+        } catch (Exception e) { promise.reject("PIN",e); }
+    }
+
+    @ReactMethod
+    public void currentMapPins(Promise promise) {
+        promise.resolve(NeerNetraNativeMeshManager.getInstance(getReactApplicationContext()).currentMapPins());
+    }
+
+    @ReactMethod
+    public void checkBleRoute(String target, Promise promise) {
+        NeerNetraNativeMeshManager.getInstance(getReactApplicationContext()).checkBleRoute(target, (message, elapsed) -> {
+            WritableMap result = Arguments.createMap();
+            result.putString("message", message);
+            result.putDouble("elapsed", elapsed);
+            promise.resolve(result);
+        });
+    }
+
+    @ReactMethod
     public void getSilentLedgerStatus(Promise promise) {
         try {
             promise.resolve(NeerNetraNativeMeshManager.getInstance(getReactApplicationContext()).getSilentLedgerStatusMap());
@@ -1349,12 +1371,12 @@ public class NeerNetraGattModule extends ReactContextBaseJavaModule {
             map.putString("gyroscopeName", NeerNetraMeshService.gyroscopeName);
             map.putBoolean("barometer", NeerNetraMeshService.isPressureAvailable);
             map.putString("barometerName", NeerNetraMeshService.pressureName);
-            map.putBoolean("isBackgroundMonitoringActive", true);
+            map.putBoolean("isBackgroundMonitoringActive", NeerNetraMeshService.measuredAcceleration || NeerNetraMeshService.measuredPressure);
             map.putBoolean("nativeCollapseSentinelActive", true);
-            map.putBoolean("nativeLandslideSentinelActive", true);
-            map.putDouble("lastVectorMagnitudeG", (double) NeerNetraMeshService.lastVectorMagnitudeG);
-            map.putDouble("lastGyroOmega", (double) NeerNetraMeshService.lastGyroOmega);
-            map.putDouble("lastPressureHpa", (double) NeerNetraMeshService.lastPressureHpa);
+            map.putBoolean("nativeLandslideSentinelActive", NeerNetraMeshService.measuredAcceleration);
+            if(NeerNetraMeshService.measuredAcceleration)map.putDouble("lastVectorMagnitudeG", (double) NeerNetraMeshService.lastVectorMagnitudeG);
+            if(NeerNetraMeshService.measuredGyro)map.putDouble("lastGyroOmega", (double) NeerNetraMeshService.lastGyroOmega);
+            if(NeerNetraMeshService.measuredPressure)map.putDouble("lastPressureHpa", (double) NeerNetraMeshService.lastPressureHpa);
             promise.resolve(map);
         } catch (Exception e) {
             promise.reject("SENSOR_STATUS_ERROR", e.getMessage());
@@ -1451,9 +1473,9 @@ public class NeerNetraGattModule extends ReactContextBaseJavaModule {
         if (staticReactContext != null && staticReactContext.hasActiveReactInstance()) {
             try {
                 WritableMap map = Arguments.createMap();
-                map.putDouble("lastVectorMagnitudeG", (double) vm);
-                map.putDouble("lastGyroOmega", (double) gyro);
-                map.putDouble("lastPressureHpa", (double) pressure);
+                if(NeerNetraMeshService.measuredAcceleration)map.putDouble("lastVectorMagnitudeG", (double) vm);
+                if(NeerNetraMeshService.measuredGyro)map.putDouble("lastGyroOmega", (double) gyro);
+                if(NeerNetraMeshService.measuredPressure)map.putDouble("lastPressureHpa", (double) pressure);
                 map.putDouble("timestamp", (double) System.currentTimeMillis());
                 staticReactContext
                     .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)

@@ -52,26 +52,6 @@ export default function MobilePairingModal({
     setTimeout(() => setCopiedField(null), 2000);
   };
 
-  const runTestPacket = async () => {
-    setTestStatus("Sending packet to /api/sos/trigger...");
-    try {
-      const res = await fetch("/api/sos/trigger", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(sampleJson),
-      });
-      const data = await res.json();
-      if (res.ok) {
-        setTestStatus("✓ Received 200 OK — Packet Plotted to Radar Queue");
-        onSimulateAndroidSOS(sampleJson);
-      } else {
-        setTestStatus(`Error ${res.status}: ${data.error || "Failed"}`);
-      }
-    } catch (err: any) {
-      setTestStatus(`Network Error: ${err.message}`);
-    }
-  };
-
   return (
     <div className="fixed inset-0 z-[2000] bg-black/60 backdrop-blur-md flex items-center justify-center p-4 font-sans">
       <div className="bg-white border border-slate-200 rounded-3xl max-w-2xl w-full p-5 sm:p-6 shadow-2xl max-h-[90vh] overflow-y-auto space-y-4 text-slate-900">
@@ -183,20 +163,6 @@ export default function MobilePairingModal({
           </pre>
         </div>
 
-        {/* Live Test Trigger Button */}
-        <div className="pt-2 border-t border-slate-200 flex flex-col sm:flex-row items-center justify-between gap-3">
-          <div className="text-xs text-slate-500 font-medium">
-            {testStatus || "Click to test sending an emergency payload right now."}
-          </div>
-
-          <button
-            onClick={runTestPacket}
-            className="w-full sm:w-auto px-5 py-2.5 rounded-full bg-slate-900 hover:bg-black text-white text-xs font-bold transition flex items-center justify-center gap-2 shadow-xs"
-          >
-            <Send className="w-3.5 h-3.5" />
-            <span>Send Test Packet Now</span>
-          </button>
-        </div>
       </div>
     </div>
   );

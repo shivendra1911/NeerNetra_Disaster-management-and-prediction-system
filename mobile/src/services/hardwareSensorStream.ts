@@ -24,18 +24,9 @@ class HardwareSensorStreamManager {
   private isRunning: boolean = false;
 
   private currentStatus: HardwareSensorStatus = {
-    accelerometer: true,
-    accelerometerName: 'bmi320_acc',
-    gyroscope: true,
-    gyroscopeName: 'bmi320_gyro',
-    barometer: false,
-    barometerName: 'Station Radar',
-    isBackgroundMonitoringActive: true,
-    nativeCollapseSentinelActive: true,
-    nativeLandslideSentinelActive: true,
-    lastVectorMagnitudeG: 1.00,
-    lastGyroOmega: 0.02,
-    lastPressureHpa: 1013.2,
+    accelerometer:false, accelerometerName:'', gyroscope:false, gyroscopeName:'',
+    barometer:false,barometerName:'',isBackgroundMonitoringActive:false,
+    nativeCollapseSentinelActive:false,nativeLandslideSentinelActive:false,
   };
 
   private lastNotifyTime: number = 0;

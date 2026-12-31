@@ -92,7 +92,6 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
     public static final String ACTION_TRIGGER_LANDSLIDE = "com.neernetra.disaster.TRIGGER_LANDSLIDE";
 
     private PowerManager.WakeLock partialWakeLock;
-    private WifiManager.WifiLock wifiLock;
     private static PowerManager.WakeLock activeScreenLock;
     private static MediaPlayer emergencyPlayer;
     private static Ringtone emergencyRingtone;
@@ -221,6 +220,7 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
     public static volatile boolean isPressureAvailable = false;
     public static volatile String pressureName = "UNAVAILABLE_SOC_FALLBACK";
 
+    public static volatile boolean measuredAcceleration, measuredGyro, measuredPressure;
     public static volatile float lastVectorMagnitudeG = 1.0f;
     public static volatile float lastGyroOmega = 0.0f;
     public static volatile float lastPressureHpa = 1013.25f;
@@ -306,7 +306,7 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
 
         createNotificationChannels();
         acquirePartialWakeLock();
-        acquireWifiLock();
+        // The Wi-Fi transport owns both locks and releases them in BLE-only mode.
 
         // Log battery optimization exemption status (prompted safely from MainActivity UI, never from Service)
         try {
@@ -577,7 +577,6 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
             } catch (Exception ignored) {}
         }
         releasePartialWakeLock();
-        releaseWifiLock();
         try {
             NeerNetraWifiMeshManager.getInstance(this).stopWifiMesh();
         } catch (Exception ignored) {}
@@ -1324,45 +1323,6 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
         } catch (Exception ignored) {}
     }
 
-    private WifiManager.MulticastLock serviceMulticastLock;
-
-    private void acquireWifiLock() {
-        try {
-            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
-            if (wm != null) {
-                if (wifiLock == null) {
-                    wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "neernetra:MeshWifiLock");
-                    wifiLock.setReferenceCounted(false);
-                    wifiLock.acquire();
-                    Log.i(TAG, "[MeshService] Acquired WIFI_MODE_FULL_HIGH_PERF WifiLock for 24/7 radio persistence");
-                }
-                if (serviceMulticastLock == null) {
-                    serviceMulticastLock = wm.createMulticastLock("neernetra:ServiceMulticastLock");
-                    serviceMulticastLock.setReferenceCounted(false);
-                    serviceMulticastLock.acquire();
-                    Log.i(TAG, "[MeshService] Acquired MulticastLock for 24/7 background UDP broadcast reception");
-                }
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "[MeshService] Could not acquire WifiLock/MulticastLock: " + e.getMessage());
-        }
-    }
-
-    private void releaseWifiLock() {
-        try {
-            if (wifiLock != null && wifiLock.isHeld()) {
-                wifiLock.release();
-                wifiLock = null;
-                Log.i(TAG, "[MeshService] Released WifiLock");
-            }
-            if (serviceMulticastLock != null && serviceMulticastLock.isHeld()) {
-                serviceMulticastLock.release();
-                serviceMulticastLock = null;
-                Log.i(TAG, "[MeshService] Released MulticastLock");
-            }
-        } catch (Exception ignored) {}
-    }
-
     public static void schedulePeriodicMeshHeartbeatAlarm(Context context) {
         try {
             AlarmManager am = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
@@ -1472,6 +1432,7 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
             // Android sensor values are in m/s^2; normalize by standard gravity 9.80665 m/s^2
             float vm = (float) (Math.sqrt(x * x + y * y + z * z) / 9.80665f);
             lastVectorMagnitudeG = vm;
+            measuredAcceleration=true;
 
             processNativeCollapseKinematics(vm, now);
             processNativeLandslideTremors(vm, now);
@@ -1479,9 +1440,11 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
             float gx = event.values[0];
             float gy = event.values[1];
             float gz = event.values[2];
+            measuredGyro=true;
             lastGyroOmega = (float) Math.sqrt(gx * gx + gy * gy + gz * gz);
         } else if (type == Sensor.TYPE_PRESSURE) {
             float hPa = event.values[0];
+            measuredPressure=true;
             lastPressureHpa = hPa;
             processNativeBarometricSquall(hPa, now);
         }
@@ -1545,8 +1508,6 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
                 Log.i(TAG, "📡 [Native Landslide Sentinel] 30s sustained tremor detected (delta=" + delta + "g). Broadcasting t=12 & posting to 1/3rd quorum pipeline!");
                 // Broadcast t=12 TREMOR_REPORT over mesh & evaluate offline 1/3rd quorum
                 NeerNetraNativeMeshManager.getInstance(this).reportLocalTremor(delta, LANDSLIDE_DURATION_MS, "", 0, false, false);
-                // Direct background HTTP POST so admin portal + online quorum count even when RN app is closed
-                postNativeSensorEventToBackend("/api/landslide/report", false, delta, LANDSLIDE_DURATION_MS);
                 NeerNetraGattModule.notifyNativeLandslideEvent(delta, LANDSLIDE_DURATION_MS);
             }
         } else if (delta > 0.55f) {
@@ -1558,110 +1519,6 @@ public class NeerNetraMeshService extends Service implements SensorEventListener
             landslideTremorStartTime = 0;
             lastLandslideSampleTime = 0;
         }
-    }
-
-    private void postNativeSensorEventToBackend(String path, boolean isCollapse, double metricValue, long durationMs) {
-        backgroundHttpExecutor.execute(() -> {
-            try {
-                NeerNetraNativeMeshManager mesh = NeerNetraNativeMeshManager.getInstance(this);
-                String nodeId = NeerNetraNativeMeshManager.getOrCreateLocalNodeId(this);
-                double[] loc = mesh.getLocalLocation();
-                if (loc[2] <= 0.5 || (Math.abs(loc[0]) < 0.001 && Math.abs(loc[1]) < 0.001)) {
-                    Log.w(TAG, "[NativeSensorHTTP] Skipping post — no real GPS fix yet (zero fake Mathura coords).");
-                    return;
-                }
-                double lat = loc[0];
-                double lng = loc[1];
-                String sectorId = NeerNetraNativeMeshManager.deriveSectorId(lat, lng, "");
-                int activeNodes = mesh.countNearbyActiveNodes(lat, lng, isCollapse ? 1500.0 : 2500.0);
-
-                JSONObject body = new JSONObject();
-                body.put("device_uuid", nodeId);
-                body.put("device_id", nodeId);
-                body.put("lat", lat);
-                body.put("lng", lng);
-                body.put("sector_id", sectorId);
-                body.put("active_sector_nodes", activeNodes);
-                body.put("total_active_phones", activeNodes);
-                body.put("timestamp", System.currentTimeMillis());
-                if (isCollapse) {
-                    body.put("peak_g", metricValue);
-                    body.put("free_fall_ms", durationMs);
-                    body.put("source", "native_background_service");
-                } else {
-                    body.put("tremor_g", metricValue);
-                    body.put("duration_ms", durationMs);
-                    body.put("duration_s", Math.max(1, Math.round(durationMs / 1000.0)));
-                    body.put("source", "native_background_service");
-                }
-                String payload = body.toString();
-
-                List<String> bases = new ArrayList<>();
-                String custom = mesh.getBackendGatewayUrl();
-                if (custom != null && !custom.isEmpty()) bases.add(custom.replaceAll("/+$", ""));
-                if (!bases.contains(PORTAL_BASE_URL)) bases.add(PORTAL_BASE_URL);
-
-                for (String base : bases) {
-                    HttpURLConnection conn = null;
-                    try {
-                        URL url = new URL(base + path);
-                        conn = (HttpURLConnection) url.openConnection();
-                        conn.setRequestMethod("POST");
-                        conn.setConnectTimeout(2500);
-                        conn.setReadTimeout(3500);
-                        conn.setDoOutput(true);
-                        conn.setRequestProperty("Content-Type", "application/json");
-                        try (java.io.OutputStream os = conn.getOutputStream()) {
-                            os.write(payload.getBytes(StandardCharsets.UTF_8));
-                            os.flush();
-                        }
-                        int code = conn.getResponseCode();
-                        if (code >= 200 && code < 300) {
-                            BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream()));
-                            StringBuilder sb = new StringBuilder();
-                            String line;
-                            while ((line = br.readLine()) != null) sb.append(line);
-                            br.close();
-                            JSONObject resp = new JSONObject(sb.toString());
-                            if (resp.optBoolean("quorum_reached", false) || resp.optBoolean("is_confirmed", false)) {
-                                String alertType = isCollapse ? "COLLAPSE" : "LANDSLIDE";
-                                int affected = resp.optInt("affected_count", resp.optInt("tremor_device_count", 3));
-                                int total = resp.optInt("total_active_phones", activeNodes);
-                                int thr = resp.optInt("quorum_threshold", isCollapse ? 3 : 2);
-                                mesh.broadcastQuorumAlert(
-                                    alertType, lat, lng, isCollapse ? 1500.0 : 2500.0, sectorId, affected, total, thr,
-                                    "🚨 " + alertType + " CONFIRMED (" + affected + "/" + total + " NODES)",
-                                    "Backend quorum reached in " + sectorId + " — EVACUATE IMMEDIATELY!"
-                                );
-                            }
-                            Log.i(TAG, "[NativeSensorHTTP] Posted " + path + " to " + base + " HTTP " + code);
-                            break;
-                        }
-                    } catch (Exception ignored) {
-                    } finally {
-                        if (conn != null) conn.disconnect();
-                    }
-                }
-            } catch (Exception e) {
-                Log.w(TAG, "[NativeSensorHTTP] error: " + e.getMessage());
-            }
-        });
-    }
-
-    private void triggerNativeLandslideAlarm() {
-        Log.i(TAG, "⛰️ [Native Landslide Sentinel] Confirmed sector landslide directive received — alerting user.");
-        Bundle extras = new Bundle();
-        extras.putString("title", "⛰️ LANDSLIDE CONFIRMED BY 1/3RD SECTOR CONSENSUS");
-        extras.putString("message", "⛰️ LANDSLIDE CONFIRMED BY 1/3RD SECTOR CONSENSUS — EVACUATE NOW");
-        extras.putString("emergency_type", "LANDSLIDE");
-
-        wakeScreenAndShowNotification(
-            this,
-            "⛰️ LANDSLIDE CONFIRMED BY 1/3RD SECTOR CONSENSUS",
-            "⛰️ LANDSLIDE CONFIRMED BY 1/3RD SECTOR CONSENSUS — EVACUATE NOW",
-            "LANDSLIDE",
-            extras
-        );
     }
 
     private void processNativeBarometricSquall(float hPa, long now) {

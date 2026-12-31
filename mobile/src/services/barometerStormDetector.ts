@@ -86,10 +86,6 @@ class BarometerStormDetector {
         const hwStatus = await getHardwareSensorStatus();
         if (hwStatus && typeof hwStatus.lastPressureHpa === 'number' && hwStatus.lastPressureHpa > 0) {
           this.processPressureSample(hwStatus.lastPressureHpa);
-        } else {
-          // Baseline standard atmospheric pressure with diurnal micro-fluctuation
-          const baseline = 1013.25;
-          this.processPressureSample(baseline);
         }
       } catch {}
     };
@@ -169,12 +165,8 @@ class BarometerStormDetector {
         currentPressureHpa: currentHpa,
         baselinePressureHpa: maxHistoric,
         timeWindowHours: 3,
-        title: severity === 'CLOUDBURST_CRITICAL'
-          ? '⛈️ RAPID CYCLONIC PRESSURE COLLAPSE'
-          : '⚠️ SEVERE SQUALL / MONSOON DROP DETECTED',
-        message: severity === 'CLOUDBURST_CRITICAL'
-          ? `Atmospheric pressure dropped by ${deltaP} hPa in <=3h! Extreme cloudburst or cyclonic front imminent within 15km.`
-          : `Atmospheric pressure dropped by ${deltaP} hPa in <=3h. Severe convective thunderstorm and heavy gusts approaching.`,
+        title:'Pressure change',
+        message:'Pressure fell by '+deltaP+' hPa. Changes in elevation can affect readings. Check official forecasts.',
         timestamp: now,
       };
 
@@ -182,47 +174,7 @@ class BarometerStormDetector {
         this.callbacks.onStormAlert(alert);
       }
 
-      // Transmit squall/cloudburst alert to Central Cloud Admin Portal and BLE Mesh
-      getCurrentDeviceLocation().then((loc) => {
-        if (!loc) {
-          console.warn('[BarometerStormDetector] No GPS fix yet; skipping remote storm report.');
-          return;
-        }
-        const payload = {
-          device_uuid: meshManager.getMyDeviceId(),
-          lat: loc.lat,
-          lng: loc.lng,
-          severity,
-          pressure_delta_hpa: deltaP,
-          current_pressure_hpa: currentHpa,
-          baseline_pressure_hpa: maxHistoric,
-          timestamp: new Date().toISOString(),
-          notes: alert.message,
-        };
-        for (const cloudUrl of ['https://data-sih-three.vercel.app']) {
-          try {
-            const controller = new AbortController();
-            const tId = setTimeout(() => controller.abort(), 5000);
-            fetch(`${cloudUrl}/api/storm/report`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(payload),
-              signal: controller.signal,
-            }).then(() => clearTimeout(tId)).catch(() => {});
-          } catch {}
-        }
-
-        meshManager.broadcastMultiHopSOS({
-          device_uuid: meshManager.getMyDeviceId(),
-          lat: loc.lat,
-          lng: loc.lng,
-          status: 'SOS',
-          sos_type: 'SURGE_FLOOD' as any,
-          notes: alert.message,
-          is_mesh_relayed: true,
-          timestamp: new Date().toISOString(),
-        }).catch(() => {});
-      }).catch(() => {});
+      // A phone pressure drop alone cannot justify a distress beacon.
     }
   }
 

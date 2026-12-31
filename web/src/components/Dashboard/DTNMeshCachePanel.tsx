@@ -123,17 +123,6 @@ export default function DTNMeshCachePanel({ onFocusCoordinates, onDispatchRescue
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const handleClear = async () => {
-    try {
-      await fetch("/api/mesh/sync-cache", { method: "DELETE" });
-      setEntries([]);
-      setUploads([]);
-      setSosCount(0);
-      setFlashMsg(null);
-      lastSeenBatchRef.current = "";
-    } catch {}
-  };
-
   const latestUpload = uploads[0] || null;
 
   return (
@@ -156,17 +145,6 @@ export default function DTNMeshCachePanel({ onFocusCoordinates, onDispatchRescue
             <span className="px-2 py-0.5 rounded-full bg-red-500/25 text-red-200 border border-red-400/30 text-[10px] font-bold tabular-nums">
               {sosCount} SOS
             </span>
-          )}
-          {entries.length > 0 && (
-            <button
-              type="button"
-              onClick={handleClear}
-              aria-label="Clear cache"
-              title="Clear cache"
-              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-            </button>
           )}
         </div>
       </div>

@@ -1,40 +1,37 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { SOSPayload } from '../types';
+import type { SOSPayload } from '../types';
+const QUEUE_KEY='@neernetra_sos_queue_v1';
+let pending:Promise<void>=Promise.resolve();
 
-const QUEUE_KEY = '@neernetra_sos_queue_v1';
-
-export const saveSOSToOfflineQueue = async (payload: SOSPayload): Promise<void> => {
-  try {
-    const existingQueue = await getOfflineSOSQueue();
-    // Add unique timestamp if missing
-    const enrichedPayload: SOSPayload = {
-      ...payload,
-      timestamp: payload.timestamp || new Date().toISOString(),
-    };
-    existingQueue.push(enrichedPayload);
-    await AsyncStorage.setItem(QUEUE_KEY, JSON.stringify(existingQueue));
-    console.log('[OfflineStorage] SOS payload queued locally:', enrichedPayload.timestamp);
-  } catch (error) {
-    console.error('[OfflineStorage] Failed to save SOS to queue:', error);
-  }
-};
-
-export const getOfflineSOSQueue = async (): Promise<SOSPayload[]> => {
-  try {
-    const data = await AsyncStorage.getItem(QUEUE_KEY);
-    if (!data) return [];
-    return JSON.parse(data) as SOSPayload[];
-  } catch (error) {
-    console.error('[OfflineStorage] Failed to read SOS queue:', error);
-    return [];
-  }
-};
-
-export const clearOfflineSOSQueue = async (): Promise<void> => {
-  try {
-    await AsyncStorage.removeItem(QUEUE_KEY);
-    console.log('[OfflineStorage] SOS Queue cleared after successful sync');
-  } catch (error) {
-    console.error('[OfflineStorage] Failed to clear SOS queue:', error);
-  }
-};
+function serialize<T>(job:()=>Promise<T>):Promise<T> {
+  const result=pending.then(job);
+  pending=result.then(()=>{},()=>{});
+  return result;
+}
+function key(r:SOSPayload) {
+  return JSON.stringify([r.device_uuid,r.timestamp,r.status,r.sos_type,r.lat,r.lng,r.notes]);
+}
+async function read():Promise<SOSPayload[]> {
+  const raw=await AsyncStorage.getItem(QUEUE_KEY);
+  if(!raw)return [];
+  const rows=JSON.parse(raw);
+  if(!Array.isArray(rows))throw Error('Unexpected local queue format');
+  const unique=new Map<string,SOSPayload>();
+  for(const row of rows)unique.set(key(row),row);
+  return [...unique.values()];
+}
+export function saveSOSToOfflineQueue(payload:SOSPayload) {
+  const row={...payload,timestamp:payload.timestamp||new Date().toISOString()};
+  return serialize(async()=>{
+    const rows=await read();
+    if(rows.some(r=>key(r)===key(row)))return;
+    await AsyncStorage.setItem(QUEUE_KEY,JSON.stringify([...rows,row]));
+  });
+}
+export function getOfflineSOSQueue(){return serialize(read);}
+export function acknowledgeQueued(item:SOSPayload) {
+  return serialize(async()=>{
+    const rows=await read(),remaining=rows.filter(r=>key(r)!==key(item));
+    if(rows.length!==remaining.length)await AsyncStorage.setItem(QUEUE_KEY,JSON.stringify(remaining));
+  });
+}

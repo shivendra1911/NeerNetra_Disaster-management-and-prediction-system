@@ -29,7 +29,7 @@ export const IncomingCallModal: React.FC<IncomingCallModalProps> = ({
   onAccept,
   onDecline,
 }) => {
-  const isGroup = Boolean(caller?.isGroupCall || caller?.name?.includes('GROUP') || caller?.id === 'GROUP_CALL');
+  const isGroup = Boolean(caller?.isGroupCall || caller?.id === 'GROUP_CALL');
 
   useEffect(() => {
     let autoCancelTimer: ReturnType<typeof setTimeout> | null = null;
@@ -90,7 +90,7 @@ export const IncomingCallModal: React.FC<IncomingCallModalProps> = ({
           {/* Caller Details */}
           <Text style={[styles.callerName, isGroup && { color: '#fca5a5' }]}>{caller.name}</Text>
           <Text style={styles.callerMeta}>
-            {caller.distance ? `~${caller.distance}m away` : 'Nearby peer node'}
+            {caller.id}
             {' • '}
             {caller.hopCount && caller.hopCount > 1
               ? `Relayed (${caller.hopCount} Hops)`

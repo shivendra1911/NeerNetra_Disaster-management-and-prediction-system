@@ -130,10 +130,10 @@ export const isNativeMeshActive = async (): Promise<boolean> => {
   }
 };
 
-export const setNativeLocalLocation = async (lat: number, lng: number): Promise<boolean> => {
+export const setNativeLocalLocation = async (lat: number, lng: number, accuracy:number, at:number): Promise<boolean> => {
   if (Platform.OS !== 'android' || !NeerNetraGatt?.setLocalLocation) return false;
   try {
-    return Boolean(await NeerNetraGatt.setLocalLocation(lat, lng));
+    return Boolean(await NeerNetraGatt.setLocalLocation(lat, lng, accuracy, at));
   } catch {
     return false;
   }
@@ -731,6 +731,7 @@ export interface DtnCacheEntry {
   bat: number;
   hop: number;
   ack: boolean;
+  relayReported?:boolean;
   isStaleGps?: boolean;
   path?: string[];
   sigStatus?: 'VERIFIED' | 'SEALED' | 'LEGACY_UNSIGNED' | 'INVALID_SIG';
@@ -795,6 +796,7 @@ export interface DtnCacheStatus {
   sosPendingCount: number;
   lastUploadAtMs: number;
   lastUploadedCount: number;
+  diskSaved?:boolean;
   lastUploadError: string;
   lastGatewayId?: string;
   lastWorkingGatewayUrl?: string;
@@ -826,6 +828,23 @@ export const setBleOnlyMode = async (enabled: boolean): Promise<boolean> => {
   } catch {
     return false;
   }
+};
+
+export interface SharedPin { id: string; name: string; lat: number; lng: number; at: number; sos: boolean }
+export async function currentMapPins(): Promise<SharedPin[]> {
+  if (!NeerNetraGatt?.currentMapPins) return [];
+  return JSON.parse(await NeerNetraGatt.currentMapPins());
+}
+export async function shareMapPin(lat: number, lng: number): Promise<number> {
+  if (!NeerNetraGatt?.shareMapPin) throw Error('Android mesh unavailable');
+  return NeerNetraGatt.shareMapPin(lat, lng);
+}
+
+export const checkBleRoute = async (id: string): Promise<{message: string; elapsed: number}> => {
+  if (Platform.OS !== 'android' || !NeerNetraGatt?.checkBleRoute) {
+    return {message: 'Install the updated Android build to check BLE routes.', elapsed: -1};
+  }
+  return NeerNetraGatt.checkBleRoute(id.trim());
 };
 
 export const getBleOnlyMode = async (): Promise<boolean> => {
@@ -912,11 +931,12 @@ export const recordLocalDtnSnapshot = async (
   reason: string,
   lat: number,
   lng: number,
-  acc: number = 20
+  acc: number,
+  fixAt: number
 ): Promise<boolean> => {
   if (Platform.OS !== 'android' || !NeerNetraGatt?.recordLocalDtnSnapshot) return false;
   try {
-    return Boolean(await NeerNetraGatt.recordLocalDtnSnapshot(isSos, reason, lat, lng, acc));
+    return Boolean(await NeerNetraGatt.recordLocalDtnSnapshot(isSos, reason, lat, lng, acc, fixAt));
   } catch {
     return false;
   }

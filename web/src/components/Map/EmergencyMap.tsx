@@ -539,7 +539,7 @@ export interface MapLandslideSector {
   lng: number;
   total_active_phones: number;
   quorum_threshold: number;
-  status: "MONITORING" | "PENDING_QUORUM" | "CONFIRMED_LANDSLIDE" | "RESOLVED_SAFE";
+  status: "MONITORING" | "PENDING_QUORUM" | "QUORUM_REACHED" | "RESOLVED_SAFE";
   reporting_devices: string[];
   first_detected_at?: string;
   last_report_at?: string;
@@ -551,13 +551,13 @@ export interface MapLandslideSector {
 }
 
 const createLandslideSectorIcon = (sector: MapLandslideSector) => {
-  const isConfirmed = sector.status === "CONFIRMED_LANDSLIDE";
+  const isConfirmed = sector.status === "QUORUM_REACHED";
   const isPending = sector.status === "PENDING_QUORUM";
   const ringColor = isConfirmed ? "rgba(239, 68, 68, 0.45)" : isPending ? "rgba(245, 158, 11, 0.35)" : "rgba(100, 116, 139, 0.2)";
   const badgeBg = isConfirmed ? "#ef4444" : isPending ? "#f59e0b" : "#475569";
   const count = sector.reporting_count || sector.reporting_devices?.length || 0;
   const thresh = sector.quorum_threshold || 3;
-  const label = isConfirmed ? "LANDSLIDE QUORUM" : isPending ? "TREMOR DETECTED" : "SECTOR SENSOR";
+  const label = isConfirmed ? "MOTION · REVIEW" : isPending ? "TREMOR DETECTED" : "SECTOR SENSOR";
 
   return L.divIcon({
     className: "landslide-sector-div-icon",
@@ -738,17 +738,18 @@ export default function EmergencyMap({
     const fetchLandslides = async () => {
       if (typeof document !== "undefined" && document.hidden) return;
       try {
-        const res = await fetch("/api/landslide/active-sectors");
+        const res = await fetch("/api/landslide/active-sectors", {cache:"no-store", signal:AbortSignal.timeout(7000)});
+        if(!res.ok) throw Error();
         if (res.ok) {
           const data = await res.json();
           if (isMounted && data?.sectors && Array.isArray(data.sectors)) {
             setLandslideSectors(data.sectors);
           }
         }
-      } catch {}
+      } catch { if(isMounted)setLandslideSectors([]); }
     };
     fetchLandslides();
-    const pollInterval = setInterval(fetchLandslides, 12000);
+    const pollInterval = setInterval(fetchLandslides, 5000);
     return () => {
       isMounted = false;
       clearInterval(pollInterval);
@@ -887,14 +888,14 @@ export default function EmergencyMap({
           );
         })()}
 
-        {landslideSectors.filter(s => s.status === "CONFIRMED_LANDSLIDE" || s.status === "PENDING_QUORUM").length > 0 && (
+        {landslideSectors.filter(s => s.status === "QUORUM_REACHED" || s.status === "PENDING_QUORUM").length > 0 && (
           <button
             onClick={() => {
-              const first = landslideSectors.find(s => s.status === "CONFIRMED_LANDSLIDE") || landslideSectors.find(s => s.status === "PENDING_QUORUM")!;
+              const first = landslideSectors.find(s => s.status === "QUORUM_REACHED") || landslideSectors.find(s => s.status === "PENDING_QUORUM")!;
               setFocusTarget([first.lat, first.lng]);
             }}
             className="bg-amber-600 hover:bg-amber-500 backdrop-blur-md border border-amber-400/50 px-3 py-1.5 rounded-xl text-[11px] font-extrabold text-white shadow-xl flex items-center gap-1.5 transition cursor-pointer"
-            title="Focus camera on detected landslide sector"
+            title="Focus camera on motion reports"
           >
             <Mountain className="w-3.5 h-3.5" />
             <span>Landslide Tremor / Quorum Active • Focus Sector</span>
@@ -1111,7 +1112,7 @@ export default function EmergencyMap({
                         ● LIVE GPS FIX
                       </span>
                       <span className="text-[10px] font-mono text-white/60">
-                        {citizen.battery_pct}% Batt
+                        {citizen.battery_pct == null ? "Battery unknown" : citizen.battery_pct + "% battery"}
                       </span>
                     </div>
                     <div className="text-xs font-semibold text-white">
@@ -1177,7 +1178,7 @@ export default function EmergencyMap({
                         </div>
                         <div>
                           <span className="text-white/40">Battery State:</span>{" "}
-                          {citizen.battery_pct}% Remaining
+                          {citizen.battery_pct == null ? "Battery unknown" : citizen.battery_pct + "% remaining"}
                         </div>
                       </div>
                     </div>
@@ -1544,7 +1545,7 @@ export default function EmergencyMap({
         {/* Active Landslide Sectors (Dynamic 1/3rd Quorum Boundary Circle + Sector Marker) */}
         {showLandslideSectors &&
           landslideSectors.map((sector) => {
-            const isConfirmed = sector.status === "CONFIRMED_LANDSLIDE";
+            const isConfirmed = sector.status === "QUORUM_REACHED";
             const isPending = sector.status === "PENDING_QUORUM";
             const deviceCount = sector.reporting_count || sector.reporting_devices?.length || 0;
             const threshold = sector.quorum_threshold || 3;
@@ -1574,7 +1575,7 @@ export default function EmergencyMap({
                     <div className="p-2 space-y-2 text-white min-w-[240px] bg-[#1b2027]">
                       <div className="flex items-center justify-between border-b border-white/10 pb-1.5">
                         <span className="text-xs font-mono font-bold text-white flex items-center gap-1.5">
-                          {isConfirmed ? "🚨 LANDSLIDE QUORUM" : isPending ? "⚠️ SECTOR TREMORS" : "⛰️ MONITORED SECTOR"}
+                          {isConfirmed ? "🚨 MOTION · REVIEW" : isPending ? "⚠️ SECTOR TREMORS" : "⛰️ MONITORED SECTOR"}
                         </span>
                         <span
                           className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold uppercase ${
@@ -1597,19 +1598,19 @@ export default function EmergencyMap({
                           </strong>
                         </div>
                         <div className="flex justify-between">
-                          <span className="text-white/50">Seismic Frequency:</span>
+                          <span className="text-white/50">Frequency:</span>
                           <strong className="text-amber-400">
-                            {sector.latest_frequency_hz ? `${sector.latest_frequency_hz.toFixed(1)} Hz` : "18.5 Hz"}
+                            {sector.latest_frequency_hz ? `${sector.latest_frequency_hz.toFixed(1)} Hz` : "Unavailable"}
                           </strong>
                         </div>
                         <div className="flex justify-between">
                           <span className="text-white/50">Peak Tremor G:</span>
                           <strong className="text-amber-400">
-                            {sector.latest_tremor_g ? `${sector.latest_tremor_g.toFixed(2)} G` : "0.22 G"}
+                            {sector.latest_tremor_g ? `${sector.latest_tremor_g.toFixed(2)} G` : "Unavailable"}
                           </strong>
                         </div>
                         <div className="flex justify-between">
-                          <span className="text-white/50">Sector Centroid:</span>
+                          <span className="text-white/50">Sector anchor:</span>
                           <span className="text-white/80 text-[10px]">
                             {sector.lat.toFixed(5)}, {sector.lng.toFixed(5)}
                           </span>
@@ -1619,12 +1620,12 @@ export default function EmergencyMap({
                       {isConfirmed ? (
                         <div className="text-[10px] font-bold text-red-300 bg-red-950/60 p-2 rounded border border-red-500/40 flex items-center gap-1.5">
                           <ShieldAlert className="w-4 h-4 text-red-400 shrink-0" />
-                          <span>1/3rd Quorum Consensus Met • Evacuation Siren Dispatched to Sector Phones</span>
+                          <span>Motion threshold reached. Verify with local responders. No automatic siren.</span>
                         </div>
                       ) : (
                         <div className="text-[10px] font-medium text-amber-300 bg-amber-950/40 p-1.5 rounded border border-amber-500/30">
                           {deviceCount > 0
-                            ? `Harmonic tremors registered from ${deviceCount} phone(s). Need ${threshold} for 1/3rd quorum consensus.`
+                            ? `Motion reports from ${deviceCount} phone(s). Need ${threshold} for 1/3rd quorum consensus.`
                             : "Baseline harmonic sensors monitoring (10-50Hz)."}
                         </div>
                       )}
@@ -1705,7 +1706,7 @@ export default function EmergencyMap({
                   }`}
                 >
                   <span>⛰️ Landslide Sectors ({landslideSectors.length})</span>
-                  {landslideSectors.filter((s) => s.status === "CONFIRMED_LANDSLIDE").length > 0 && (
+                  {landslideSectors.filter((s) => s.status === "QUORUM_REACHED").length > 0 && (
                     <span className="bg-red-500 text-white text-[9px] px-1.5 py-0.5 rounded font-mono font-bold animate-pulse">SIREN</span>
                   )}
                 </button>
@@ -1713,7 +1714,7 @@ export default function EmergencyMap({
                 {showLandslideSectors && landslideSectors.length > 0 && (
                   <div className="space-y-1 pt-0.5">
                     {landslideSectors.map((s) => {
-                      const isConf = s.status === "CONFIRMED_LANDSLIDE";
+                      const isConf = s.status === "QUORUM_REACHED";
                       const isPend = s.status === "PENDING_QUORUM";
                       return (
                         <button
@@ -1729,7 +1730,7 @@ export default function EmergencyMap({
                           title={`Focus ${s.sector_name} on map`}
                         >
                           <span className="truncate font-semibold">
-                            ⛰️ {s.sector_name.split(":")[0]} ({s.status === "CONFIRMED_LANDSLIDE" ? "QUORUM" : s.status === "PENDING_QUORUM" ? "TREMOR" : "STABLE"})
+                            ⛰️ {s.sector_name.split(":")[0]} ({s.status === "QUORUM_REACHED" ? "QUORUM" : s.status === "PENDING_QUORUM" ? "TREMOR" : "STABLE"})
                           </span>
                           <span className="font-mono text-amber-300 font-bold shrink-0 text-[10px]">
                             {s.reporting_count || 0}/{s.quorum_threshold || 3}📱

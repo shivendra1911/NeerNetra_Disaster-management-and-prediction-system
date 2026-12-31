@@ -4,6 +4,15 @@ export interface GeoLocation {
   lat: number;
   lng: number;
   accuracy?: number | null;
+  timestamp: number;
+}
+
+function usable(pos:Location.LocationObject|null|undefined):pos is Location.LocationObject {
+  if(!pos || pos.mocked || !Number.isFinite(pos.timestamp))return false;
+  const age=Date.now()-pos.timestamp;
+  const {latitude:lat,longitude:lng}=pos.coords;
+  return age>=-5000 && age<=60000 && Math.abs(lat)<=90 && Math.abs(lng)<=180 &&
+    (Math.abs(lat)>=0.001||Math.abs(lng)>=0.001);
 }
 
 export const getCurrentDeviceLocation = async (): Promise<GeoLocation | null> => {
@@ -16,9 +25,10 @@ export const getCurrentDeviceLocation = async (): Promise<GeoLocation | null> =>
 
     // 1. Fast path: Instant cached fused location from Android OS (< 10ms)
     try {
-      const lastKnown = await Location.getLastKnownPositionAsync();
-      if (lastKnown?.coords?.latitude && lastKnown?.coords?.longitude) {
+      const lastKnown = await Location.getLastKnownPositionAsync({maxAge:60000,requiredAccuracy:100});
+      if (usable(lastKnown)) {
         return {
+          timestamp:lastKnown.timestamp,
           lat: lastKnown.coords.latitude,
           lng: lastKnown.coords.longitude,
           accuracy: lastKnown.coords.accuracy,
@@ -32,8 +42,9 @@ export const getCurrentDeviceLocation = async (): Promise<GeoLocation | null> =>
       new Promise<any>((resolve) => setTimeout(() => resolve(null), 4000)),
     ]);
 
-    if (location?.coords?.latitude && location?.coords?.longitude) {
+    if (usable(location)) {
       return {
+        timestamp:location.timestamp,
         lat: location.coords.latitude,
         lng: location.coords.longitude,
         accuracy: location.coords.accuracy,
@@ -53,20 +64,11 @@ export const getReadableLocationName = async (lat: number, lng: number): Promise
     if (places && places.length > 0) {
       const p = places[0];
       const locality = p.city || p.subregion || p.district || p.name || 'Local Sector';
-      const state = p.region || 'UP';
-      return `${locality}, ${state}`;
+      return [locality,p.region].filter(Boolean).join(', ');
     }
   } catch (err) {
     console.debug('[LocationService] Reverse geocode fallback:', err);
   }
 
-  // Geographic boundary heuristics for known SIH test sectors
-  if (lat >= 27.4 && lat <= 27.8 && lng >= 77.4 && lng <= 77.8) {
-    return 'Mathura (GLA University Sector), UP';
-  }
-  if (lat >= 30.3 && lat <= 30.8 && lng >= 79.3 && lng <= 79.8) {
-    return 'Chamoli (Alaknanda Basin), Uttarakhand';
-  }
-
-  return `Live Sector (${lat.toFixed(3)}°N, ${lng.toFixed(3)}°E)`;
+  return [lat.toFixed(3),lng.toFixed(3)].join(', ');
 };

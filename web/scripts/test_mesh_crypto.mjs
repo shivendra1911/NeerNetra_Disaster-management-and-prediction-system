@@ -1,16 +1,9 @@
 import assert from "assert/strict";
 import crypto from "crypto";
-import fs from "fs";
-import path from "path";
-
-// Load .env.local cleanly
-const envPath = path.resolve(process.cwd(), ".env.local");
-if (fs.existsSync(envPath)) {
-  for (const line of fs.readFileSync(envPath, "utf8").split(/\r?\n/)) {
-    const m = line.match(/^([A-Z0-9_]+)=(.*)$/);
-    if (m && !process.env[m[1]]) process.env[m[1]] = m[2].trim();
-  }
-}
+// Tests use an ephemeral command center and never load deployment secrets.
+const cc = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+process.env.COMMAND_CENTER_PRIVATE_KEY_B64 = cc.privateKey.export({type:"pkcs8",format:"der"}).toString("base64");
+process.env.COMMAND_CENTER_PUBLIC_KEY_B64 = cc.publicKey.export({type:"spki",format:"der"}).toString("base64");
 
 const meshCrypto = await import("../src/lib/meshCrypto.ts");
 const {
@@ -152,6 +145,8 @@ const claim = {
   detected_ts: nowSec,
 };
 claim.witness_sig = signMsg(witness.priv, canonicalWitnessMessage(claim));
+assert.equal(verifyDtnSignature({...victimEntry, pow: undefined}).status, "INVALID_SIG");
+assert.equal(verifyWitnessClaim({...claim, witness_pow: undefined}).ok, false);
 assert.equal(verifyWitnessClaim(claim).ok, true, "Valid double-signed witness claim must pass");
 
 assert.equal(

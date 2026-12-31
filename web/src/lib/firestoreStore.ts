@@ -363,8 +363,10 @@ export class FirestoreAlertQuery {
       if (this.mode === "insert") {
         const nowIso = new Date().toISOString();
         const created: AlertRow[] = [];
-        const writes = this.insertRows.map((raw, idx) => {
-          const id = `${Date.now().toString(36)}_${idx}_${crypto.randomBytes(4).toString("hex")}`;
+        const writes = this.insertRows.map((input, idx) => {
+          const {__receiptId,...raw}=input;
+          // A timeout after commit must replay into the same immutable event identity.
+          const id = /^sos_[a-f0-9]{64}$/.test(__receiptId) ? __receiptId : `${Date.now().toString(36)}_${idx}_${crypto.randomBytes(4).toString("hex")}`;
           const row: AlertRow = { ...raw, id, created_at: raw.created_at || nowIso };
           created.push(row);
           return {
@@ -377,7 +379,9 @@ export class FirestoreAlertQuery {
         await fsCommitWrites(creds, token, writes);
         // Write-through to shared in-memory cache so immediate GETs see writes with 0 extra reads!
         if (cache.rows.length > 0) {
-          cache.rows = [...created, ...cache.rows].slice(0, QUERY_LIMIT);
+          const ids=new Set(created.map(r=>r.id));
+          cache.rows = [...created, ...cache.rows.filter(r=>!ids.has(r.id))]
+            .sort((a,b)=>Date.parse(b.created_at)-Date.parse(a.created_at)).slice(0,QUERY_LIMIT);
         }
         return { data: created, error: null };
       }
@@ -475,7 +479,7 @@ const STATE_DOC_BACKOFF_MS = 20_000;
 export async function loadFirestoreStateDoc<T = any>(
   docId: string,
   bypassCache = false
-): Promise<{ data: T | null; error: string | null }> {
+): Promise<{ data: T | null; error: string | null; version?: string | null }> {
   const creds = getCreds();
   if (!creds) return { data: null, error: "Firestore not configured" };
   if (!global.__NEERNETRA_FS_STATE_DOCS__) {
@@ -487,16 +491,16 @@ export async function loadFirestoreStateDoc<T = any>(
   if (!bypassCache && existing && existing.fetchedAtMs > 0 && now - existing.fetchedAtMs < STATE_DOC_TTL_MS) {
     return { data: existing.payload as T, error: null };
   }
-  if (!bypassCache && existing && now < existing.backoffUntilMs) {
-    if (existing.fetchedAtMs > 0) return { data: existing.payload as T, error: null };
+  if (existing && now < existing.backoffUntilMs) {
+    if (docId !== "survival_ledger" && !bypassCache && existing.fetchedAtMs > 0) return { data: existing.payload as T, error: null };
     return { data: null, error: "Firestore quota backoff active (retrying shortly)" };
   }
-  if (existing?.inFlight) {
-    return (await existing.inFlight) as { data: T | null; error: string | null };
+  if (!bypassCache && existing?.inFlight) {
+    return (await existing.inFlight) as { data: T | null; error: string | null; version?: string | null };
   }
 
-  const slot = existing || { payload: null, fetchedAtMs: 0, backoffUntilMs: 0, inFlight: null };
-  const p = (async (): Promise<{ data: any; error: string | null }> => {
+  const slot = (!bypassCache && existing) || { payload: null, fetchedAtMs: 0, backoffUntilMs: 0, inFlight: null };
+  const p = (async (): Promise<{ data: any; error: string | null; version?: string | null }> => {
     try {
       const token = await getAccessToken(creds);
       const url = `https://firestore.googleapis.com/v1/projects/${creds.projectId}/databases/(default)/documents/${STATE_COLLECTION}/${encodeURIComponent(docId)}`;
@@ -509,28 +513,29 @@ export async function loadFirestoreStateDoc<T = any>(
         slot.payload = null;
         slot.fetchedAtMs = Date.now();
         slot.backoffUntilMs = 0;
-        map.set(docId, slot);
-        return { data: null, error: null };
+
+        return { data: null, error: null, version: null };
       }
       if (!res.ok) {
         const txt = await res.text().catch(() => "");
         if (res.status === 429) {
           slot.backoffUntilMs = Date.now() + STATE_DOC_BACKOFF_MS;
-          map.set(docId, slot);
+
         }
-        if (slot.fetchedAtMs > 0) return { data: slot.payload, error: null };
+        if (docId !== "survival_ledger" && !bypassCache && slot.fetchedAtMs > 0) return { data: slot.payload, error: null };
         return { data: null, error: `State doc read failed (${res.status}): ${txt.slice(0, 120)}` };
       }
       const doc = await res.json();
       const rawJson = doc?.fields?.json?.stringValue;
       const parsed = rawJson ? (JSON.parse(rawJson) as T) : null;
+      if (bypassCache && (!parsed || !doc.updateTime)) throw new Error("Invalid Firestore state");
       slot.payload = parsed;
       slot.fetchedAtMs = Date.now();
       slot.backoffUntilMs = 0;
-      map.set(docId, slot);
-      return { data: parsed, error: null };
+
+      return { data: parsed, error: null, version: doc.updateTime };
     } catch (err: any) {
-      if (slot.fetchedAtMs > 0) return { data: slot.payload, error: null };
+      if (docId !== "survival_ledger" && !bypassCache && slot.fetchedAtMs > 0) return { data: slot.payload, error: null };
       return { data: null, error: err?.message || "state_read_error" };
     } finally {
       slot.inFlight = null;
@@ -539,11 +544,11 @@ export async function loadFirestoreStateDoc<T = any>(
 
   slot.inFlight = p;
   map.set(docId, slot);
-  return (await p) as { data: T | null; error: string | null };
+  return (await p) as { data: T | null; error: string | null; version?: string | null };
 }
 
 /** 1-write Firestore single-document saver for compact snapshots. */
-export async function saveFirestoreStateDoc(docId: string, payload: any): Promise<{ ok: boolean; error: string | null }> {
+export async function saveFirestoreStateDoc(docId: string, payload: any, version?: string | null): Promise<{ ok: boolean; error: string | null }> {
   const creds = getCreds();
   if (!creds) return { ok: false, error: "Firestore not configured" };
   if (!global.__NEERNETRA_FS_STATE_DOCS__) {
@@ -552,7 +557,10 @@ export async function saveFirestoreStateDoc(docId: string, payload: any): Promis
   try {
     const token = await getAccessToken(creds);
     const url = `https://firestore.googleapis.com/v1/projects/${creds.projectId}/databases/(default)/documents/${STATE_COLLECTION}/${encodeURIComponent(docId)}`;
-    const res = await fetch(url, {
+    const condition = version === undefined ? "" : version === null
+      ? "?currentDocument.exists=false"
+      : "?currentDocument.updateTime=" + encodeURIComponent(version);
+    const res = await fetch(url + condition, {
       method: "PATCH",
       headers: {
         Authorization: `Bearer ${token}`,

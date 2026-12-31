@@ -535,7 +535,7 @@ def startup_services():
             print(f"[Firebase Admin] Initialization warning: {fb_err}")
     else:
         # Enable dry-run sandbox mode so test suites & offline simulation work seamlessly
-        firebase_initialized = True
+        firebase_initialized = False
         print(f"[Firebase Admin] Notice: serviceAccountKey.json not present at {FIREBASE_KEY_PATH}. Running in Sandbox/Dry-Run Simulation Mode.")
 
 def sync_to_firestore(collection_name: str, doc_id: str, data: Dict[str, Any]):
@@ -563,18 +563,20 @@ def send_firebase_fcm_alert(
     """
     clean_zone = zone_id.lower()
 
-    # If running without credentials or in dry_run mode, simulate successful dispatch
+    # Distinguish a dry run from a push accepted by the provider.
     if not os.path.exists(FIREBASE_KEY_PATH) or dry_run:
         target_tokens = [
             info["fcm_token"] for info in registered_push_tokens.values()
             if info.get("zone_id", "").lower() == clean_zone and info.get("fcm_token")
         ]
         return {
-            "status": "completed (sandbox_simulated)",
+            "status": "dry_run" if dry_run else "skipped",
+            "reason": "dry_run" if dry_run else "missing_credentials",
             "zone_id": zone_id,
-            "topic_dispatched": True,
-            "topic_message_id": f"mock_topic_{uuid.uuid4().hex[:8]}",
-            "multicast_success_count": len(target_tokens),
+            "topic_dispatched": False,
+            "topic_message_id": None,
+            "eligible_token_count": len(target_tokens),
+            "multicast_success_count": 0,
             "multicast_failure_count": 0,
             "errors": []
         }
@@ -1132,392 +1134,48 @@ def get_active_collapse_clusters():
 
 # ── Domain 5: Wayanad & Himalayan Landslide 1/3rd Sector Consensus Pipeline ──
 
+# The portal is the only writer and aggregator. Configure a distinct Next.js origin.
+def _tremor_portal(endpoint: str, body=None):
+    from urllib.request import Request, urlopen
+    from urllib.error import HTTPError
+    base = os.environ.get("NEERNETRA_PORTAL_URL", "").rstrip("/")
+    if not base.startswith(("https://", "http://localhost:", "http://127.0.0.1:")):
+        raise HTTPException(status_code=503, detail="Configure NEERNETRA_PORTAL_URL")
+    request = Request(base + "/api/landslide/" + endpoint,
+                      data=json.dumps(body).encode() if body is not None else None,
+                      headers={"Content-Type": "application/json"})
+    try:
+        with urlopen(request, timeout=7) as response:
+            return json.load(response)
+    except HTTPError as error:
+        raise HTTPException(status_code=error.code, detail="Portal rejected the request")
+    except (OSError, ValueError):
+        raise HTTPException(status_code=503, detail="Tremor portal unavailable")
+
+
 @app.post("/api/landslide/report")
-def report_landslide_event(payload: LandslideReportPayload, background_tasks: BackgroundTasks):
-    """
-    Ingests sub-surface harmonic tremor reports from edge smartphones.
-    Aggregates reports by sector within a 60-second window.
-    Strict Consensus Rule: When >= 1/3rd of total active mobiles in the sector
-    report matching tremor data, the portal confirms the disaster,
-    displays it on the rescue command map, and broadcasts an emergency directive siren
-    back to all phones in that sector.
-    """
-    if not is_valid_gps(payload.lat, payload.lng):
-        raise HTTPException(status_code=400, detail="Valid GPS coordinates (lat, lng) are required.")
-    now_ts = time.time()
-    now_iso = datetime.now(timezone.utc).isoformat()
-    sector_id = (payload.sector_id or "").strip()
+def report_landslide_event(payload: dict):
+    return _tremor_portal("report", payload)
 
-    report_entry = {
-        "id": f"lsr_{uuid.uuid4().hex[:10]}",
-        "device_uuid": payload.device_uuid,
-        "sector_id": sector_id,
-        "sector_name": payload.sector_name,
-        "lat": payload.lat,
-        "lng": payload.lng,
-        "tremor_g": payload.tremor_g,
-        "frequency_hz": payload.frequency_hz,
-        "duration_s": payload.duration_s,
-        "received_at": now_iso,
-        "timestamp_sec": now_ts,
-        "notes": payload.notes or "Sub-surface harmonic ground tremor reported"
-    }
-
-    with db_lock:
-        landslide_reports_db.append(report_entry)
-
-        # Haversine 2.5km clustering prevents grid-border splits
-        if not sector_id:
-            for sid, existing_sec in landslide_sectors_db.items():
-                if is_valid_gps(existing_sec.get("lat", 0.0), existing_sec.get("lng", 0.0)):
-                    if haversine_distance_meters(payload.lat, payload.lng, existing_sec["lat"], existing_sec["lng"]) <= 2500.0:
-                        sector_id = sid
-                        break
-        if not sector_id:
-            sector_id = f"sector_{payload.lat:.2f}_{payload.lng:.2f}".replace(".", "_").replace("-", "_")
-        report_entry["sector_id"] = sector_id
-
-        # Dynamic active node count via haversine 2.5km (no hardcoded 9!)
-        nearby_live = sum(
-            1 for v in location_history_db.values()
-            if is_valid_gps(float(v.get("lat", 0.0)), float(v.get("lng", 0.0)))
-            and haversine_distance_meters(payload.lat, payload.lng, float(v.get("lat", 0.0)), float(v.get("lng", 0.0))) <= 2500.0
-        )
-        supplied_total = int(payload.total_active_phones or payload.active_sector_nodes or 0)
-        dyn_total = max(3, nearby_live, supplied_total)
-        if sector_id not in landslide_sectors_db:
-            landslide_sectors_db[sector_id] = {
-                "sector_id": sector_id,
-                "sector_name": payload.sector_name or f"Active Sector [{payload.lat:.4f}, {payload.lng:.4f}]",
-                "lat": payload.lat,
-                "lng": payload.lng,
-                "total_active_phones": dyn_total,
-                "quorum_threshold": max(2, math.ceil(dyn_total / 3.0)),
-                "status": "MONITORING",
-                "reporting_devices": [],
-                "reports": [],
-                "first_detected_at": now_iso,
-                "last_report_at": now_iso,
-                "latest_tremor_g": payload.tremor_g,
-                "latest_frequency_hz": payload.frequency_hz,
-                "confirmed_at": None,
-            }
-
-        sec = landslide_sectors_db[sector_id]
-        if not sec.get("first_detected_at"):
-            sec["first_detected_at"] = now_iso
-        sec["last_report_at"] = now_iso
-        sec["latest_tremor_g"] = max(float(sec.get("latest_tremor_g") or 0.0), float(payload.tremor_g))
-        sec["latest_frequency_hz"] = payload.frequency_hz
-        sec["lat"] = payload.lat
-        sec["lng"] = payload.lng
-
-        # Deduplicate same device within 15-minute sliding window (900s)
-        sec["reports"] = [
-            r for r in sec["reports"]
-            if now_ts - r.get("timestamp_sec", now_ts) <= 900.0 and r.get("device_uuid") != payload.device_uuid
-        ]
-        sec["reports"].append(report_entry)
-
-        # Calculate unique reporting devices
-        unique_devices = list(set(r["device_uuid"] for r in sec["reports"]))
-        sec["reporting_devices"] = unique_devices
-
-        total_phones = max(3, len(unique_devices), dyn_total, int(sec.get("total_active_phones") or 3))
-        sec["total_active_phones"] = total_phones
-        # Strict 1/3rd Consensus Threshold: N >= max(2, ceil(total_phones / 3))
-        quorum_threshold = max(2, math.ceil(total_phones / 3.0))
-        sec["quorum_threshold"] = quorum_threshold
-        consensus_ratio = len(unique_devices) / float(total_phones)
-        sec["consensus_ratio"] = consensus_ratio
-
-        is_confirmed = len(unique_devices) >= quorum_threshold
-
-        if is_confirmed:
-            sec["status"] = "CONFIRMED_LANDSLIDE"
-            if not sec.get("confirmed_at"):
-                sec["confirmed_at"] = now_iso
-
-            # Create area-wide broadcast directive in that sector
-            broadcast_id = f"broad_landslide_{sector_id}"
-            directive = {
-                "id": broadcast_id,
-                "type": "LANDSLIDE_1_3RD_CONSENSUS",
-                "severity": "CRITICAL",
-                "title": "⛰️ LANDSLIDE CONFIRMED BY 1/3RD SECTOR CONSENSUS",
-                "message": "⛰️ LANDSLIDE CONFIRMED BY 1/3RD SECTOR CONSENSUS — EVACUATE NOW",
-                "sector_id": sector_id,
-                "sector_name": sec.get("sector_name", sector_id),
-                "lat": sec["lat"],
-                "lng": sec["lng"],
-                "consensus_count": len(unique_devices),
-                "total_active_phones": total_phones,
-                "quorum_threshold": quorum_threshold,
-                "consensus_ratio_percent": round(consensus_ratio * 100, 1),
-                "status": "ACTIVE_SIREN",
-                "created_at": now_iso
-            }
-
-            # Update or append to active broadcasts
-            existing = [b for b in active_broadcasts_db if b.get("sector_id") == sector_id and b.get("type") == "LANDSLIDE_1_3RD_CONSENSUS"]
-            if existing:
-                existing[0].update(directive)
-            else:
-                active_broadcasts_db.append(directive)
-
-            # Mirror to live SOS alerts feed
-            sos_id = f"sos_ls_{sector_id}"
-            sos_existing = [s for s in sos_events_db if s.get("id") == sos_id]
-            if not sos_existing:
-                sos_events_db.append({
-                    "id": sos_id,
-                    "device_uuid": payload.device_uuid,
-                    "lat": sec["lat"],
-                    "lng": sec["lng"],
-                    "zone_id": find_nearest_zone(sec["lat"], sec["lng"]),
-                    "status": "SOS",
-                    "sos_type": "LANDSLIDE",
-                    "is_mesh_relayed": True,
-                    "received_at": now_iso,
-                    "notes": f"⛰️ LANDSLIDE CONFIRMED: {len(unique_devices)}/{total_phones} devices (1/3rd consensus), {payload.frequency_hz}Hz tremor"
-                })
-
-            print(f"[Landslide Consensus] CONFIRMED in {sector_id}: {len(unique_devices)}/{total_phones} devices reported ({round(consensus_ratio*100, 1)}% >= 33.3%). Broadcast directive dispatched!")
-        else:
-            sec["status"] = "PENDING_QUORUM"
-            print(f"[Landslide Report] Ingested from {payload.device_uuid[:8]} in {sector_id}. Progress: {len(unique_devices)}/{quorum_threshold} devices needed for 1/3rd quorum.")
-
-    return {
-        "success": True,
-        "sector_id": sector_id,
-        "sector_name": sec.get("sector_name"),
-        "status": sec["status"],
-        "reporting_count": len(unique_devices),
-        "quorum_threshold": quorum_threshold,
-        "total_active_phones": total_phones,
-        "consensus_ratio_percent": round(consensus_ratio * 100, 1),
-        "is_confirmed": is_confirmed,
-        "directive_broadcast_active": is_confirmed
-    }
 
 @app.get("/api/landslide/active-sectors")
 def get_active_landslide_sectors():
-    """
-    Supplies active Landslide monitoring sectors, tremor metrics, and 1/3rd consensus quorum state.
-    """
-    sectors_list = []
+    return _tremor_portal("active-sectors")
 
-    with db_lock:
-        now_ts = time.time()
-        for sec in landslide_sectors_db.values():
-            # Consistent 15-minute (900s) sliding window aligned with Next.js API
-            sec["reports"] = [r for r in sec.get("reports", []) if now_ts - r.get("timestamp_sec", now_ts) <= 900.0]
-            sec["reporting_devices"] = list(set(r["device_uuid"] for r in sec["reports"]))
-            total_phones = max(3, len(sec["reporting_devices"]), int(sec.get("total_active_phones") or 3))
-            thresh = max(2, math.ceil(total_phones / 3.0))
-            sec["total_active_phones"] = total_phones
-            sec["quorum_threshold"] = thresh
-            
-            if len(sec["reporting_devices"]) >= thresh:
-                sec["status"] = "CONFIRMED_LANDSLIDE"
-            elif len(sec["reporting_devices"]) > 0:
-                sec["status"] = "PENDING_QUORUM"
-            else:
-                sec["status"] = "MONITORING"
 
-            item = dict(sec)
-            item["reporting_count"] = len(sec["reporting_devices"])
-            item["consensus_ratio_percent"] = round((item["reporting_count"] / float(total_phones)) * 100, 1)
-            
-            # Check if active broadcast exists
-            active_b = [b for b in active_broadcasts_db if b.get("sector_id") == sec["sector_id"] and b.get("status") == "ACTIVE_SIREN"]
-            item["has_active_directive"] = len(active_b) > 0
-            item["directive"] = active_b[0] if active_b else None
+def _optional_motion_feed():
+    try:
+        return get_active_landslide_sectors().get("sectors", [])
+    except HTTPException:
+        return None
 
-            sectors_list.append(item)
-
-    sectors_list.sort(key=lambda s: (s["status"] == "CONFIRMED_LANDSLIDE", s["reporting_count"]), reverse=True)
-
-    return {
-        "total_monitored_sectors": len(sectors_list),
-        "confirmed_landslides_count": len([s for s in sectors_list if s["status"] == "CONFIRMED_LANDSLIDE"]),
-        "sectors": sectors_list
-    }
-
-@app.post("/api/landslide/broadcast-directive")
-def broadcast_landslide_directive(payload: LandslideDirectivePayload):
-    """
-    Web portal command to manually broadcast the Area-Wide Evacuation Siren & Directive
-    to all mobile devices in the specified sector.
-    """
-    now_iso = datetime.now(timezone.utc).isoformat()
-    sector_id = payload.sector_id or "sector_wayanad_04"
-
-    with db_lock:
-        sec = landslide_sectors_db.get(sector_id)
-        if not sec:
-            raise HTTPException(status_code=404, detail="Sector not found")
-
-        sec["status"] = "CONFIRMED_LANDSLIDE"
-        sec["confirmed_at"] = now_iso
-
-        broadcast_id = f"broad_landslide_{sector_id}"
-        directive = {
-            "id": broadcast_id,
-            "type": "LANDSLIDE_1_3RD_CONSENSUS",
-            "severity": "CRITICAL",
-            "title": "⛰️ LANDSLIDE CONFIRMED BY 1/3RD SECTOR CONSENSUS",
-            "message": payload.message or "⛰️ LANDSLIDE CONFIRMED BY 1/3RD SECTOR CONSENSUS — EVACUATE NOW",
-            "sector_id": sector_id,
-            "sector_name": sec.get("sector_name", sector_id),
-            "lat": sec["lat"],
-            "lng": sec["lng"],
-            "consensus_count": len(sec.get("reporting_devices", [])),
-            "total_active_phones": sec.get("total_active_phones", 9),
-            "quorum_threshold": sec.get("quorum_threshold", 3),
-            "status": "ACTIVE_SIREN",
-            "authorized_by": payload.authorized_by,
-            "created_at": now_iso
-        }
-
-        existing = [b for b in active_broadcasts_db if b.get("sector_id") == sector_id and b.get("type") == "LANDSLIDE_1_3RD_CONSENSUS"]
-        if existing:
-            existing[0].update(directive)
-        else:
-            active_broadcasts_db.append(directive)
-
-    return {
-        "success": True,
-        "message": f"Area-wide emergency directive broadcast dispatched to sector {sector_id}",
-        "directive": directive
-    }
-
-@app.post("/api/landslide/cancel")
-def cancel_landslide_sector(payload: LandslideCancelPayload):
-    """
-    Disarms a landslide sector alarm or removes a single user's tremor report and re-checks 1/3rd quorum.
-    """
-    sector_id = (payload.sector_id or "").strip()
-    dev_id = (payload.device_uuid or "").strip()
-    affected = []
-    with db_lock:
-        if payload.reset:
-            affected = list(landslide_sectors_db.keys())
-            landslide_sectors_db.clear()
-            for b in active_broadcasts_db:
-                if b.get("type") == "LANDSLIDE_1_3RD_CONSENSUS":
-                    b["status"] = "SILENCED"
-        else:
-            for sid, sec in list(landslide_sectors_db.items()):
-                match_sec = sector_id and sid == sector_id
-                match_dev = dev_id and dev_id in sec.get("reporting_devices", [])
-                if not match_sec and not match_dev:
-                    continue
-                if payload.cancel_sector or (match_sec and not dev_id):
-                    sec["status"] = "MONITORING"
-                    sec["reports"] = []
-                    sec["reporting_devices"] = []
-                    sec["confirmed_at"] = None
-                else:
-                    sec["reports"] = [r for r in sec.get("reports", []) if r.get("device_uuid") != dev_id]
-                    sec["reporting_devices"] = list(set(r["device_uuid"] for r in sec["reports"]))
-                    thr = max(2, math.ceil(max(3, int(sec.get("total_active_phones") or 3)) / 3.0))
-                    if len(sec["reporting_devices"]) == 0:
-                        sec["status"] = "MONITORING"
-                        sec["confirmed_at"] = None
-                    elif len(sec["reporting_devices"]) < thr:
-                        sec["status"] = "PENDING_QUORUM"
-                        sec["confirmed_at"] = None
-                affected.append(sid)
-                if sec["status"] != "CONFIRMED_LANDSLIDE":
-                    for b in active_broadcasts_db:
-                        if b.get("sector_id") == sid and b.get("type") == "LANDSLIDE_1_3RD_CONSENSUS":
-                            b["status"] = "SILENCED"
-
-    return {
-        "success": True,
-        "sector_id": sector_id or "ALL",
-        "affected_sectors": affected,
-        "message": "Landslide alert cancelled cleanly"
-    }
 
 @app.post("/api/landslide/simulate-quorum")
-def simulate_landslide_quorum(payload: LandslideDirectivePayload):
-    """
-    Simulation Hook: Ingests 3 distinct peer reports into the sector to reach 1/3rd quorum
-    and triggers the area-wide evacuation broadcast directive.
-    """
-    sector_id = (payload.sector_id or "").strip()
-    if not sector_id:
-        raise HTTPException(status_code=400, detail="sector_id is required.")
+@app.post("/api/landslide/broadcast-directive")
+@app.post("/api/landslide/cancel")
+def disabled_tremor_actions():
+    raise HTTPException(status_code=410, detail="Motion reports expire automatically")
 
-    with db_lock:
-        if sector_id not in landslide_sectors_db:
-            raise HTTPException(status_code=404, detail="Sector not found; send a tremor report with valid GPS first.")
-
-        sec = landslide_sectors_db[sector_id]
-        total_phones = max(3, int(sec.get("total_active_phones") or 3))
-        thr = max(2, math.ceil(total_phones / 3.0))
-        simulated_peers = [
-            {"device_uuid": f"sim_peer_{i}_{sector_id[-4:]}", "tremor_g": 0.18 + i * 0.02, "frequency_hz": 18.1 + i * 0.2}
-            for i in range(1, thr + 1)
-        ]
-        sec["reports"] = []
-        for p in simulated_peers:
-            sec["reports"].append({
-                "id": f"lsr_{uuid.uuid4().hex[:8]}",
-                "device_uuid": p["device_uuid"],
-                "sector_id": sector_id,
-                "sector_name": sec.get("sector_name"),
-                "lat": sec["lat"],
-                "lng": sec["lng"],
-                "tremor_g": p["tremor_g"],
-                "frequency_hz": p["frequency_hz"],
-                "duration_s": 32.0,
-                "received_at": now_iso,
-                "timestamp_sec": now_ts,
-                "notes": "Simulated sub-surface harmonic tremor"
-            })
-        sec["reporting_devices"] = [p["device_uuid"] for p in simulated_peers]
-        sec["quorum_threshold"] = thr
-        sec["status"] = "CONFIRMED_LANDSLIDE"
-        sec["confirmed_at"] = now_iso
-        sec["latest_tremor_g"] = simulated_peers[-1]["tremor_g"]
-        sec["latest_frequency_hz"] = simulated_peers[-1]["frequency_hz"]
-
-        broadcast_id = f"broad_landslide_{sector_id}"
-        directive = {
-            "id": broadcast_id,
-            "type": "LANDSLIDE_1_3RD_CONSENSUS",
-            "severity": "CRITICAL",
-            "title": "LANDSLIDE CONFIRMED BY 1/3RD SECTOR CONSENSUS",
-            "message": payload.message or "LANDSLIDE CONFIRMED BY 1/3RD SECTOR CONSENSUS — EVACUATE NOW",
-            "sector_id": sector_id,
-            "sector_name": sec.get("sector_name", sector_id),
-            "lat": sec["lat"],
-            "lng": sec["lng"],
-            "consensus_count": thr,
-            "total_active_phones": total_phones,
-            "quorum_threshold": thr,
-            "consensus_ratio_percent": round((thr / float(total_phones)) * 100.0, 1),
-            "status": "ACTIVE_SIREN",
-            "authorized_by": payload.authorized_by,
-            "created_at": now_iso
-        }
-        existing = [b for b in active_broadcasts_db if b.get("sector_id") == sector_id and b.get("type") == "LANDSLIDE_1_3RD_CONSENSUS"]
-        if existing:
-            existing[0].update(directive)
-        else:
-            active_broadcasts_db.append(directive)
-
-    return {
-        "success": True,
-        "sector_id": sector_id,
-        "status": "CONFIRMED_LANDSLIDE",
-        "simulated_peers_count": len(simulated_peers),
-        "message": "Simulated 1/3rd sector quorum confirmed and directive broadcast dispatched",
-        "directive": directive
-    }
 
 @app.post("/api/rescue/dispatch")
 def dispatch_rescue_squad(payload: RescueDispatchPayload, background_tasks: BackgroundTasks):
@@ -2080,7 +1738,7 @@ def get_dashboard_overview(zone_id: str = "chamoli_01"):
         "live_devices": enriched_devices,
         "clusters": clusters_res.get("clusters", []),
         "collapse_clusters": get_active_collapse_clusters().get("clusters", []),
-        "landslide_sectors": get_active_landslide_sectors().get("sectors", []),
+        "landslide_sectors": _optional_motion_feed(),
         "dispatches": dispatched_rescues_db[::-1],
         "active_broadcasts": active_broadcasts_db[::-1],
         "shelters": [s for s in REGIONAL_SHELTERS_DB if s["zone_id"] == zone_key] or REGIONAL_SHELTERS_DB[:2]

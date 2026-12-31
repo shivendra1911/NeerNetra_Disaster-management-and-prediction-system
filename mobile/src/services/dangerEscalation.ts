@@ -58,17 +58,7 @@ export const startRedZoneDangerTimer = async (
   // Trigger audio cue when Red Zone check activates
   triggerEmergencyVoiceAudio();
 
-  // Start touch-free motion & gyroscope monitoring
-  motionSafetyDetector.startMonitoring({
-    onMotionConfirmed: async () => {
-      console.log('[DangerEscalation] Gyro/Motion sensor detected lift gesture — confirming SAFE.');
-      await markUserAsSafeConfirmed(deviceUuid);
-      if (onMotionSafeConfirmed) {
-        onMotionSafeConfirmed();
-      }
-    },
-  });
-
+  // Moving a phone is not a safety check-in. Only explicit user actions can confirm SAFE.
   let startTime = Date.now();
   await AsyncStorage.setItem(DANGER_TIMER_KEY, startTime.toString());
 
@@ -87,7 +77,7 @@ export const startRedZoneDangerTimer = async (
       console.warn('[DangerEscalation] Unresponsive timeout elapsed — escalating to SOS.');
 
       const lastLoc = await getLastKnownLocation();
-      if (!lastLoc || (Math.abs(lastLoc.lat) < 0.001 && Math.abs(lastLoc.lng) < 0.001)) {
+      if (!lastLoc || !(Math.abs(Date.now()-Date.parse(lastLoc.last_synced_at))<120000) || (Math.abs(lastLoc.lat) < 0.001 && Math.abs(lastLoc.lng) < 0.001)) {
         console.warn('[DangerEscalation] Skipping auto-SOS post: no real GPS fix yet.');
         if (onAutoEscalate) onAutoEscalate();
         return;

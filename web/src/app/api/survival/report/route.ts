@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import crypto from "crypto";
+import { acceptVerifiedKeys } from "@/lib/devicePins";
+import { isFirestoreConfigured } from "@/lib/firestoreStore";
 import {
   canonicalDtnMessage,
   canonicalWitnessMessage,
@@ -130,7 +132,13 @@ export async function POST(req: NextRequest) {
   const isPortalSimulate = body.simulate === true && !body.victim_entry;
   let claimsToProcess: Array<{ claim: WitnessClaimInput; simulated: boolean; victimName?: string }> = [];
 
+  if (!isPortalSimulate && (body.simulated || /^sim_silent_/i.test(String(body.victim_entry?.id || "")))) {
+    return NextResponse.json({ error: "Local drills only" }, { status: 400, headers: corsHeaders });
+  }
   if (isPortalSimulate) {
+    if (process.env.NODE_ENV !== "development" || isFirestoreConfigured()) {
+      return NextResponse.json({ error: "Local drills only" }, { status: 403, headers: corsHeaders });
+    }
     const lat = Number(body.lat);
     const lng = Number(body.lng);
     if (!isValidGps(lat, lng)) {
@@ -149,13 +157,14 @@ export async function POST(req: NextRequest) {
     claimsToProcess = [
       {
         claim: body as WitnessClaimInput,
-        simulated: Boolean(body.simulated),
+        simulated: false,
         victimName: body.victim_entry?.nm ? String(body.victim_entry.nm) : undefined,
       },
     ];
   }
 
-  const ledger = await loadSurvivalLedger(true);
+  const ledger = await loadSurvivalLedger(true).catch(() => null);
+  if (!ledger) return NextResponse.json({ success: false, error: "Ledger unavailable or changed, retry." }, { status: 503, headers: corsHeaders });
   const nowMs = Date.now();
   const accepted: PersistedSilentVictim[] = [];
   let lastReject: { status: number; reason: string; victim_sig_status?: string; witness_sig_status?: string } | null = null;
@@ -190,7 +199,7 @@ export async function POST(req: NextRequest) {
     };
 
     // 2. Strict double-signature verification (victim ECDSA + witness ECDSA + TOFU + PoW)
-    const ver = verifyWitnessClaim(claimForVerify);
+    const ver = verifyWitnessClaim(claimForVerify, false);
     if (!ver.ok) {
       lastReject = {
         status: 403,
@@ -212,15 +221,32 @@ export async function POST(req: NextRequest) {
     const detectedMs =
       (Number(claimForVerify.detected_ts) > 10_000_000_000
         ? Number(claimForVerify.detected_ts)
-        : Number(claimForVerify.detected_ts) * 1000) || nowMs;
-    if (nowMs - detectedMs > MAX_AGE_MS) {
+        : Number(claimForVerify.detected_ts) * 1000);
+    if (!Number.isSafeInteger(detectedMs) || detectedMs > nowMs + 120_000 || detectedMs <= ledger.reset_all_ms ||
+        nowMs - detectedMs > MAX_AGE_MS) {
       lastReject = { status: 400, reason: "expired_claim" };
       continue;
     }
 
     const vTsMs =
-      (Number(vRaw.ts) > 10_000_000_000 ? Number(vRaw.ts) : Number(vRaw.ts) * 1000) || detectedMs;
+      (Number(vRaw.ts) > 10_000_000_000 ? Number(vRaw.ts) : Number(vRaw.ts) * 1000);
+    if (!Number.isSafeInteger(vTsMs) || vTsMs > detectedMs + 120_000 || nowMs - vTsMs > MAX_AGE_MS) {
+      lastReject = { status: 400, reason: "invalid_victim_time" };
+      continue;
+    }
     const victimId = String(vRaw.id).trim();
+    if (!victimId || Object.hasOwn(Object.prototype, victimId)) {
+      lastReject = { status: 400, reason: "invalid_id" };
+      continue;
+    }
+    if (!item.simulated) {
+      const pins = await acceptVerifiedKeys([[victimId, vRaw.pub], [rawClaim.witness_id, rawClaim.witness_pub!]]);
+      if (pins === "retry") return NextResponse.json({ success: false, error: "Ledger unavailable or changed, retry." }, { status: 503, headers: corsHeaders });
+      if (pins !== "ok") {
+        lastReject = { status: 403, reason: "device_key_mismatch" };
+        continue;
+      }
+    }
     const lastBat = Math.max(0, Math.min(100, Math.round(Number(claimForVerify.last_bat ?? vRaw.bat ?? 80))));
     const lastRssi = Number.isFinite(Number(claimForVerify.last_rssi_dbm)) ? Number(claimForVerify.last_rssi_dbm) : -70;
     const rssiSlope = Number.isFinite(Number(claimForVerify.rssi_slope)) ? Number(claimForVerify.rssi_slope) : 0;
@@ -231,12 +257,17 @@ export async function POST(req: NextRequest) {
       cause = "BATTERY_DEAD";
     } else if (rssiSlope <= -1.5 && lastRssi <= -88) {
       cause = "LEFT_RANGE";
-    } else if (claimForVerify.cause === "SILENT_CLUSTER") {
-      cause = "SILENT_CLUSTER";
     }
 
-    const shock = Boolean(claimForVerify.shock_corroborated) && (cause === "SUSPECT_SILENT" || cause === "SILENT_CLUSTER");
-    const existing = ledger.victims[victimId];
+    const shock = Boolean(claimForVerify.shock_corroborated) && cause === "SUSPECT_SILENT";
+    const previous = ledger.victims[victimId];
+    if (previous && (detectedMs < previous.detected_ms || vTsMs < previous.victim_last_seen_ms ||
+        detectedMs <= (previous.resolved_at_ms || 0) || vTsMs <= (previous.resolved_at_ms || 0) ||
+        (previous.victim_seq === Number(vRaw.seq) && previous.witnesses.includes(rawClaim.witness_id.trim())))) {
+      return NextResponse.json({ success: true, accepted_count: 0, duplicate: true }, { headers: corsHeaders });
+    }
+    const existing = previous && !previous.resolved_at_ms && (previous.resolution === "DISPATCHED" || detectedMs - previous.detected_ms <= CLUSTER_WINDOW_MS)
+      ? previous : undefined;
     const witnesses = new Set<string>(existing?.witnesses || []);
     witnesses.add(String(claimForVerify.witness_id).trim());
 
@@ -273,7 +304,8 @@ export async function POST(req: NextRequest) {
       witnesses: Array.from(witnesses),
       cluster_id: existing?.cluster_id,
       triage_score: 0,
-      resolution: "ACTIVE",
+      resolution: previous?.resolution === "DISPATCHED" ? "DISPATCHED" : "ACTIVE",
+      resolved_by: previous?.resolution === "DISPATCHED" ? previous.resolved_by : undefined,
       simulated: item.simulated || Boolean(existing?.simulated),
     };
 
@@ -323,7 +355,7 @@ export async function POST(req: NextRequest) {
   for (const v of healthyActive) {
     const group = healthyActive.filter(
       (o) =>
-        Math.abs(v.detected_ms - o.detected_ms) <= CLUSTER_WINDOW_MS &&
+        v.simulated === o.simulated && Math.abs(v.detected_ms - o.detected_ms) <= CLUSTER_WINDOW_MS &&
         haversineMeters(v.lat, v.lng, o.lat, o.lng) <= CLUSTER_RADIUS_M
     );
     if (group.length >= clusterThreshold) {
@@ -350,6 +382,7 @@ export async function POST(req: NextRequest) {
   }
 
   const persistedOk = await saveSurvivalLedger(ledger);
+  if (!persistedOk) return NextResponse.json({ success: false, error: "Ledger unavailable or changed, retry." }, { status: 503, headers: corsHeaders });
   return NextResponse.json(
     {
       success: true,

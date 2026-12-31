@@ -115,41 +115,30 @@ export async function saveCollapseState(state: PersistedCollapseState): Promise<
   return res.ok;
 }
 
-export async function loadLandslideState(bypassCache = false): Promise<PersistedLandslideState> {
-  if (!global.__NEERNETRA_LANDSLIDE_DOC__) {
-    global.__NEERNETRA_LANDSLIDE_DOC__ = emptyLandslideState();
-  }
-  if (!isFirestoreConfigured()) {
-    return global.__NEERNETRA_LANDSLIDE_DOC__;
-  }
-  const { data } = await loadFirestoreStateDoc<PersistedLandslideState>(LANDSLIDE_DOC_ID, bypassCache);
-  if (data && Array.isArray(data.reports)) {
-    const merged: PersistedLandslideState = {
-      reports: data.reports.slice(-250),
-      reset_by_sector: data.reset_by_sector || {},
-      resolved_devices: data.resolved_devices || {},
-      reset_all_ms: Number(data.reset_all_ms) || 0,
-    };
-    global.__NEERNETRA_LANDSLIDE_DOC__ = merged;
-    return merged;
-  }
-  return global.__NEERNETRA_LANDSLIDE_DOC__;
-}
 
-export async function saveLandslideState(state: PersistedLandslideState): Promise<boolean> {
-  const cutoff = Date.now() - 45 * 60_000;
-  const pruned: PersistedLandslideState = {
-    reports: (state.reports || []).filter((r) => r.row_ms >= cutoff).slice(-250),
-    reset_by_sector: Object.fromEntries(
-      Object.entries(state.reset_by_sector || {}).filter(([, ms]) => ms >= cutoff)
-    ),
-    resolved_devices: Object.fromEntries(
-      Object.entries(state.resolved_devices || {}).filter(([, ms]) => ms >= cutoff)
-    ),
-    reset_all_ms: Number(state.reset_all_ms) || 0,
-  };
-  global.__NEERNETRA_LANDSLIDE_DOC__ = pruned;
-  if (!isFirestoreConfigured()) return true;
-  const res = await saveFirestoreStateDoc(LANDSLIDE_DOC_ID, pruned);
-  return res.ok;
+const versions = new WeakMap<PersistedLandslideState,string|null>();
+const bases = new WeakMap<PersistedLandslideState,PersistedLandslideState>();
+
+export async function loadLandslideState():Promise<PersistedLandslideState>{
+  if(!isFirestoreConfigured()){
+    if(process.env.VERCEL==='1'||process.env.NODE_ENV==='production')throw Error('Firestore not configured');
+    const base=global.__NEERNETRA_LANDSLIDE_DOC__??=emptyLandslideState();
+    const state=structuredClone(base);
+    bases.set(state,base);
+    return state;
+  }
+  const {data,error,version}=await loadFirestoreStateDoc<PersistedLandslideState>(LANDSLIDE_DOC_ID,true);
+  if(error||(data&&!Array.isArray(data.reports)))throw Error('Tremor storage unavailable');
+  const state=structuredClone({...emptyLandslideState(),...data});
+  if(version!==undefined)versions.set(state,version);
+  return state;
+}
+export async function saveLandslideState(state:PersistedLandslideState):Promise<boolean>{
+  if(!isFirestoreConfigured()){
+    if(!bases.has(state)||bases.get(state)!==global.__NEERNETRA_LANDSLIDE_DOC__)return false;
+    global.__NEERNETRA_LANDSLIDE_DOC__=structuredClone(state);
+    return true;
+  }
+  if(!versions.has(state)||Buffer.byteLength(JSON.stringify(state))>900000)return false;
+  return (await saveFirestoreStateDoc(LANDSLIDE_DOC_ID,state,versions.get(state))).ok;
 }

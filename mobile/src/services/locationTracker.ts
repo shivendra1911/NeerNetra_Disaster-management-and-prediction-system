@@ -35,16 +35,18 @@ export const syncCurrentLocationToBackend = async (deviceUuid: string, zoneId: s
     let lng: number | null = null;
     let altitude: number | null = null;
     let accuracy: number | null = null;
+    let fixTime = 0;
 
     const { status } = await Location.requestForegroundPermissionsAsync();
     if (status === 'granted') {
       try {
-        const lastKnown = await Location.getLastKnownPositionAsync();
-        if (lastKnown?.coords && (Math.abs(lastKnown.coords.latitude) > 0.001 || Math.abs(lastKnown.coords.longitude) > 0.001)) {
+        const lastKnown = await Location.getLastKnownPositionAsync({maxAge:60000,requiredAccuracy:100});
+        if (lastKnown?.coords && !lastKnown.mocked && Math.abs(Date.now()-lastKnown.timestamp)<90000 && (Math.abs(lastKnown.coords.latitude) > 0.001 || Math.abs(lastKnown.coords.longitude) > 0.001)) {
           lat = lastKnown.coords.latitude;
           lng = lastKnown.coords.longitude;
           altitude = lastKnown.coords.altitude;
           accuracy = lastKnown.coords.accuracy;
+          fixTime = lastKnown.timestamp;
         }
       } catch {}
       try {
@@ -53,22 +55,24 @@ export const syncCurrentLocationToBackend = async (deviceUuid: string, zoneId: s
         });
         const timeoutPromise = new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000));
         const currentPos: any = await Promise.race([freshPromise, timeoutPromise]);
-        if (currentPos?.coords && (Math.abs(currentPos.coords.latitude) > 0.001 || Math.abs(currentPos.coords.longitude) > 0.001)) {
+        if (currentPos?.coords && !currentPos.mocked && Math.abs(Date.now()-currentPos.timestamp)<90000 && (Math.abs(currentPos.coords.latitude) > 0.001 || Math.abs(currentPos.coords.longitude) > 0.001)) {
           lat = currentPos.coords.latitude;
           lng = currentPos.coords.longitude;
           altitude = currentPos.coords.altitude;
           accuracy = currentPos.coords.accuracy;
+          fixTime = currentPos.timestamp;
         }
       } catch {}
     }
 
     if (lat === null || lng === null) {
       const cached = await getLastKnownLocation();
-      if (cached && (Math.abs(cached.lat) > 0.001 || Math.abs(cached.lng) > 0.001)) {
+      if (cached && Math.abs(Date.now()-Date.parse(cached.last_synced_at))<60000 && (Math.abs(cached.lat) > 0.001 || Math.abs(cached.lng) > 0.001)) {
         lat = cached.lat;
         lng = cached.lng;
         altitude = cached.altitude ?? null;
         accuracy = cached.accuracy ?? null;
+        fixTime=Date.parse(cached.last_synced_at);
       } else {
         console.warn('[LocationTracker] No valid GPS fix yet; skipping sync rather than sending fake coordinates.');
         return false;
@@ -83,14 +87,14 @@ export const syncCurrentLocationToBackend = async (deviceUuid: string, zoneId: s
       lng,
       altitude,
       accuracy,
-      battery_level: 88,
-      last_synced_at: new Date().toISOString(),
+      battery_level: null,
+      last_synced_at: new Date(fixTime).toISOString(),
       zone_id: zoneId,
     };
 
     // Save locally as last known location + keep native 24/7 DTN & quorum engine GPS fresh!
     await saveLastKnownLocation(payload);
-    setNativeLocalLocation(lat, lng).catch(() => {});
+    setNativeLocalLocation(lat, lng, accuracy ?? 999, fixTime).catch(() => {});
 
     // Parallel push to Supabase Cloud and local/cloud web endpoints
     const SUPABASE_REST_URL = 'https://nratutjgjodkbysxyxem.supabase.co/rest/v1';
@@ -125,7 +129,7 @@ export const syncCurrentLocationToBackend = async (deviceUuid: string, zoneId: s
                 lng,
                 sos_type: 'CHECKIN',
                 status: 'LOCATION_TRACKING',
-                battery_level: payload.battery_level || 88,
+                battery_level: payload.battery_level ?? null,
                 notes: `${phoneModel} | Periodic live GPS location check-in`,
               },
             ]),
@@ -204,17 +208,19 @@ export const start5SecDisasterLocationStream = (deviceUuid: string) => {
       let lng: number | null = null;
       let altitude: number | null = null;
       let accuracy: number | null = null;
+    let fixTime = 0;
       let speed: number | null = null;
 
       const { status } = await Location.requestForegroundPermissionsAsync();
       if (status === 'granted') {
         try {
-          const lastLoc = await Location.getLastKnownPositionAsync();
-          if (lastLoc?.coords && (Math.abs(lastLoc.coords.latitude) > 0.001 || Math.abs(lastLoc.coords.longitude) > 0.001)) {
+          const lastLoc = await Location.getLastKnownPositionAsync({maxAge:60000,requiredAccuracy:100});
+          if (lastLoc?.coords && !lastLoc.mocked && Math.abs(Date.now()-lastLoc.timestamp)<90000 && (Math.abs(lastLoc.coords.latitude) > 0.001 || Math.abs(lastLoc.coords.longitude) > 0.001)) {
             lat = lastLoc.coords.latitude;
             lng = lastLoc.coords.longitude;
             altitude = lastLoc.coords.altitude;
             accuracy = lastLoc.coords.accuracy;
+          fixTime = lastLoc.timestamp;
             speed = lastLoc.coords.speed;
           }
         } catch {}
@@ -225,11 +231,12 @@ export const start5SecDisasterLocationStream = (deviceUuid: string) => {
           });
           const timeoutPromise = new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500));
           const fresh: any = await Promise.race([freshPromise, timeoutPromise]);
-          if (fresh?.coords && (Math.abs(fresh.coords.latitude) > 0.001 || Math.abs(fresh.coords.longitude) > 0.001)) {
+          if (fresh?.coords && !fresh.mocked && Math.abs(Date.now()-fresh.timestamp)<90000 && (Math.abs(fresh.coords.latitude) > 0.001 || Math.abs(fresh.coords.longitude) > 0.001)) {
             lat = fresh.coords.latitude;
             lng = fresh.coords.longitude;
             altitude = fresh.coords.altitude;
             accuracy = fresh.coords.accuracy;
+          fixTime = fresh.timestamp;
             speed = fresh.coords.speed;
           }
         } catch {}
@@ -237,11 +244,12 @@ export const start5SecDisasterLocationStream = (deviceUuid: string) => {
 
       if (lat === null || lng === null) {
         const cached = await getLastKnownLocation();
-        if (cached && (Math.abs(cached.lat) > 0.001 || Math.abs(cached.lng) > 0.001)) {
+        if (cached && Math.abs(Date.now()-Date.parse(cached.last_synced_at))<60000 && (Math.abs(cached.lat) > 0.001 || Math.abs(cached.lng) > 0.001)) {
           lat = cached.lat;
           lng = cached.lng;
           altitude = cached.altitude ?? null;
           accuracy = cached.accuracy ?? null;
+        fixTime=Date.parse(cached.last_synced_at);
         } else {
           return;
         }
@@ -259,7 +267,7 @@ export const start5SecDisasterLocationStream = (deviceUuid: string) => {
         phone_model: phoneModel,
         status: 'SOS_STREAM',
         sos_type: 'LOCATION_TRACKING',
-        timestamp: new Date().toISOString(),
+        timestamp: new Date(fixTime).toISOString(),
       });
       console.log('[LocationTracker] 📍 5s Breadcrumb sent:', lat, lng, 'Accuracy:', accuracy);
     } catch (err) {

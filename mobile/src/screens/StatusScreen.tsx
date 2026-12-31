@@ -44,11 +44,6 @@ interface StatusScreenProps {
   onRefresh?: () => void;
   onNavigate?: (tab: 'map' | 'mesh' | 'directives', targetCoords?: { lat: number; lng: number }) => void;
   onConfirmSafe?: () => void;
-  onSimulateCollapse?: () => void;
-  onSimulateQuorumCollapse?: () => void;
-  onSimulateLandslide?: () => void;
-  onSimulateStormDrop?: () => void;
-  onToggleLowPowerBeacon?: () => void;
   isLowPowerBeaconActive?: boolean;
   quorumCount?: number;
   stormAlertActive?: boolean;
@@ -66,11 +61,6 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
   onRefresh,
   onNavigate,
   onConfirmSafe,
-  onSimulateCollapse,
-  onSimulateQuorumCollapse,
-  onSimulateLandslide,
-  onSimulateStormDrop,
-  onToggleLowPowerBeacon,
   isLowPowerBeaconActive = false,
   quorumCount = 0,
   stormAlertActive = false,
@@ -86,9 +76,9 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
 
   const deviceId = Constants.installationId || 'dev_unknown';
 
-  const prob = prediction ? prediction.flood_probability_percent : 5.0;
+  const prob = prediction ? prediction.flood_probability_percent : 0;
   const alertColor = prediction ? prediction.alert_color : 'SAFE';
-  const zoneName = prediction?.zone_name || 'Bharthia, Uttar Pradesh';
+  const zoneName = prediction?.zone_name || 'Awaiting a current local report';
 
   const markAsSafe = async () => {
     setSafetyStatus('SAFE');
@@ -101,18 +91,15 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
 
     try {
       Vibration.vibrate([0, 80, 50, 80]);
-      Speech.speak('Safety verified. You are confirmed safe on the Civil Defense Command Dashboard.');
+      Speech.speak('You marked yourself safe.');
     } catch {}
 
     if (onConfirmSafe) {
       onConfirmSafe();
     }
 
-    await updateSafetyStatus(deviceId, 'SAFE');
-    Alert.alert(
-      '✔ Status Verified Safe',
-      `Your well-being has been logged as SAFE at ${nowTime} on the national rescue command dashboard.`
-    );
+    const logged=await updateSafetyStatus(deviceId,'SAFE');
+    Alert.alert('Marked safe',logged?'Server acknowledged the update.':'Saved on this phone. Portal delivery is unconfirmed.');
   };
 
   const handleDistressPress = (type: SOSType) => {
@@ -124,7 +111,7 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
     }
     Alert.alert(
       'Distress Broadcast Sent',
-      `Emergency beacon: ${type}. Live GPS coordinates and telemetry transmitted to rescue teams.`
+      `Emergency beacon: ${type}. Delivery to rescue teams is unconfirmed.`
     );
   };
 
@@ -133,7 +120,7 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
       Notifications.scheduleNotificationAsync({
         content: {
           title: '🚨 Emergency: Are you safe?',
-          body: 'You are in a RED Hazard Zone. Please open the app and confirm your safety, or rescue teams will be dispatched.',
+          body: 'You are in a RED Hazard Zone. Please open the app and confirm your safety, when possible.',
           sound: true,
         },
         trigger: null,
@@ -143,7 +130,7 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
         if (safetyStatus === 'UNKNOWN') {
           setSafetyStatus('DANGER');
           updateSafetyStatus(deviceId, 'DANGER');
-          Alert.alert('Auto-Danger Triggered', 'No confirmation received. Rescue teams have been dispatched.');
+          Alert.alert('Auto-Danger Triggered', 'No check-in received. Rescue dispatch is unconfirmed.');
         }
       }, 60000);
     }
@@ -180,7 +167,7 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
       ? 'CRITICAL FLOOD RISK'
       : alertColor === 'ORANGE'
       ? 'ELEVATED RISK ZONE'
-      : 'LOW RISK — SAFE ZONE';
+      : 'REPORTED RISK';
 
   return (
     <>
@@ -206,7 +193,7 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
               </View>
               <View style={styles.bentoBottom}>
                 <Text style={styles.bentoTitle}>Maps</Text>
-                <Text style={styles.bentoSub}>Offline GIS & Haven Routes</Text>
+                <Text style={styles.bentoSub}>Walking routes & shared pins</Text>
               </View>
             </TouchableOpacity>
 
@@ -273,10 +260,10 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
           </View>
         </View>
 
-        {/* 2. Overall Hydrological Safety Score Card (Inspiration Design) */}
+        {/* 2. Local safety check-in Card (Inspiration Design) */}
         <View style={styles.scoreCard}>
           <View style={styles.scoreHeader}>
-            <Text style={styles.scoreTitle}>Overall Hydrological Safety Score</Text>
+            <Text style={styles.scoreTitle}>Local safety check-in</Text>
             <Text style={styles.scoreSubtitle}>{zoneName}</Text>
           </View>
 
@@ -292,10 +279,10 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
           >
             <Text style={styles.charcoalPillText}>
               {safetyStatus === 'SAFE'
-                ? '✔ Verified Safe Status'
+                ? 'Marked safe'
                 : safetyStatus === 'DANGER'
                 ? '🚨 Distress Active — Tap to Confirm Safe'
-                : 'Get Your Safety Assessment'}
+                : 'Mark myself safe'}
             </Text>
           </TouchableOpacity>
 
@@ -304,19 +291,19 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
             <View style={styles.verifiedOutputCard}>
               <View style={styles.verifiedBadgeRow}>
                 <CheckCircle2 size={18} color="#059669" strokeWidth={2.5} />
-                <Text style={styles.verifiedOutputTitle}>STATUS: VERIFIED SAFE</Text>
+                <Text style={styles.verifiedOutputTitle}>SELF-REPORTED SAFE</Text>
               </View>
               <Text style={styles.verifiedOutputSubtitle}>
-                Logged with Civil Defense Command & NDRF Sentinel. No active hazard detected in {zoneName}.
+                This describes your last check-in. Area conditions may change.
               </Text>
               <Text style={styles.verifiedOutputMeta}>
-                ✔ Confirmed at {verifiedTimestamp || 'Just now'} • Telemetry: Baseline Normal
+                ✔ Confirmed at {verifiedTimestamp || 'Just now'}
               </Text>
             </View>
           )}
 
           {/* Minimalist Gauge Display */}
-          <View style={styles.gaugeContainer}>
+          {prediction ? <><View style={styles.gaugeContainer}>
             <Svg width={190} height={100} viewBox="0 0 190 100">
               <Path
                 d={bgArc}
@@ -335,7 +322,7 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
             </Svg>
             <View style={styles.gaugeCenter}>
               <Text style={styles.gaugePercent}>{prob}%</Text>
-              <Text style={styles.gaugeLabel}>AI Flood Risk</Text>
+              <Text style={styles.gaugeLabel}>Reported risk</Text>
             </View>
           </View>
 
@@ -345,6 +332,7 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
             <Text style={[styles.riskPillText, { color: gaugeColor }]}>{riskTitle}</Text>
           </View>
 
+          </> : <Text style={styles.scoreSubtitle}>Flood risk unavailable</Text>}
           {/* 4-Quadrant Metric Layout (Live Physical Hardware Stream) */}
           <View style={styles.metricsQuadrant}>
             <View style={styles.quadrantRow}>
@@ -352,24 +340,24 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
                 <Text style={styles.quadrantVal}>
                   {hardwareSensorStatus?.lastVectorMagnitudeG !== undefined
                     ? `${hardwareSensorStatus.lastVectorMagnitudeG.toFixed(2)}g`
-                    : '0.99g'}
+                    : 'Unavailable'}
                 </Text>
                 <Text style={styles.quadrantLabel}>
                   {hardwareSensorStatus?.accelerometerName
                     ? hardwareSensorStatus.accelerometerName.split(' ')[0]
-                    : 'bmi320_acc IMU'}
+                    : 'Unavailable'}
                 </Text>
               </View>
               <View style={[styles.quadrantCell, styles.quadrantRight]}>
                 <Text style={styles.quadrantVal}>
                   {hardwareSensorStatus?.lastGyroOmega !== undefined
                     ? `${hardwareSensorStatus.lastGyroOmega.toFixed(2)} rad/s`
-                    : '0.01 rad/s'}
+                    : 'Unavailable'}
                 </Text>
                 <Text style={styles.quadrantLabel}>
                   {hardwareSensorStatus?.gyroscopeName
                     ? hardwareSensorStatus.gyroscopeName.split(' ')[0]
-                    : 'bmi320_gyro'}
+                    : 'Unavailable'}
                 </Text>
               </View>
             </View>
@@ -379,14 +367,14 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
                 <Text style={styles.quadrantVal}>
                   {hardwareSensorStatus?.lastPressureHpa !== undefined
                     ? `${hardwareSensorStatus.lastPressureHpa.toFixed(1)} hPa`
-                    : '1013.2 hPa'}
+                    : 'Unavailable'}
                 </Text>
                 <Text style={styles.quadrantLabel}>
-                  {hardwareSensorStatus?.barometer ? 'SoC Barometer' : 'Station Radar'}
+                  {hardwareSensorStatus?.barometer ? 'SoC Barometer' : 'Unavailable'}
                 </Text>
               </View>
               <View style={[styles.quadrantCell, styles.quadrantRight]}>
-                <Text style={styles.quadrantVal}>24/7 Active</Text>
+                <Text style={styles.quadrantVal}>{hardwareSensorStatus?.isBackgroundMonitoringActive ? "Active" : "Unknown"}</Text>
                 <Text style={styles.quadrantLabel}>Native Mesh Daemon</Text>
               </View>
             </View>
@@ -395,11 +383,6 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
 
         {/* 2.5. Kinetic & Environmental Sentinels Dashboard Card */}
         <SentinelsDashboardCard
-          onSimulateCollapse={onSimulateCollapse || (() => {})}
-          onSimulateQuorumCollapse={onSimulateQuorumCollapse || (() => {})}
-          onSimulateLandslide={onSimulateLandslide || (() => {})}
-          onSimulateStormDrop={onSimulateStormDrop || (() => {})}
-          onToggleLowPowerBeacon={onToggleLowPowerBeacon || (() => {})}
           isLowPowerBeaconActive={isLowPowerBeaconActive}
           quorumCount={quorumCount}
           stormAlertActive={stormAlertActive}
@@ -431,48 +414,12 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
           </View>
         </TouchableOpacity>
 
-        {/* 4. Safe Evacuation Haven Card */}
         <View style={styles.havenCard}>
-          <View style={styles.havenTop}>
-            <View style={styles.havenIcon}>
-              <Mountain size={18} color="#0284c7" />
-            </View>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.havenBadge}>NEAREST SAFE HIGH-GROUND HAVEN</Text>
-              <Text style={styles.havenTitle}>Civil Defense & Relief Staging Area</Text>
-              <Text style={styles.havenSub}>Designated High-Ground Sector (GLA University Sector)</Text>
-            </View>
-          </View>
-          <View style={styles.havenStatsRow}>
-            <View style={styles.havenStat}>
-              <Text style={styles.havenStatVal}>1.03 km</Text>
-              <Text style={styles.havenStatLabel}>Distance</Text>
-            </View>
-            <View style={styles.havenStat}>
-              <Text style={styles.havenStatVal}>~15 min</Text>
-              <Text style={styles.havenStatLabel}>Est. Walk</Text>
-            </View>
-            <View style={styles.havenStat}>
-              <Text style={styles.havenStatVal}>500</Text>
-              <Text style={styles.havenStatLabel}>Capacity</Text>
-            </View>
-          </View>
-
-          {/* Redirect Button to Map */}
-          <TouchableOpacity
-            style={styles.havenRedirectBtn}
-            onPress={() => {
-              const uLat = lastLocation?.lat || 27.6015;
-              const uLng = lastLocation?.lng || 77.5975;
-              const havenLat = Number((uLat + 0.0095).toFixed(6));
-              const havenLng = Number((uLng + 0.0080).toFixed(6));
-              onNavigate?.('map', { lat: havenLat, lng: havenLng });
-            }}
-            activeOpacity={0.85}
-          >
-            <Navigation size={15} color="#ffffff" strokeWidth={2.2} />
-            <Text style={styles.havenRedirectText}>Redirect to Haven on Map</Text>
-            <ArrowRight size={15} color="#ffffff" strokeWidth={2} />
+          <Text style={styles.havenTitle}>Walking map and shared positions</Text>
+          <Text style={styles.havenSub}>Save streets while online. Check current closures and shelter instructions with local authorities.</Text>
+          <TouchableOpacity style={styles.havenRedirectBtn} onPress={() => onNavigate?.('map')}>
+            <Navigation size={15} color="#fff" />
+            <Text style={styles.havenRedirectText}>Open walking map</Text>
           </TouchableOpacity>
         </View>
 
@@ -710,7 +657,7 @@ const styles = StyleSheet.create({
     lineHeight: 15,
   },
 
-  /* Overall Hydrological Safety Score Card */
+  /* Local safety check-in Card */
   scoreCard: {
     marginHorizontal: 16,
     marginTop: 14,

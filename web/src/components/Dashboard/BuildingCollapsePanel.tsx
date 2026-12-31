@@ -212,36 +212,6 @@ export default function BuildingCollapsePanel({
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
-          <button
-            onClick={handleSimulateShock}
-            disabled={isSimulating}
-            className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 border border-slate-300 text-xs font-bold text-slate-700 transition flex items-center gap-1.5 cursor-pointer shadow-2xs"
-            title="Simulate 1 phone hitting shock threshold (Disarm test)"
-          >
-            <Zap className="w-3.5 h-3.5 text-amber-500" />
-            <span>Simulate 1 Phone</span>
-          </button>
-
-          <button
-            onClick={handleSimulateQuorum}
-            disabled={isSimulating}
-            className="px-3 py-1.5 rounded-xl bg-red-600 hover:bg-red-700 text-xs font-bold text-white transition flex items-center gap-1.5 cursor-pointer shadow-xs"
-            title="Simulate 3+ phones falling simultaneously within 100m (USAR Collapse Quorum)"
-          >
-            <ShieldAlert className="w-3.5 h-3.5 text-white" />
-            <span>Simulate 3+ Quorum</span>
-          </button>
-
-          {clusters.length > 0 && (
-            <button
-              onClick={handleReset}
-              className="p-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 border border-slate-300 text-slate-600 transition cursor-pointer"
-              title="Reset simulation data"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-            </button>
-          )}
-
           <span
             className={`text-[10px] font-bold px-2.5 py-1 rounded-full uppercase tracking-wider ${
               confirmedCount > 0
@@ -249,7 +219,7 @@ export default function BuildingCollapsePanel({
                 : "bg-emerald-500/10 text-emerald-700 border border-emerald-500/20"
             }`}
           >
-            {confirmedCount > 0 ? `${confirmedCount} Confirmed Alert` : "All Structures Stable"}
+            {confirmedCount > 0 ? `${confirmedCount} Confirmed Alert` : "No current quorum"}
           </span>
         </div>
       </div>

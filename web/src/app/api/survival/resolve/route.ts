@@ -22,18 +22,23 @@ export async function POST(req: NextRequest) {
   }
 
   const action = String(body.action || "RESOLVED").toUpperCase();
+  if (!["DISPATCH", "DISPATCHED", "RESCUED", "DISMISSED", "RECOVERED", "RESET_ALL"].includes(action)) {
+    return NextResponse.json({ error: "Unknown resolution" }, { status: 400, headers: corsHeaders });
+  }
   const victimId = body.victim_id ? String(body.victim_id).trim() : "";
   const clusterId = body.cluster_id ? String(body.cluster_id).trim() : "";
   const resolvedBy = String(body.resolved_by || "command_center").trim();
   const nowMs = Date.now();
 
-  const ledger = await loadSurvivalLedger(true);
+  const ledger = await loadSurvivalLedger(true).catch(() => null);
+  if (!ledger) return NextResponse.json({ success: false, error: "Ledger unavailable or changed, retry." }, { status: 503, headers: corsHeaders });
 
   if (action === "RESET_ALL") {
     ledger.victims = {};
     ledger.dispatches = {};
     ledger.reset_all_ms = nowMs;
     const ok = await saveSurvivalLedger(ledger);
+    if (!ok) return NextResponse.json({ success: false, error: "Ledger unavailable or changed, retry." }, { status: 503, headers: corsHeaders });
     return NextResponse.json({ success: true, reset: true, persisted: ok }, { headers: corsHeaders });
   }
 
@@ -64,6 +69,9 @@ export async function POST(req: NextRequest) {
         (victimId && v.victim_id === victimId) ||
         (clusterId && (v.cluster_id === clusterId || `single_${v.victim_id}` === clusterId))
       ) {
+        if (action === "RECOVERED" && body.observed_ms !== undefined &&
+            (v.resolution !== "ACTIVE" || !Number.isFinite(body.observed_ms) ||
+             body.observed_ms <= v.detected_ms || body.observed_ms > nowMs + 120_000)) continue;
         v.resolution = resState;
         v.resolved_at_ms = nowMs;
         v.resolved_by = resolvedBy;
@@ -72,7 +80,8 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  const persisted = await saveSurvivalLedger(ledger);
+  const persisted = updated === 0 || await saveSurvivalLedger(ledger);
+  if (!persisted) return NextResponse.json({ success: false, error: "Ledger unavailable or changed, retry." }, { status: 503, headers: corsHeaders });
   return NextResponse.json(
     { success: true, action, updated_count: updated, persisted },
     { headers: corsHeaders }

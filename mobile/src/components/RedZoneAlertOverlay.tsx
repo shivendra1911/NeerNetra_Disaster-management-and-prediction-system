@@ -34,18 +34,18 @@ export const RedZoneAlertOverlay: React.FC<RedZoneAlertOverlayProps> = ({
     ? floodProbability.toFixed(1)
     : prediction?.flood_probability_percent !== undefined
     ? prediction.flood_probability_percent.toFixed(1)
-    : '94.5';
+    : null;
   const displayTrigger = triggerReason || prediction?.primary_trigger || 'Civil Defense Emergency Siren Dispatched by NDRF / SDMA Web Command';
 
   const handlePressSOS = () => {
     try {
       Vibration.vibrate([0, 500, 200, 500]);
-      Speech.speak('Emergency distress beacon dispatched. Rescue teams notified.');
+      Speech.speak('Submitting emergency beacon.');
     } catch {}
     onTriggerSOS();
     Alert.alert(
       '🚨 Distress Beacon Dispatched',
-      'Immediate SOS transmitted to NDRF Command Center and nearby BLE mesh relays. Continuous 5-second GPS tracking activated.'
+      'Awaiting delivery. Rescue dispatch is unconfirmed.'
     );
   };
 
@@ -61,7 +61,7 @@ export const RedZoneAlertOverlay: React.FC<RedZoneAlertOverlayProps> = ({
     }
     Alert.alert(
       '✔ Safety Confirmed',
-      'You are marked as SAFE on the Civil Defense Command Center.'
+      'You marked yourself safe on this phone.'
     );
   };
 
@@ -77,7 +77,7 @@ export const RedZoneAlertOverlay: React.FC<RedZoneAlertOverlayProps> = ({
           <Text style={styles.zoneText}>{displayZone} SECTOR</Text>
 
           <View style={styles.probBadge}>
-            <Text style={styles.probText}>{displayRisk}% AI FLOOD / SIREN RISK</Text>
+            {displayRisk && <Text style={styles.probText}>{displayRisk}% REPORTED FLOOD RISK</Text>}
           </View>
 
           <Text style={styles.causeText}>

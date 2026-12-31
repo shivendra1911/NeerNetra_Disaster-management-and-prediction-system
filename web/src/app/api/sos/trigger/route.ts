@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { isFirestoreConfigured } from "@/lib/firestoreStore";
+import { isGenuineDevice } from "@/lib/deviceFilter";
 import { NextRequest, NextResponse } from "next/server";
 import { supabase } from "@/lib/supabase";
 import { CitizenLocation, SOSEvent } from "@/lib/types";
@@ -41,7 +44,7 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
 
     const {
-      device_uuid = `android-${Date.now().toString(36)}`,
+      device_uuid,
       name,
       phone = "",
       lat,
@@ -49,32 +52,55 @@ export async function POST(req: NextRequest) {
       status = "SOS",
       sos_type = "ANDROID MOBILE DISASTER BEACON",
       is_mesh_relayed = false,
-      battery_pct = 85,
-      accuracy_radius_m = 12,
-      medical_distress = "WATER_RISING",
+      battery_pct,
+      accuracy_radius_m,
+      medical_distress,
       zone_id,
     } = body;
 
-    if (!isValidGps(lat, lng)) {
+    if (typeof device_uuid !== "string" || !/^[\w.-]{3,100}$/.test(device_uuid) ||
+        !isGenuineDevice(device_uuid) || body.simulated || !["SOS","SAFE","HELPING"].includes(status) ||
+        typeof sos_type !== "string" || sos_type.length>400 || /^(DTN_|CIVIL_DEFENSE|ADMIN_|COLLAPSE_DISPATCH|HALTED_SIREN)/i.test(sos_type) ||
+        typeof lat !== "number" || typeof lng !== "number" || !isValidGps(lat, lng)) {
       return NextResponse.json(
-        { error: "Valid Latitude and Longitude are required." },
+        { error: "Valid device, report type, status and GPS are required." },
         { status: 400, headers: corsHeaders }
       );
     }
 
+    const measured = body.timestamp === undefined ? Date.now() : Date.parse(body.timestamp);
+    if (!Number.isFinite(measured) || measured > Date.now()+600000 || measured <= Date.now()-86400000) {
+      return NextResponse.json({error:"Outside 24-hour report window"},{status:422,headers:corsHeaders});
+    }
+    const captured = new Date(measured).toISOString();
+    const eventId = "sos_" + createHash("sha256").update(JSON.stringify([device_uuid,captured,status,sos_type,lat,lng])).digest("hex");
+    const battery = Number.isFinite(battery_pct) && battery_pct>=0 && battery_pct<=100 ? battery_pct : null;
+    const notes = typeof body.notes === "string" ? body.notes.slice(0,500) : name ? (phone ? name+" | "+phone : String(name)) : null;
     const eventRecord: SOSEvent = {
-      id: `sos-${Date.now()}`,
+      id: eventId,
       device_uuid,
       lat: Number(lat),
       lng: Number(lng),
       status: status as any,
       sos_type,
       is_mesh_relayed: Boolean(is_mesh_relayed),
-      created_at: new Date().toISOString(),
+      created_at: captured,
     };
 
-    // 1. Store in global SOS stream for immediate radar plotting
+    // Local overlays are visible only after durable storage succeeds.
+    try {
+      const {error}=await supabase.from("sos_alerts").insert([{
+        ...(isFirestoreConfigured() ? {__receiptId:eventId} : {}),
+        device_id:device_uuid,lat,lng,status,sos_type,
+        battery_level:battery,notes,created_at:captured
+      }]);
+      if(error)throw new Error("Store unavailable");
+    }catch{
+      return NextResponse.json({success:false,persisted:false},{status:503,headers:corsHeaders});
+    }
+    global.__NEERNETRA_SOS_EVENTS__=global.__NEERNETRA_SOS_EVENTS__!.filter(e=>e.id!==eventId);
     global.__NEERNETRA_SOS_EVENTS__!.unshift(eventRecord);
+    global.__NEERNETRA_SOS_EVENTS__!.sort((a,b)=>Date.parse(b.created_at)-Date.parse(a.created_at));
     if (global.__NEERNETRA_SOS_EVENTS__!.length > 150) {
       global.__NEERNETRA_SOS_EVENTS__!.pop();
     }
@@ -87,12 +113,13 @@ export async function POST(req: NextRequest) {
       phone: phone ? String(phone).trim() : "",
       lat: Number(lat),
       lng: Number(lng),
-      is_live: true,
-      last_seen_minutes_ago: 0,
-      accuracy_radius_m: Number(accuracy_radius_m) || 12,
+      captured_at_iso: captured,
+      is_live: Date.now()-measured<180000,
+      last_seen_minutes_ago: Math.max(0,Math.floor((Date.now()-measured)/60000)),
+      accuracy_radius_m: Number.isFinite(accuracy_radius_m) && accuracy_radius_m>0 ? accuracy_radius_m : undefined,
       drift_radius_m: 0,
-      battery_pct: Number(battery_pct) || 85,
-      status: "SOS",
+      battery_pct: battery ?? undefined,
+      status,
       sos_type,
       mesh_hops: is_mesh_relayed ? Number(body.mesh_hops || 1) : 0,
       zone_id: zone_id || undefined,
@@ -105,6 +132,7 @@ export async function POST(req: NextRequest) {
     );
 
     if (existingIndex >= 0) {
+      if((Date.parse(global.__NEERNETRA_CITIZENS__![existingIndex].captured_at_iso || "") || 0) <= measured)
       global.__NEERNETRA_CITIZENS__![existingIndex] = {
         ...global.__NEERNETRA_CITIZENS__![existingIndex],
         ...citizenRecord,
@@ -113,28 +141,12 @@ export async function POST(req: NextRequest) {
       global.__NEERNETRA_CITIZENS__!.unshift(citizenRecord);
     }
 
-    // Awaited insert into Supabase so Vercel serverless doesn't drop writes
-    try {
-      await supabase.from("sos_alerts").insert([
-        {
-          device_id: eventRecord.device_uuid,
-          lat: eventRecord.lat,
-          lng: eventRecord.lng,
-          status: eventRecord.status,
-          sos_type: eventRecord.sos_type,
-          battery_level: Number(battery_pct) || 85,
-          notes: name ? (phone ? `${name} | ${phone}` : name) : null,
-        },
-      ]);
-    } catch (dbErr) {
-      // Resilient local memory sync
-    }
-
     return NextResponse.json(
       {
         success: true,
-        message_id: `msg_${Date.now()}`,
-        status: "SYNCHRONIZED_TO_COMMAND_DASHBOARD",
+        persisted: true,
+        message_id: eventId,
+        status: "STORED",
         event: eventRecord,
         citizen: citizenRecord,
       },
@@ -142,7 +154,7 @@ export async function POST(req: NextRequest) {
     );
   } catch (err: any) {
     return NextResponse.json(
-      { error: err.message || "Failed to process SOS trigger" },
+      { error: "Failed to process SOS trigger" },
       { status: 500, headers: corsHeaders }
     );
   }

@@ -1,3 +1,4 @@
+import { RelayGuide, validNode } from '../components/RelayGuide';
 import React, { useState, useEffect } from 'react';
 import {
   View,
@@ -10,6 +11,7 @@ import {
   FlatList,
   TextInput,
   Linking,
+  Share,
   TouchableWithoutFeedback,
 } from 'react-native';
 import { BluetoothWalkieTalkie } from '../components/BluetoothWalkieTalkie';
@@ -37,12 +39,13 @@ import {
   DtnCacheStatus,
   SilentLedgerStatus,
   getBleOnlyMode,
+  getLocalNodeId,
+  checkBleRoute, subscribeToNativeMessageAck,
   setBleOnlyMode,
   getDtnCacheStatus,
   getSilentLedgerStatus,
   setDisasterCacheMode,
   flushDtnCacheNow,
-  simulateFloodCache,
   clearDtnCache,
   subscribeToDtnCacheUpdates,
   subscribeToSilentLedgerUpdates,
@@ -74,7 +77,7 @@ const getHopBadge = (peer: MeshPeer) => {
 
   if (isIdle) {
     return {
-      label: `⚪ ${hops <= 1 ? 'Direct' : `${hops} hops`}${viaNode} • ~${distText}${statusSuffix}`,
+      label: `⚪ ${hops <= 1 ? 'Direct' : `${hops} hops`}${viaNode}${statusSuffix}`,
       bg: '#f1f5f9',
       border: '#94a3b8',
       text: '#475569',
@@ -83,21 +86,21 @@ const getHopBadge = (peer: MeshPeer) => {
 
   if (hops <= 1) {
     return {
-      label: `🟢 Direct (Wi-Fi/BLE) • ~${distText}`,
+      label: `🟢 Direct`,
       bg: '#ecfdf5',
       border: '#10b981',
       text: '#047857',
     };
   } else if (hops === 2) {
     return {
-      label: `🟡 Relayed • 2 hops${viaNode} • ~${distText}`,
+      label: `🟡 Relayed • 2 hops${viaNode}`,
       bg: '#fefce8',
       border: '#eab308',
       text: '#a16207',
     };
   } else {
     return {
-      label: `🔵 Relayed • ${hops} hops${viaNode} • ~${distText}`,
+      label: `🔵 Relayed • ${hops} hops${viaNode}`,
       bg: '#eff6ff',
       border: '#3b82f6',
       text: '#1d4ed8',
@@ -108,21 +111,21 @@ const getHopBadge = (peer: MeshPeer) => {
 // ─────────────────────────────────────────────
 // Modal: BLE Message — show peer list
 // ─────────────────────────────────────────────
+type Recipient = Pick<MeshPeer,'id'|'name'|'nodeId'>;
 const BLEMessageModal: React.FC<{
   visible: boolean;
   peers: MeshPeer[];
-  initialPeer?: MeshPeer | null;
+  initialPeer?: Recipient | null;
   onClose: () => void;
 }> = ({ visible, peers, initialPeer, onClose }) => {
-  const [selectedPeer, setSelectedPeer] = useState<MeshPeer | null>(initialPeer || null);
+  const [selectedPeer, setSelectedPeer] = useState<Recipient | null>(initialPeer || null);
   const [message, setMessage] = useState('');
   const [sectorCitizens, setSectorCitizens] = useState<NearbyCitizen[]>([]);
-  const [radioMode, setRadioMode] = useState<'wifi' | 'ble'>('wifi');
+  const [radioMode, setRadioMode] = useState<'wifi' | 'ble'>('ble');
 
   useEffect(() => {
-    if (initialPeer) {
-      setSelectedPeer(initialPeer);
-    }
+    setSelectedPeer(initialPeer || null);
+    setMessage('');
   }, [initialPeer, visible]);
 
   useEffect(() => {
@@ -135,31 +138,36 @@ const BLEMessageModal: React.FC<{
 
   const displayPeers: (MeshPeer & { phone?: string })[] = peers.filter((p) => !isMockOrFalsePeer(p.id, p.name));
 
+  const [sending, setSending] = useState(false);
   const handleSend = async () => {
-    if (!message.trim()) return;
-    const text = message.trim();
-    if (!selectedPeer) {
-      // Broadcast to all
-      if (radioMode === 'wifi') {
-        await meshEngine.sendWifiDirectMessage(text);
-        Alert.alert('📶 Sent via Wi-Fi Direct', `Message broadcast over Wi-Fi Direct socket mesh (250m direct range, 2km+ via relays).`);
-      } else {
-        await meshEngine.sendChatMessage('You', text);
-        Alert.alert('🔵 Sent via BLE', `Message broadcast over Bluetooth Low Energy mesh (50m range).`);
-      }
-    } else {
-      const fullText = `[To ${selectedPeer.name}]: ${text}`;
-      if (radioMode === 'wifi') {
-        await meshEngine.sendWifiDirectMessage(fullText, selectedPeer.id);
-        Alert.alert('📶 Sent via Wi-Fi Direct', `Message sent to ${selectedPeer.name} over Wi-Fi Direct (250m range).`);
-      } else {
-        await meshEngine.sendChatMessage('You', fullText, selectedPeer.id);
-        Alert.alert('🔵 Sent via BLE', `Message sent to ${selectedPeer.name} over BLE (50m range).`);
-      }
-    }
-    setMessage('');
-    setSelectedPeer(null);
-    onClose();
+    if (!message.trim() || sending) return;
+    const id = selectedPeer?.nodeId || selectedPeer?.id;
+    const send = async () => {
+      setSending(true);
+      try {
+        await meshEngine.sendChatMessage('You', message.trim(), id, radioMode === 'ble', messageId=>{
+          if(!id)return;
+          const off = subscribeToNativeMessageAck(ev => {
+            if (ev.ackedMsgId !== messageId || ev.status !== 'DELIVERED' ||
+                ev.fromId.toLowerCase() !== id.toLowerCase()) return;
+            clearTimeout(timer);
+            off();
+            Alert.alert('Delivery receipt', id + ' acknowledged the message.');
+          });
+          const timer = setTimeout(() => {
+            off();
+            Alert.alert('Delivery unconfirmed', 'No receipt from ' + id + ' in 45 seconds. It may still arrive.');
+          },45000);
+        });
+        if(!id)Alert.alert('Broadcast submitted', 'Delivery is unconfirmed.');
+        onClose();
+      } catch { Alert.alert('Message could not be submitted'); }
+      finally { setSending(false); }
+    };
+    if (id) await send();
+    else Alert.alert('Send to everyone?', 'Every receiving phone can display this message.', [
+      {text:'Cancel',style:'cancel'}, {text:'Broadcast',onPress:send}
+    ]);
   };
 
   return (
@@ -188,7 +196,7 @@ const BLEMessageModal: React.FC<{
                   <Text
                     style={[modalStyles.modeBtnText, radioMode === 'wifi' && { color: '#fff', fontWeight: '800' }]}
                   >
-                    Wi-Fi Direct (250m)
+                    Auto mesh
                   </Text>
                 </TouchableOpacity>
 
@@ -201,7 +209,7 @@ const BLEMessageModal: React.FC<{
                   <Text
                     style={[modalStyles.modeBtnText, radioMode === 'ble' && { color: '#fff', fontWeight: '800' }]}
                   >
-                    Bluetooth BLE (50m)
+                    Bluetooth BLE
                   </Text>
                 </TouchableOpacity>
               </View>
@@ -221,7 +229,7 @@ const BLEMessageModal: React.FC<{
                 }}>
                   <Wifi size={14} color="#059669" />
                   <Text style={{ flex: 1, color: '#065f46', fontSize: 11, fontWeight: '600' }}>
-                    <Text style={{ fontWeight: '800' }}>Wi-Fi Direct Mode:</Text> 250m high-speed socket mesh (port 8765) with zero internet or cellular network.
+                    <Text style={{ fontWeight: '800' }}>Auto mesh.</Text> Uses available radios. Relays can read message contents.
                   </Text>
                 </View>
               ) : (
@@ -238,13 +246,13 @@ const BLEMessageModal: React.FC<{
                 }}>
                   <Bluetooth size={14} color="#2563eb" />
                   <Text style={{ flex: 1, color: '#1e40af', fontSize: 11, fontWeight: '600' }}>
-                    <Text style={{ fontWeight: '800' }}>BLE Low Energy Mode:</Text> Conserves battery for close-range (under 50m) communication.
+                    <Text style={{ fontWeight: '800' }}>BLE only.</Text> Relays can read message contents.
                   </Text>
                 </View>
               )}
 
               <Text style={modalStyles.sectionLabel}>
-                Select Recipient ({displayPeers.length} available):
+                {selectedPeer ? 'To ' + (selectedPeer.nodeId || selectedPeer.id) : 'Broadcast to everyone'}
               </Text>
 
               {/* Peer List */}
@@ -258,8 +266,8 @@ const BLEMessageModal: React.FC<{
                   <Text style={modalStyles.emptyText}>No mesh peers detected nearby.</Text>
                   <Text style={modalStyles.emptySubText}>
                     {radioMode === 'wifi'
-                      ? 'Message will broadcast over local Wi-Fi Direct socket (250m range).'
-                      : 'Message will be queued and sent when a BLE peer is in range.'}
+                      ? 'No discovered peers. Delivery is unconfirmed.'
+                      : 'No discovered peers. Delivery is unconfirmed.'}
                   </Text>
                 </View>
               ) : (
@@ -291,7 +299,7 @@ const BLEMessageModal: React.FC<{
                           <Text style={modalStyles.peerName}>{item.name}</Text>
                           <View style={[modalStyles.peerHopBadge, { backgroundColor: hop.bg, borderColor: hop.border }]}>
                             <Text style={[modalStyles.peerHopBadgeText, { color: hop.text }]}>
-                              {radioMode === 'wifi' ? '📶 Wi-Fi Direct' : '🔵 BLE'} • {hop.label}
+                              {radioMode === 'wifi' ? '📶 Auto mesh' : '🔵 BLE'} • {hop.label}
                             </Text>
                           </View>
                           <Text style={modalStyles.peerMeta}>
@@ -324,11 +332,11 @@ const BLEMessageModal: React.FC<{
                 </View>
                 <View style={{ flex: 1 }}>
                   <Text style={modalStyles.peerName}>
-                    {radioMode === 'wifi' ? '📶 Wi-Fi Broadcast to ALL' : '🔵 BLE Broadcast to ALL'} ({displayPeers.length})
+                    {radioMode === 'wifi' ? '📶 Auto broadcast to ALL' : '🔵 BLE Broadcast to ALL'} ({displayPeers.length})
                   </Text>
                   <Text style={modalStyles.peerMeta}>
                     {radioMode === 'wifi'
-                      ? 'Transmits high-speed packet over Wi-Fi Direct (250m range)'
+                      ? 'Uses available radios'
                       : 'Sends BLE mesh broadcast packet to everyone nearby'}
                   </Text>
                 </View>
@@ -346,7 +354,7 @@ const BLEMessageModal: React.FC<{
                   placeholder={
                     selectedPeer
                       ? `${radioMode === 'wifi' ? '📶 Wi-Fi' : '🔵 BLE'} to ${selectedPeer.name}...`
-                      : `${radioMode === 'wifi' ? '📶 Wi-Fi Broadcast (250m)...' : '🔵 BLE Broadcast (50m)...'}`
+                      : `${radioMode === 'wifi' ? '📶 Wi-Fi Broadcast...' : '🔵 BLE Broadcast...'}`
                   }
                   placeholderTextColor="#64748b"
                   value={message}
@@ -419,11 +427,8 @@ const BLECallModal: React.FC<{
 
   const handleBLECall = (peer: MeshPeer) => {
     onClose();
-    if (onInitiateCall) {
-      onInitiateCall(peer);
-    } else {
-      meshEngine.initiateCall(peer.id, peer.name).catch(() => {});
-    }
+    if (onInitiateCall) onInitiateCall({...peer,bleOnly:true});
+    else meshEngine.initiateCall(peer.nodeId||peer.id, peer.name,false,true).catch(() => {});
   };
 
   const handlePhoneCall = (targetNum?: string, isCitizen: boolean = false) => {
@@ -473,7 +478,7 @@ const BLECallModal: React.FC<{
                     style={[modalStyles.modeBtnText, mode === 'wifi' && { color: '#fff', fontWeight: '800' }]}
                     numberOfLines={1}
                   >
-                    Wi-Fi (250m)
+                    Auto
                   </Text>
                 </TouchableOpacity>
 
@@ -487,7 +492,7 @@ const BLECallModal: React.FC<{
                     style={[modalStyles.modeBtnText, mode === 'ble' && { color: '#fff', fontWeight: '800' }]}
                     numberOfLines={1}
                   >
-                    BLE (50m)
+                    BLE
                   </Text>
                 </TouchableOpacity>
 
@@ -506,7 +511,7 @@ const BLECallModal: React.FC<{
                 </TouchableOpacity>
               </View>
 
-              {/* MODE 1: Wi-Fi Calling (250m+) */}
+              {/* MODE 1: Mesh calling (250m+) */}
               {mode === 'wifi' && (
                 <>
                   <View style={{
@@ -522,7 +527,7 @@ const BLECallModal: React.FC<{
                   }}>
                     <Wifi size={15} color="#059669" />
                     <Text style={{ flex: 1, color: '#065f46', fontSize: 11, fontWeight: '600', lineHeight: 15 }}>
-                      <Text style={{ fontWeight: '800' }}>Offline Wi-Fi Calling Active:</Text> High-speed voice via Wi-Fi Aware NAN & P2P hotspot. 250m per direct hop (2km+ via mesh relays) with zero cell network!
+                      <Text style={{ fontWeight: '800' }}>Auto mesh.</Text> Uses available radios for push to talk. Relays can read the audio.
                     </Text>
                   </View>
 
@@ -565,14 +570,14 @@ const BLECallModal: React.FC<{
                   </TouchableOpacity>
 
                   <Text style={modalStyles.sectionLabel}>
-                    Call Single Peer Over Wi-Fi (250m):
+                    Call a mesh peer
                   </Text>
                   {displayPeers.length === 0 ? (
                     <View style={modalStyles.emptyBox}>
                       <Wifi size={24} color="#059669" />
-                      <Text style={modalStyles.emptyText}>No Wi-Fi mesh peers in range.</Text>
+                      <Text style={modalStyles.emptyText}>No peers discovered.</Text>
                       <Text style={modalStyles.emptySubText}>
-                        Keep Wi-Fi ON. Nodes within 250m will appear automatically.
+                        Keep Wi-Fi ON. Nearby nodes will appear automatically.
                       </Text>
                     </View>
                   ) : (
@@ -595,7 +600,7 @@ const BLECallModal: React.FC<{
                               <Text style={modalStyles.peerName}>{item.name}</Text>
                               <View style={[modalStyles.peerHopBadge, { backgroundColor: '#ecfdf5', borderColor: '#10b981' }]}>
                                 <Text style={[modalStyles.peerHopBadgeText, { color: '#047857' }]}>
-                                  📶 Wi-Fi Direct • {hop.label}
+                                  📶 Auto mesh • {hop.label}
                                 </Text>
                               </View>
                               <Text style={modalStyles.peerMeta}>
@@ -604,7 +609,7 @@ const BLECallModal: React.FC<{
                             </View>
                             <View style={[modalStyles.callBadge, { backgroundColor: '#059669' }]}>
                               <PhoneCall size={13} color="#ffffff" />
-                              <Text style={[modalStyles.callBadgeText, { color: '#ffffff' }]}>Wi-Fi Call</Text>
+                              <Text style={[modalStyles.callBadgeText, { color: '#ffffff' }]}>Mesh call</Text>
                             </View>
                           </TouchableOpacity>
                         );
@@ -614,7 +619,7 @@ const BLECallModal: React.FC<{
                 </>
               )}
 
-              {/* MODE 2: BLE Low Energy Call (50m) */}
+              {/* MODE 2: BLE Low Energy Call */}
               {mode === 'ble' && (
                 <>
                   <View style={{
@@ -630,7 +635,7 @@ const BLECallModal: React.FC<{
                   }}>
                     <Bluetooth size={15} color="#2563eb" />
                     <Text style={{ flex: 1, color: '#1e40af', fontSize: 11, fontWeight: '600', lineHeight: 15 }}>
-                      <Text style={{ fontWeight: '800' }}>BLE Low Energy Mode:</Text> Conserves battery for close-range (under 50m) communication.
+                      <Text style={{ fontWeight: '800' }}>BLE only.</Text> Relays can read message contents.
                     </Text>
                   </View>
 
@@ -659,7 +664,7 @@ const BLECallModal: React.FC<{
                     </View>
                     <View style={{ flex: 1 }}>
                       <Text style={{ color: '#93c5fd', fontSize: 13, fontWeight: '800' }}>
-                        🔵 BLE CALL ALL NEARBY NODES (GROUP)
+                        🔵 GROUP CALL · ALL MESH RADIOS
                       </Text>
                       <Text style={{ color: '#bfdbfe', fontSize: 11 }}>
                         Emergency broadcast ring to all {displayPeers.length} connected devices
@@ -669,7 +674,7 @@ const BLECallModal: React.FC<{
                   </TouchableOpacity>
 
                   <Text style={modalStyles.sectionLabel}>
-                    Call Single Peer Over BLE (50m):
+                    Call Single Peer Over BLE:
                   </Text>
                   {displayPeers.length === 0 ? (
                     <View style={modalStyles.emptyBox}>
@@ -816,7 +821,7 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
   const [isScanning, setIsScanning] = useState<boolean>(false);
   const [showMessageModal, setShowMessageModal] = useState(false);
   const [showCallModal, setShowCallModal] = useState(false);
-  const [selectedMessagePeer, setSelectedMessagePeer] = useState<MeshPeer | null>(null);
+  const [selectedMessagePeer, setSelectedMessagePeer] = useState<Recipient | null>(null);
   const [bleOnlyEnabled, setBleOnlyEnabled] = useState<boolean>(false);
   const [dtnStatus, setDtnStatus] = useState<DtnCacheStatus | null>(null);
   const [silentStatus, setSilentStatus] = useState<SilentLedgerStatus | null>(null);
@@ -886,18 +891,12 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
     }
   };
 
-  const handleSimulateFloodCache = async () => {
-    try {
-      const st = await simulateFloodCache(true);
-      if (st) setDtnStatus(st);
-    } catch {
-      Alert.alert('Cache Error', 'Could not save location snapshot.');
-    }
-  };
-
-  const handleClearDtnCache = async () => {
-    const st = await clearDtnCache();
-    if (st) setDtnStatus(st);
+  const handleClearDtnCache = () => {
+    Alert.alert('Remove confirmed copies?', 'Only synced, non-SOS copies on this phone will be removed. Pending reports and the portal are unchanged.',[
+      {text:'Keep copies'}, {text:'Remove copies',onPress:async()=>{
+        const st=await clearDtnCache();
+        if(st)setDtnStatus(st);
+      }}]);
   };
 
   useEffect(() => {
@@ -943,12 +942,33 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
     }
   };
 
-  const handleChainReport = () => {
-    const hopCount = Math.max(1, livePeers.length);
-    Alert.alert(
-      'Dual-Radio Mesh Chain Report',
-      `Your signal is hopping through ${hopCount} device(s) over BLE & Wi-Fi Direct to reach the backend.\n\nActive mesh peers: ${livePeers.length}\nDual-Radio Range: Up to 250m per direct hop, 2km+ via multi-hop relay.`,
-    );
+  const [checking, setChecking] = useState(false);
+  const [showCheck, setShowCheck] = useState(false);
+  const [destination, setDestination] = useState('');
+  const [ownId, setOwnId] = useState('');
+  const [receipt, setReceipt] = useState('');
+  const [checks, setChecks] = useState<Array<{time: string; target: string; elapsed: number; message: string}>>([]);
+  const attempts = checks.filter(c => c.target === destination.trim());
+  const times = attempts.map(c => c.elapsed).filter(t => t >= 0).sort((a,b) => a - b);
+  const shareChecks = () => Share.share({
+    message: ["NeerNetra BLE checks · IDs shortened · RTT in ms", ...attempts.map(c =>
+      [c.time, ownId.slice(-8), c.target.slice(-8), c.elapsed < 0 ? 'unconfirmed' : c.elapsed,
+       c.message.replace(/\n/g, ' / ')].join(' | '))].join('\n')
+  }).catch(() => Alert.alert('Could not share results'));
+  useEffect(() => { getLocalNodeId().then(setOwnId).catch(() => {}); }, []);
+  const runCheck = async () => {
+    if (checking || !destination.trim()) return;
+    setChecking(true);
+    setReceipt('');
+    try {
+      const result = await checkBleRoute(destination);
+      setReceipt(result.message);
+      setChecks(old => [...old.slice(-199), {time: new Date().toISOString(), target: destination.trim(), ...result}]);
+    } catch {
+      setReceipt('Could not start the BLE check.');
+    } finally {
+      setChecking(false);
+    }
   };
 
   return (
@@ -958,7 +978,7 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
         showsVerticalScrollIndicator={false}
       >
         {/* Radio Mode Status Banner */}
-        <TouchableOpacity style={styles.radioBanner} onPress={handleChainReport} activeOpacity={0.8}>
+        <TouchableOpacity style={styles.radioBanner} onPress={() => setShowCheck(!showCheck)} activeOpacity={0.8}>
           <View style={styles.radioBannerLeft}>
             <View style={styles.radioIconsRow}>
               <Bluetooth size={14} color="#3b82f6" />
@@ -970,17 +990,70 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
               </Text>
               <Text style={styles.radioBannerSub} numberOfLines={2}>
                 {bleOnlyEnabled
-                  ? `Wi-Fi off • Pure BT up to 32 hops • Managed Flood${dtnStatus?.leCodedPhySupported ? ' • LE Coded PHY' : ''}`
-                  : 'BLE Discovery + Wi-Fi Direct / Aware P2P Socket'}
+                  ? `BLE mesh • 32-hop route check${dtnStatus?.leCodedPhySupported ? ' • LE Coded PHY' : ''}`
+                  : 'BLE and available Wi-Fi links'}
               </Text>
             </View>
           </View>
           <View style={[styles.radioBannerBadge, bleOnlyEnabled && { backgroundColor: '#1d4ed8', borderColor: '#1d4ed8' }]}>
             <Text style={[styles.radioBannerBadgeText, bleOnlyEnabled && { color: '#FFFFFF' }]}>
-              {bleOnlyEnabled ? 'Pure BLE' : '250m/hop'}
+              {showCheck ? 'Close' : 'Dial / test'}
             </Text>
           </View>
         </TouchableOpacity>
+
+        {showCheck && (
+          <View style={styles.dtnCard}>
+            <Text style={styles.dtnTitle}>BLE route check</Text>
+            <Text selectable style={styles.dtnMetaText}>This phone · {ownId || 'ID unavailable'}</Text>
+            <Text style={styles.dtnSubMetaText}>Use the updated app on every relay. This test sends no alert or location. Paths show node ID endings.</Text>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+              {livePeers.map(peer => (
+                <TouchableOpacity key={peer.id} disabled={checking}
+                  style={[styles.dtnToggleBtn, {marginRight: 6, flex: 0}]}
+                  onPress={() => { setDestination(peer.nodeId || peer.id); setReceipt(''); }}>
+                  <Text style={styles.dtnToggleText}>{peer.name} · {peer.id.slice(-6)}</Text>
+                </TouchableOpacity>
+              ))}
+            </ScrollView>
+            <TextInput accessibilityLabel="Destination node ID" placeholder="Enter destination node ID"
+              autoCapitalize="none" autoCorrect={false} editable={!checking} value={destination}
+              onChangeText={v => { setDestination(v); setReceipt(''); }}
+              style={{ padding: 10, borderRadius: 8, backgroundColor: '#F1F5F9', color: '#0F172A' }} />
+            <TouchableOpacity disabled={checking || !destination.trim()} onPress={runCheck}
+              style={[styles.dtnToggleBtn, styles.dtnToggleBtnBlue, {flex: 0, opacity: destination.trim() ? 1 : 0.5}]}>
+              <Text style={[styles.dtnToggleText, {color: '#fff'}]}>{checking ? 'Waiting for reply…' : 'Check round trip'}</Text>
+            </TouchableOpacity>
+            <View style={{flexDirection:'row',gap:20,paddingVertical:10}}>
+              {['Call','Message'].map(label=><TouchableOpacity key={label} disabled={checking} onPress={()=>{
+                const id=destination.trim();
+                if (!validNode(id,ownId)) return Alert.alert('Enter another phone’s node ID');
+                const peer={id,name:livePeers.find(p=>(p.nodeId||p.id)===id)?.name||id};
+                if (label==='Call') onInitiateCall?.({...peer,bleOnly:true});
+                else { setSelectedMessagePeer(peer); setShowMessageModal(true); }
+              }}><Text style={styles.dtnToggleText}>{label} this ID</Text></TouchableOpacity>)}
+            </View>
+            <Text style={styles.dtnSubMetaText}>Dial by ID uses BLE and push to talk. Relays can read content.</Text>
+            <RelayGuide me={ownId} peers={livePeers}/>
+            {!!receipt && <Text selectable style={styles.dtnMetaText}>{receipt}</Text>}
+            {attempts.length > 0 && (
+              <View style={{gap: 8}}>
+                <Text style={styles.dtnMetaText}>
+                  {times.length}/{attempts.length} replies{times.length > 0
+                    ? ' · p95 ' + times[Math.ceil(times.length * 0.95) - 1] + ' ms' : ''}
+                </Text>
+                <Text style={styles.dtnSubMetaText}>This destination · last 200 checks across all phones in this session. Share before leaving.</Text>
+                <View style={{flexDirection: 'row', gap: 16}}>
+                  <TouchableOpacity onPress={shareChecks}><Text style={styles.dtnToggleText}>Share results</Text></TouchableOpacity>
+                  <TouchableOpacity disabled={checking} onPress={() => {
+                    setChecks(old => old.filter(c => c.target !== destination.trim()));
+                    setReceipt('');
+                  }}><Text style={styles.dtnToggleText}>New run</Text></TouchableOpacity>
+                </View>
+              </View>
+            )}
+          </View>
+        )}
 
         {/* Offline Mesh Cache — Clean Minimal Status Card */}
         {(() => {
@@ -1006,6 +1079,8 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
                 </View>
               </View>
 
+              {!!dtnStatus?.lastUploadError&&<Text style={{color:'#a43e12',fontWeight:'700'}}>{dtnStatus.lastUploadError}</Text>}
+              {dtnStatus?.diskSaved&&dtnStatus.pendingCount>0&&<Text style={styles.dtnSubMetaText}>Stored on this phone. A relay report still needs a portal receipt.</Text>}
               <View style={styles.dtnSummaryRow}>
                 <Text style={styles.dtnMetaText}>
                   {dtnStatus?.cachedCount ?? 0} cached · {dtnStatus?.pendingCount ?? 0} pending
@@ -1113,7 +1188,7 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
                             { color: ent.ack ? '#047857' : '#92400E' },
                           ]}
                         >
-                          {ent.ack ? 'Synced' : 'Pending'}
+                          {ent.ack ? 'Portal receipt' : ent.relayReported ? 'Relay reports sync' : 'Pending'}
                         </Text>
                       </View>
                     </View>
@@ -1140,6 +1215,20 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
                 </TouchableOpacity>
 
                 <TouchableOpacity
+                  style={[
+                    styles.dtnToggleBtn,
+                    dtnStatus?.manualDisasterMode && { backgroundColor: '#DC2626', borderColor: '#DC2626' },
+                  ]}
+                  onPress={handleToggleDisasterCache}
+                  activeOpacity={0.8}
+                >
+                  <Database size={12} color={dtnStatus?.manualDisasterMode ? '#fff' : '#1E293B'} />
+                  <Text style={[styles.dtnToggleText, dtnStatus?.manualDisasterMode && { color: '#fff' }]}>
+                    {dtnStatus?.manualDisasterMode ? 'Cache ON' : 'Cache'}
+                  </Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
                   style={styles.dtnSyncBtn}
                   onPress={handleSyncDtnNow}
                   disabled={syncingDtn}
@@ -1147,14 +1236,6 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
                 >
                   <RefreshCw size={12} color="#0F766E" />
                   <Text style={styles.dtnSyncText}>{syncingDtn ? '...' : 'Sync'}</Text>
-                </TouchableOpacity>
-
-                <TouchableOpacity
-                  style={styles.dtnSimBtn}
-                  onPress={handleSimulateFloodCache}
-                  activeOpacity={0.8}
-                >
-                  <Text style={styles.dtnSimText}>Simulate</Text>
                 </TouchableOpacity>
 
                 {(dtnStatus?.cachedCount ?? 0) > 0 && (
@@ -1250,8 +1331,8 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
         <View style={styles.meshManageRow}>
           <Text style={styles.meshManageText}>
             {livePeers.length === 0
-              ? 'Zero test nodes • Ready for real phones'
-              : `${livePeers.length} genuine device(s) nearby`}
+              ? 'No peers discovered'
+              : `${livePeers.length} known mesh devices`}
           </Text>
           <TouchableOpacity
             style={styles.clearPeersBtn}
@@ -1263,7 +1344,7 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
           </TouchableOpacity>
         </View>
 
-        <MeshRelayFeed peers={livePeers} />
+
         <View style={styles.bottomPadding} />
       </ScrollView>
 

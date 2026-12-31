@@ -308,42 +308,7 @@ class MobileSirenListener {
         } catch {}
       }
 
-      // 2. Check Landslide 1/3rd Quorum Sectors (respecting silenced sector cooldown!)
-      for (const base of endpoints) {
-        try {
-          const controller = new AbortController();
-          const tId = setTimeout(() => controller.abort(), 2500);
-          const bRes = await fetch(`${base}/api/landslide/active-sectors`, { signal: controller.signal });
-          clearTimeout(tId);
-          if (bRes.ok) {
-            const bData = await bRes.json();
-            const confirmedSector = (bData.sectors || []).find((s: any) => s.status === 'CONFIRMED_LANDSLIDE');
-            if (confirmedSector) {
-              const secKey = `sector_${confirmedSector.sector_id}`;
-              const bCreatedAt = confirmedSector.confirmed_at || confirmedSector.last_report_at || secKey;
-              if (
-                !this.processedSirenTimestamps.has(bCreatedAt) &&
-                !this.silencedSirenTimestamps.has(bCreatedAt) &&
-                !this.isEntitySilenced(secKey) &&
-                !this.isEntitySilenced('TYPE_LANDSLIDE')
-              ) {
-                this.processedSirenTimestamps.add(bCreatedAt);
-                this.lastProcessedTimestamp = bCreatedAt;
-                this.lastActiveEntityKey = secKey;
-                this.triggerAlarm(
-                  '⛰️ LANDSLIDE CONFIRMED BY 1/3RD SECTOR CONSENSUS — EVACUATE NOW',
-                  confirmedSector.sector_name || 'Landslide Danger Sector',
-                  '1/3rd Sector Quorum Consensus',
-                  bCreatedAt
-                );
-                return;
-              }
-            }
-            break;
-          }
-        } catch {}
-      }
-
+      // A motion report threshold never authorizes a siren.
       // 3. Check Structural Collapse Quorum Clusters (respecting silenced cluster cooldown!)
       for (const base of endpoints) {
         try {

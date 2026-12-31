@@ -87,18 +87,17 @@ public class NeerNetraNativeMeshManager {
     public static final UUID CLIENT_CONFIG_UUID =
         UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
 
-    public static final int MAX_HOP_COUNT = 32; // Covers 500-node 2D circle (~630m radius / ~1.26km diameter edge-to-edge)
+    public static final int MAX_HOP_COUNT = 32; // Protocol limit only. Range depends on connected relays.
     public static final int CALL_TTL = 32;
     public static final int VOICE_TTL = 24;
     public static final int SOS_CACHE_TTL = 40;
     public static final int MAX_CENTRAL_LINKS = 6;
-    private static final int GOSSIP_MAX_NEIGHBORS = 24; // Keeps beacons <= ~3 KB even in 500-person crowds
+    private static final int GOSSIP_MAX_NEIGHBORS = 24;
     private static final long DEDUP_TTL_MS = 300_000L; // 5 minutes
     private static final int DEDUP_MAX_ENTRIES = 5000;
     private static final long ROUTE_MAX_AGE_MS = 600_000L; // 10 minutes
-    private static final long WATCHDOG_TIMEOUT_MS = 350L;
-    private static final int WATCHDOG_MAX_TIMEOUTS = 6;
-    private static final long LANDSLIDE_WINDOW_MS = 15 * 60_000L; // 15 min (aligned with web backend!)
+    private static final long WATCHDOG_TIMEOUT_MS = 3_000L;
+    private static final long LANDSLIDE_WINDOW_MS = MotionWindow.WINDOW;
     private static final long COLLAPSE_WINDOW_MS = 2 * 60_000L; // 2 min
     private static final long QUORUM_COOLDOWN_MS = 5 * 60_000L; // 5 min alert cooldown
     private static final long ACK_FALLBACK_DELAY_MS = 1200L;
@@ -141,6 +140,7 @@ public class NeerNetraNativeMeshManager {
     public static final int PKT_CACHE_ACK = 17;
     public static final int PKT_CACHE_CLEAR = 18;
     public static final int PKT_SILENT_WITNESS = 19;
+    private static final int PKT_MAP_PIN = 20;
 
     // Hybrid Phi-Accrual + SWIM Gone-Silent constants
     private static final double SILENT_PHI_LATE = 3.0;
@@ -173,7 +173,7 @@ public class NeerNetraNativeMeshManager {
         public int bat;
         public int hop;
         public List<String> path = new ArrayList<>();
-        public boolean ack;
+        public volatile boolean ack;
         public boolean isStaleGps;
         // Zero-Trust Security Fields (ECDSA P-256 + Sybil PoW + optional sealed non-SOS GPS envelope)
         public String pub = "";
@@ -197,7 +197,7 @@ public class NeerNetraNativeMeshManager {
                 o.put("seq", seq);
                 o.put("st", st != null ? st : "SAFE");
                 if (sos != null && !sos.isEmpty()) o.put("sos", sos);
-                o.put("bat", bat > 0 ? bat : 85);
+                o.put("bat", bat);
                 o.put("hop", hop);
                 JSONArray pa = new JSONArray();
                 for (String p : path) pa.put(p);
@@ -286,9 +286,9 @@ public class NeerNetraNativeMeshManager {
         public long detectedMs;
         public boolean shockCorroborated;
         public boolean simulated;
-        public boolean uploaded;
+        public volatile boolean uploaded;
         public final Set<String> witnesses = Collections.newSetFromMap(new ConcurrentHashMap<>());
-        public JSONObject witnessClaimJson;
+        public volatile JSONObject witnessClaimJson;
     }
 
     private static class OutboxEntry {
@@ -314,6 +314,7 @@ public class NeerNetraNativeMeshManager {
 
     // Peripheral role (centrals connected to our gattServer)
     private final List<BluetoothDevice> connectedCentrals = new ArrayList<>();
+    private final Set<String> subscribers = ConcurrentHashMap.newKeySet();
     private final Map<String, Integer> deviceMtus = new ConcurrentHashMap<>();
     private final Map<String, Queue<byte[]>> notificationQueues = new ConcurrentHashMap<>();
     private final Map<String, Boolean> isNotifying = new ConcurrentHashMap<>();
@@ -332,6 +333,7 @@ public class NeerNetraNativeMeshManager {
     private final Map<String, Long> peripheralConnectBackoff = new ConcurrentHashMap<>();
     private final Map<String, Integer> peripheralFailCounts = new ConcurrentHashMap<>();
     private final Map<String, Runnable> pendingReverseConnects = new ConcurrentHashMap<>();
+    private final Set<String> skipNextMtu = ConcurrentHashMap.newKeySet();
     private final Map<String, Runnable> pendingMtuFallbacks = new ConcurrentHashMap<>();
     private final Map<String, Runnable> pendingCccdFallbacks = new ConcurrentHashMap<>();
     private final Set<String> pendingMacPeers = Collections.newSetFromMap(new ConcurrentHashMap<>());
@@ -345,9 +347,9 @@ public class NeerNetraNativeMeshManager {
     private final AtomicInteger rollingPacketId = new AtomicInteger(0);
 
     // Slice reassembly (supports 0x53 standard <=255 slices & 0x54 extended <=65535 slices)
-    private final Map<String, Map<Integer, byte[]>> incomingWriteBuffers = new ConcurrentHashMap<>();
-    private final Map<String, Integer> incomingWriteTotals = new ConcurrentHashMap<>();
-    private final Map<String, Long> incomingWriteTimestamps = new ConcurrentHashMap<>();
+    private final BleFrames frames = new BleFrames();
+    private final Map<String, JSONObject> mapPins = new ConcurrentHashMap<>();
+    private final BleRouteCheck routeCheck = new BleRouteCheck();
     private final Map<String, Long> nativePeerLastSeen = new ConcurrentHashMap<>();
     private final Map<String, Long> seenMessageIds = new ConcurrentHashMap<>();
 
@@ -363,10 +365,37 @@ public class NeerNetraNativeMeshManager {
     private volatile boolean hasLocalGps = false;
     private volatile String backendGatewayUrl = "";
     private volatile boolean bleOnlyMode = false;
+    // A BLE-only incoming call stays on BLE for signalling and both directions of audio.
+    private final Set<String> bleCallPeers = ConcurrentHashMap.newKeySet();
+    private volatile String connectedVoicePeer = "";
+    private volatile String pendingVoicePeer = "";
     private volatile int localBatteryPct = 85;
 
     // Directed next-hop ACK fallback timers + 15-min/50-pkt Store-and-Forward Outbox
     // + Meshtastic/Trickle Managed Flood suppression for 500-node 2D circles
+    private final Map<String, ChatRetry> pendingChats = new ConcurrentHashMap<>();
+    private final class ChatRetry implements Runnable {
+        final String id, target;
+        final byte[] original;
+        int attempt;
+        ChatRetry(String id,String target,byte[] original){
+            this.id=id;this.target=target;this.original=original;
+        }
+        public void run(){
+            if(pendingChats.get(id)!=this)return;
+            try{
+                JSONObject packet=new JSONObject(new String(original,StandardCharsets.UTF_8));
+                packet.put("chatAttempt",++attempt);
+                sendBytesToAllTransports(packet.toString().getBytes(StandardCharsets.UTF_8),null,target);
+                if(attempt<2 && pendingChats.get(id)==this) {
+                    mainHandler.postDelayed(this,10000L);
+                    return;
+                }
+            }catch(Exception ignored){}
+            pendingChats.remove(id,this);
+        }
+    }
+
     private final Map<String, Runnable> pendingAckFallbacks = new ConcurrentHashMap<>();
     private final ConcurrentLinkedQueue<OutboxEntry> outboxBuffer = new ConcurrentLinkedQueue<>();
     private final Map<String, Integer> peerRssiByMac = new ConcurrentHashMap<>();
@@ -407,7 +436,10 @@ public class NeerNetraNativeMeshManager {
     private final Map<String, DtnCacheEntry> dtnCache = new ConcurrentHashMap<>();
     private final Map<String, long[]> neighborNewIdQuota = new ConcurrentHashMap<>();
     private final Set<String> activeSosIds = Collections.newSetFromMap(new ConcurrentHashMap<>());
-    private final Object dtnFileLock = new Object();
+    private DtnDisk dtnDisk;
+    private volatile String dtnDiskError="";
+    private volatile boolean diskRetry;
+    private final Map<String,Integer> reportedReceipts = new ConcurrentHashMap<>();
 
     // Offline 1/3rd Sector Quorum State
     private static class SensorReportEntry {
@@ -432,11 +464,12 @@ public class NeerNetraNativeMeshManager {
     private volatile boolean selfIsolatedFlag = false;
     private volatile JSONObject cachedSignedHbJson = null;
     private volatile long cachedSignedHbAtMs = 0L;
+    private volatile long lastSignedHbBeaconMs = 0L;
     private volatile double cachedSignedHbLat = 0.0;
     private volatile double cachedSignedHbLng = 0.0;
     private volatile int cachedSignedHbBat = -1;
     private volatile String cachedSignedHbSt = "";
-    private final Set<String> recoveredPeersPendingSync = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private final Map<String, Long> recoveredPeersPendingSync = new ConcurrentHashMap<>();
 
     // Routing table
     public static class MeshRoute {
@@ -454,6 +487,8 @@ public class NeerNetraNativeMeshManager {
     private final Map<String, MeshRoute> routingTable = new ConcurrentHashMap<>();
 
     // ── BT State Receiver ────────────────────────────────────────────────────
+    private final Runnable permissionRetry = () -> startMeshEngine(null);
+
     private boolean btReceiverRegistered = false;
     private final android.content.BroadcastReceiver btStateReceiver = new android.content.BroadcastReceiver() {
         @Override
@@ -499,6 +534,7 @@ public class NeerNetraNativeMeshManager {
         public void run() {
             if (isRunning) {
                 try {
+                    flushMotion();
                     if (!peerHealthMap.isEmpty() || !silentLedger.isEmpty()) {
                         evaluateSilentPeers();
                     }
@@ -517,6 +553,11 @@ public class NeerNetraNativeMeshManager {
                 pruneExpiredState();
                 pruneOutboxBuffer();
                 pruneDtnCache();
+                if(diskRetry)meshExecutor.execute(()->persistDtnCacheAtomic());
+                if (hasValidatedInternet) {
+                    for (String id : recoveredPeersPendingSync.keySet()) flushSilentRecoveriesNow(id);
+                    if (!silentLedger.isEmpty()) flushSilentClaimsNow();
+                }
                 evaluateDtnState();
                 if (!isScanningNative && bluetoothAdapter != null && bluetoothAdapter.isEnabled()) {
                     startNativeScanning();
@@ -664,7 +705,7 @@ public class NeerNetraNativeMeshManager {
         SharedPreferences sp = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
         this.backendGatewayUrl = sp.getString("backend_gateway_url", "");
         this.bleOnlyMode = sp.getBoolean("ble_only_mode", false);
-        this.dtnClearEpochMs = sp.getLong("dtn_clear_epoch_ms", 0L);
+        this.dtnClearEpochMs = Math.min(System.currentTimeMillis(), sp.getLong("dtn_clear_epoch_ms", 0L));
         long savedManualAt = sp.getLong("manual_disaster_started_ms", 0L);
         boolean savedManual = sp.getBoolean("manual_disaster_cache_mode", false);
         long nowBoot = System.currentTimeMillis();
@@ -682,20 +723,25 @@ public class NeerNetraNativeMeshManager {
             }
         }
         this.localDtnSeq = sp.getInt("local_dtn_seq", 0);
-        this.localGpsAcc = Double.parseDouble(sp.getString("last_gps_acc", "20.0"));
+        this.localFixMs = sp.getLong("last_gps_fix_ms",0L);
+        if(localFixMs>System.currentTimeMillis()+5000L)localFixMs=0;
+        try{this.localGpsAcc=Double.parseDouble(sp.getString("last_gps_acc","1000"));}
+        catch(NumberFormatException invalid){this.localGpsAcc=1000;}
         String savedLat = sp.getString("last_gps_lat", null);
         String savedLng = sp.getString("last_gps_lng", null);
         if (savedLat != null && savedLng != null) {
             try {
                 this.localLat = Double.parseDouble(savedLat);
                 this.localLng = Double.parseDouble(savedLng);
-                this.hasLocalGps = (Math.abs(this.localLat) > 0.001 || Math.abs(this.localLng) > 0.001);
+                this.hasLocalGps = localFixMs>0 && System.currentTimeMillis()-localFixMs<86400000L && (Math.abs(this.localLat) > 0.001 || Math.abs(this.localLng) > 0.001);
             } catch (Exception ignored) {}
         }
         refreshBatteryPct();
         refreshConnectivitySnapshot();
         loadRoutingTableFromStorage();
+        dtnDisk=new DtnDisk(new File(appContext.getFilesDir(),DTN_CACHE_FILENAME));
         loadDtnCacheFromDisk();
+        restoreSilentLedger();
         evaluateDtnState();
         // Ensure Wi-Fi mesh respects persisted BLE-Only Demo preference on boot
         try {
@@ -715,22 +761,29 @@ public class NeerNetraNativeMeshManager {
     }
 
     public void setLocalLocation(double lat, double lng, double accuracyM) {
+        setLocalFix(lat,lng,accuracyM,System.currentTimeMillis());
+    }
+
+    public void setLocalFix(double lat,double lng,double accuracyM,long at) {
+        if(at<localFixMs || at>System.currentTimeMillis()+5000)return;
         if (Double.isNaN(lat) || Double.isNaN(lng) || (Math.abs(lat) < 0.001 && Math.abs(lng) < 0.001)) return;
         if (Math.abs(lat) > 90.0 || Math.abs(lng) > 180.0) return;
         double safeAcc = (Double.isNaN(accuracyM) || accuracyM <= 0) ? 20.0 : accuracyM;
         // Preserve valid non-zero fix if an indoor jump reports accuracy > 250m
-        if (this.hasLocalGps && safeAcc > 250.0 && this.localGpsAcc <= 250.0) {
+        if (this.hasLocalGps && System.currentTimeMillis()-localFixMs<60000L && safeAcc > 250.0 && this.localGpsAcc <= 250.0) {
             return;
         }
         this.localLat = lat;
         this.localLng = lng;
         this.localGpsAcc = safeAcc;
+        this.localFixMs = at;
         this.hasLocalGps = true;
         try {
             appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putString("last_gps_lat", String.valueOf(lat))
                 .putString("last_gps_lng", String.valueOf(lng))
+                .putLong("last_gps_fix_ms",at)
                 .putString("last_gps_acc", String.valueOf(safeAcc))
                 .apply();
         } catch (Exception ignored) {}
@@ -746,7 +799,9 @@ public class NeerNetraNativeMeshManager {
                 .edit().putBoolean("ble_only_mode", enabled).apply();
         } catch (Exception ignored) {}
         try {
-            NeerNetraWifiMeshManager.getInstance(appContext).setWifiMeshEnabled(!enabled);
+            NeerNetraWifiMeshManager wifi = NeerNetraWifiMeshManager.getInstance(appContext);
+            wifi.setWifiMeshEnabled(!enabled);
+            if (!enabled && isRunning) wifi.startWifiMesh();
         } catch (Exception e) {
             Log.w(TAG, "setBleOnlyMode wifi toggle error: " + e.getMessage());
         }
@@ -839,11 +894,11 @@ public class NeerNetraNativeMeshManager {
     }
 
     public int getConnectedLinkCount() {
-        int cCount;
-        synchronized (connectedCentrals) {
-            cCount = connectedCentrals.size();
+        Set<String> ready = new java.util.HashSet<>(subscribers);
+        for (Map.Entry<String,Boolean> e : peripheralReady.entrySet()) {
+            if (Boolean.TRUE.equals(e.getValue())) ready.add(e.getKey());
         }
-        return cCount + connectedPeripherals.size();
+        return ready.size();
     }
 
     // ── Routing Table Operations ─────────────────────────────────────────────
@@ -927,7 +982,12 @@ public class NeerNetraNativeMeshManager {
         Log.i(TAG, "Cleared all peers from routing table and storage");
     }
 
+    private long lastRoutingSnapshotMs = -5000;
     public synchronized void persistRoutingTable() {
+        // Coalesce scan + gossip bursts instead of serializing all peers for every row.
+        long elapsed = android.os.SystemClock.elapsedRealtime();
+        if (elapsed - lastRoutingSnapshotMs < 5000) return;
+        lastRoutingSnapshotMs = elapsed;
         try {
             String myNodeId = getOrCreateLocalNodeId(appContext);
             long now = System.currentTimeMillis();
@@ -997,6 +1057,7 @@ public class NeerNetraNativeMeshManager {
 
     // ── Engine Startup / Shutdown ────────────────────────────────────────────
     public synchronized boolean startMeshEngine(String deviceName) {
+        mainHandler.removeCallbacks(permissionRetry);
         String myNodeId = getOrCreateLocalNodeId(appContext);
         if (deviceName != null && !deviceName.trim().isEmpty() && !isDefaultGenericName(deviceName)) {
             appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -1054,7 +1115,7 @@ public class NeerNetraNativeMeshManager {
                     isRunning = true;
                     mainHandler.removeCallbacks(gossipRunnable);
                     mainHandler.postDelayed(gossipRunnable, 3000);
-                    mainHandler.postDelayed(() -> startMeshEngine(effectiveName), 4000);
+                    mainHandler.postDelayed(permissionRetry, 4000);
                     return true;
                 }
             }
@@ -1088,7 +1149,12 @@ public class NeerNetraNativeMeshManager {
             notifyCharacteristic.addDescriptor(cccd);
             service.addCharacteristic(writeChar);
             service.addCharacteristic(notifyCharacteristic);
-            gattServer.addService(service);
+            if (!gattServer.addService(service)) {
+                gattServer.close();
+                gattServer=null;
+                mainHandler.postDelayed(permissionRetry,5000);
+                return false;
+            }
 
             // 2. Start compliant <= 31-byte BLE Advertising
             startAdvertising(effectiveName);
@@ -1110,7 +1176,7 @@ public class NeerNetraNativeMeshManager {
             return true;
         } catch (SecurityException se) {
             Log.e(TAG, "startMeshEngine SecurityException: " + se.getMessage());
-            mainHandler.postDelayed(() -> startMeshEngine(effectiveName), 5000);
+            mainHandler.postDelayed(permissionRetry, 5000);
             return false;
         } catch (Exception e) {
             Log.e(TAG, "startMeshEngine exception: " + e.getMessage(), e);
@@ -1511,7 +1577,9 @@ public class NeerNetraNativeMeshManager {
         String addr = device.getAddress();
         mainHandler.post(() -> {
             try {
-                if (!isRunning || connectedPeripherals.containsKey(addr)) return;
+                if (!isRunning || connectedPeripherals.containsKey(addr) ||
+                        connectedPeripherals.size()>=MAX_CENTRAL_LINKS || subscribers.contains(addr) ||
+                        peripheralConnectBackoff.getOrDefault(addr,0L)>System.currentTimeMillis()) return;
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                         appContext.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT)
                         != android.content.pm.PackageManager.PERMISSION_GRANTED) {
@@ -1528,7 +1596,15 @@ public class NeerNetraNativeMeshManager {
                     connectedPeripherals.put(addr, gatt);
                     peripheralMtus.put(addr, 23);
                     peripheralReady.put(addr, false);
-                }
+                    // A dead connectGatt/discovery must not occupy a limited link slot forever.
+                    mainHandler.postDelayed(()->{
+                        if(connectedPeripherals.get(addr)==gatt && !Boolean.TRUE.equals(peripheralReady.get(addr))){
+                            lastConnectError="Handshake timed out";
+                            scheduleConnectBackoff(addr);
+                            cleanupPeripheralLink(addr,gatt);
+                        }
+                    },32000L);
+                } else scheduleConnectBackoff(addr);
             } catch (SecurityException se) {
                 Log.w(TAG, "connectGatt SecurityException: " + se.getMessage());
             } catch (Exception e) {
@@ -1545,50 +1621,52 @@ public class NeerNetraNativeMeshManager {
         peripheralConnectBackoff.put(addr, System.currentTimeMillis() + delayMs);
     }
 
+    private void discoverAfterMtu(String addr, BluetoothGatt gatt) {
+        mainHandler.postDelayed(()->{
+            if(connectedPeripherals.get(addr)!=gatt)return;
+            try { if(gatt.discoverServices())return; }catch(Exception ignored){}
+            lastConnectError="Service discovery rejected";
+            scheduleConnectBackoff(addr);
+            cleanupPeripheralLink(addr,gatt);
+        },200L);
+    }
     private final BluetoothGattCallback clientGattCallback = new BluetoothGattCallback() {
         @Override
         public void onConnectionStateChange(BluetoothGatt gatt, int status, int newState) {
             String addr = gatt.getDevice().getAddress();
+            if (connectedPeripherals.get(addr)!=gatt) {
+                try{gatt.close();}catch(Exception ignored){}
+                return;
+            }
             if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
                 Log.i(TAG, "Native Central connected to peripheral " + addr);
-                peripheralFailCounts.remove(addr);
-                peripheralConnectBackoff.remove(addr);
                 cancelPendingReverseConnect(addr);
-                connectedPeripherals.put(addr, gatt);
                 peripheralMtus.put(addr, 23);
                 peripheralReady.put(addr, false);
 
-                // Request MTU 512 first; defer optional LE Coded PHY upgrade until AFTER services & CCCD settle
-                // (calling setPreferredPhy immediately on STATE_CONNECTED stalls/disconnects some Android 14-16 OEM stacks!)
-                Runnable fallbackDiscover = () -> {
-                    pendingMtuFallbacks.remove(addr);
-                    try {
-                        if (connectedPeripherals.get(addr) == gatt) {
-                            gatt.discoverServices();
-                        }
-                    } catch (Exception ignored) {}
-                };
-                pendingMtuFallbacks.put(addr, fallbackDiscover);
-                mainHandler.postDelayed(fallbackDiscover, 1500L);
-                try {
-                    boolean requested = gatt.requestMtu(512);
-                    if (!requested) {
-                        mainHandler.removeCallbacks(fallbackDiscover);
-                        pendingMtuFallbacks.remove(addr);
-                        mainHandler.postDelayed(() -> {
-                            try {
-                                if (connectedPeripherals.get(addr) == gatt) gatt.discoverServices();
-                            } catch (Exception ignored) {}
-                        }, 200L);
+                // Discovery and MTU exchange share a serialized GATT channel. If the stack
+                // loses the callback, reconnect at the default MTU instead of overlapping the two.
+                if (skipNextMtu.remove(addr)) {
+                    discoverAfterMtu(addr,gatt);
+                    return;
+                }
+                Runnable timeout = new Runnable(){
+                    public void run(){
+                        if(connectedPeripherals.get(addr)!=gatt || !pendingMtuFallbacks.remove(addr,this))return;
+                        skipNextMtu.add(addr);
+                        lastConnectError="MTU handshake stalled. Retrying at default MTU.";
+                        scheduleConnectBackoff(addr);
+                        cleanupPeripheralLink(addr,gatt);
                     }
-                } catch (Exception e) {
-                    mainHandler.removeCallbacks(fallbackDiscover);
-                    pendingMtuFallbacks.remove(addr);
-                    mainHandler.postDelayed(() -> {
-                        try {
-                            if (connectedPeripherals.get(addr) == gatt) gatt.discoverServices();
-                        } catch (Exception ignored) {}
-                    }, 200L);
+                };
+                Runnable previous=pendingMtuFallbacks.put(addr,timeout);
+                if(previous!=null)mainHandler.removeCallbacks(previous);
+                mainHandler.postDelayed(timeout,6000L);
+                boolean requested=false;
+                try {requested=gatt.requestMtu(512);}catch(Exception ignored){}
+                if(!requested && pendingMtuFallbacks.remove(addr,timeout)){
+                    mainHandler.removeCallbacks(timeout);
+                    discoverAfterMtu(addr,gatt);
                 }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
                 lastConnectError = "addr=" + addr + " status=" + status + " state=" + newState;
@@ -1603,23 +1681,22 @@ public class NeerNetraNativeMeshManager {
         @Override
         public void onMtuChanged(BluetoothGatt gatt, int mtu, int status) {
             String addr = gatt.getDevice().getAddress();
+            if(connectedPeripherals.get(addr)!=gatt)return;
             Runnable fb = pendingMtuFallbacks.remove(addr);
             if (fb != null) mainHandler.removeCallbacks(fb);
             int actualMtu = (status == BluetoothGatt.GATT_SUCCESS && mtu >= 23) ? mtu : 23;
             peripheralMtus.put(addr, actualMtu);
             Log.i(TAG, "Peripheral " + addr + " actual negotiated MTU=" + actualMtu + " (status=" + status + ")");
-            // Short 200ms settle delay improves discoverServices reliability on Android 14-16 chipsets
-            mainHandler.postDelayed(() -> {
-                try {
-                    if (connectedPeripherals.get(addr) == gatt) gatt.discoverServices();
-                } catch (Exception ignored) {}
-            }, 200L);
+            if(fb!=null)discoverAfterMtu(addr,gatt);
         }
 
         @Override
         public void onServicesDiscovered(BluetoothGatt gatt, int status) {
             String addr = gatt.getDevice().getAddress();
+            if (connectedPeripherals.get(addr) != gatt) return;
             if (status != BluetoothGatt.GATT_SUCCESS) {
+                cleanupPeripheralLink(addr, gatt);
+                scheduleConnectBackoff(addr);
                 lastConnectError = "discoverServices status=" + status + " addr=" + addr;
                 Log.w(TAG, "discoverServices failed for " + addr + " status=" + status);
                 return;
@@ -1643,21 +1720,22 @@ public class NeerNetraNativeMeshManager {
 
             if (notifyChar != null) {
                 try {
-                    gatt.setCharacteristicNotification(notifyChar, true);
+                    if(!gatt.setCharacteristicNotification(notifyChar,true))throw new IllegalStateException("Local notification registration failed");
                     BluetoothGattDescriptor cccd = notifyChar.getDescriptor(CLIENT_CONFIG_UUID);
                     if (cccd != null) {
-                        // Safety timer: if OEM Android 16 swallows onDescriptorWrite, STILL mark peripheral ready so TX works!
+                        // Never declare a one-way link ready when a subscription stalls.
                         Runnable oldCccdFb = pendingCccdFallbacks.remove(addr);
                         if (oldCccdFb != null) mainHandler.removeCallbacks(oldCccdFb);
                         Runnable cccdFallback = () -> {
                             pendingCccdFallbacks.remove(addr);
                             if (connectedPeripherals.get(addr) == gatt && !Boolean.TRUE.equals(peripheralReady.get(addr))) {
-                                Log.w(TAG, "CCCD callback timeout on " + addr + " — marking peripheral ready for TX anyway!");
-                                markPeripheralReadyAndGreet(addr);
+                                lastConnectError="Subscription timed out";
+                                scheduleConnectBackoff(addr);
+                                cleanupPeripheralLink(addr,gatt);
                             }
                         };
                         pendingCccdFallbacks.put(addr, cccdFallback);
-                        mainHandler.postDelayed(cccdFallback, 1500L);
+                        mainHandler.postDelayed(cccdFallback, 6000L);
 
                         boolean writeQueued;
                         if (Build.VERSION.SDK_INT >= 33) {
@@ -1669,36 +1747,50 @@ public class NeerNetraNativeMeshManager {
                         if (writeQueued) {
                             return;
                         }
-                        // If writeDescriptor failed synchronously, cancel timer & mark ready immediately!
+                        // Synchronous rejection must also recover the connection.
                         mainHandler.removeCallbacks(cccdFallback);
                         pendingCccdFallbacks.remove(addr);
-                        Log.w(TAG, "writeDescriptor returned non-success on " + addr + " — falling back to immediate TX ready");
+                        Log.w(TAG, "writeDescriptor failed on " + addr + " — retrying later");
                     }
                 } catch (Exception e) {
                     Log.w(TAG, "CCCD subscribe error for " + addr + ": " + e.getMessage());
                 }
             }
-            // Fallback if no CCCD descriptor present or writeDescriptor failed
-            markPeripheralReadyAndGreet(addr);
+            lastConnectError="Could not subscribe to peer notifications";
+            scheduleConnectBackoff(addr);
+            cleanupPeripheralLink(addr,gatt);
         }
 
         @Override
         public void onDescriptorWrite(BluetoothGatt gatt, BluetoothGattDescriptor descriptor, int status) {
             String addr = gatt.getDevice().getAddress();
+            if (connectedPeripherals.get(addr)!=gatt||!CLIENT_CONFIG_UUID.equals(descriptor.getUuid()))return;
             Runnable cccdFb = pendingCccdFallbacks.remove(addr);
             if (cccdFb != null) mainHandler.removeCallbacks(cccdFb);
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                cleanupPeripheralLink(addr, gatt);
+                scheduleConnectBackoff(addr);
+                return;
+            }
             Log.i(TAG, "Subscribed to notifications on " + addr + " status=" + status);
+            peripheralFailCounts.remove(addr);
+            peripheralConnectBackoff.remove(addr);
             markPeripheralReadyAndGreet(addr);
         }
 
         @Override
         public void onCharacteristicWrite(BluetoothGatt gatt, BluetoothGattCharacteristic characteristic, int status) {
             String addr = gatt.getDevice().getAddress();
-            peripheralWriteTimeoutCounts.remove(addr);
-            Runnable wd = peripheralWriteWatchdogs.remove(addr);
-            if (wd != null) mainHandler.removeCallbacks(wd);
             synchronized (peripheralWriting) {
+                if (gatt != connectedPeripherals.get(addr) || !Boolean.TRUE.equals(peripheralWriting.get(addr))) return;
+                Runnable wd = peripheralWriteWatchdogs.remove(addr);
+                if (wd != null) mainHandler.removeCallbacks(wd);
                 peripheralWriting.put(addr, false);
+                if (!completeFrame(peripheralWriteQueues.get(addr), peripheralWriteTimeoutCounts, addr,
+                        status == BluetoothGatt.GATT_SUCCESS)) {
+                    mainHandler.postDelayed(() -> processNextPeripheralWrite(addr), 80);
+                    return;
+                }
             }
             processNextPeripheralWrite(addr);
         }
@@ -1707,6 +1799,7 @@ public class NeerNetraNativeMeshManager {
         @SuppressWarnings("deprecation")
         public void onCharacteristicChanged(BluetoothGatt gatt, BluetoothGattCharacteristic characteristic) {
             if (Build.VERSION.SDK_INT >= 33) return; // handled by 3-arg overload on API 33+
+            if(connectedPeripherals.get(gatt.getDevice().getAddress())!=gatt)return;
             byte[] val = characteristic.getValue();
             if (val != null && val.length > 0) {
                 handleIncomingRawOrSlicedWrite(gatt.getDevice().getAddress(), val);
@@ -1715,6 +1808,7 @@ public class NeerNetraNativeMeshManager {
 
         @Override
         public void onCharacteristicChanged(BluetoothGatt gatt, BluetoothGattCharacteristic characteristic, byte[] value) {
+            if(connectedPeripherals.get(gatt.getDevice().getAddress())!=gatt)return;
             if (value != null && value.length > 0) {
                 handleIncomingRawOrSlicedWrite(gatt.getDevice().getAddress(), value);
             }
@@ -1722,7 +1816,7 @@ public class NeerNetraNativeMeshManager {
     };
 
     private void markPeripheralReadyAndGreet(String addr) {
-        peripheralReady.put(addr, true);
+        if (Boolean.TRUE.equals(peripheralReady.put(addr, true))) return;
         emitEventToReactNative("onPeripheralConnected", addr);
         // Send immediate HELLO + gossip table directly to this newly connected peripheral
         byte[] helloBytes = buildGossipBeaconBytes();
@@ -1741,7 +1835,8 @@ public class NeerNetraNativeMeshManager {
         processNextPeripheralWrite(addr);
     }
 
-    private void cleanupPeripheralLink(String addr, BluetoothGatt gatt) {
+    private synchronized void cleanupPeripheralLink(String addr, BluetoothGatt gatt) {
+        if (gatt==null || connectedPeripherals.get(addr)!=gatt)return;
         Runnable fb = pendingMtuFallbacks.remove(addr);
         if (fb != null) mainHandler.removeCallbacks(fb);
         Runnable cccdFb = pendingCccdFallbacks.remove(addr);
@@ -1754,7 +1849,7 @@ public class NeerNetraNativeMeshManager {
         peripheralWriteChars.remove(addr);
         peripheralMtus.remove(addr);
         peripheralReady.remove(addr);
-        connectedPeripherals.remove(addr);
+        connectedPeripherals.remove(addr,gatt);
         if (gatt != null) {
             try { gatt.disconnect(); } catch (Exception ignored) {}
             try { gatt.close(); } catch (Exception ignored) {}
@@ -1769,6 +1864,7 @@ public class NeerNetraNativeMeshManager {
         synchronized (connectedCentrals) {
             connectedCentrals.clear();
         }
+        subscribers.clear();
         deviceMtus.clear();
         notificationQueues.clear();
         isNotifying.clear();
@@ -1790,6 +1886,16 @@ public class NeerNetraNativeMeshManager {
         processNextPeripheralWrite(addr);
     }
 
+    // A successful enqueue is not a callback. Keep the head until the stack completes it.
+    private boolean completeFrame(Queue<byte[]> queue, Map<String, Integer> failures, String addr, boolean ok) {
+        if (queue == null) return false;
+        if (!ok && failures.merge(addr, 1, Integer::sum) <= 3) return false;
+        failures.remove(addr);
+        queue.poll();
+        if (!ok) lastTxStatus = "FAIL_BLE_WRITE";
+        return true;
+    }
+
     private void processNextPeripheralWrite(String addr) {
         synchronized (peripheralWriting) {
             if (Boolean.TRUE.equals(peripheralWriting.get(addr))) return;
@@ -1801,7 +1907,7 @@ public class NeerNetraNativeMeshManager {
                 queue.clear();
                 return;
             }
-            byte[] chunk = queue.poll();
+            byte[] chunk = queue.peek();
             if (chunk == null) return;
 
             peripheralWriting.put(addr, true);
@@ -1839,22 +1945,6 @@ public class NeerNetraNativeMeshManager {
                 if (sent) {
                     lastTxTimestampMs = System.currentTimeMillis();
                     lastTxStatus = "OK_BLE_" + (preferNoResp ? "NR" : "RESP");
-                    peripheralWriteTimeoutCounts.remove(addr);
-                } else {
-                    int retries = peripheralWriteTimeoutCounts.getOrDefault(addr + ":rc", 0) + 1;
-                    lastTxStatus = "RETRY_BLE_" + retries;
-                    if (retries <= 3) {
-                        peripheralWriteTimeoutCounts.put(addr + ":rc", retries);
-                        // Preserve chunk at front of queue (avoid permanent drop on Android 13-16 BUSY!)
-                        Queue<byte[]> requeue = new ConcurrentLinkedQueue<>();
-                        requeue.add(chunk);
-                        requeue.addAll(queue);
-                        queue.clear();
-                        queue.addAll(requeue);
-                    } else {
-                        peripheralWriteTimeoutCounts.remove(addr + ":rc");
-                        lastTxStatus = "FAIL_BLE_WRITE";
-                    }
                 }
             } catch (Exception e) {
                 lastTxStatus = "ERR:" + e.getMessage();
@@ -1862,6 +1952,7 @@ public class NeerNetraNativeMeshManager {
             }
 
             if (!sent) {
+                completeFrame(queue, peripheralWriteTimeoutCounts, addr, false);
                 peripheralWriting.put(addr, false);
                 mainHandler.postDelayed(() -> processNextPeripheralWrite(addr), 60);
                 return;
@@ -1872,14 +1963,9 @@ public class NeerNetraNativeMeshManager {
             Runnable wd = () -> {
                 synchronized (peripheralWriting) {
                     if (Boolean.TRUE.equals(peripheralWriting.get(addr))) {
-                        int count = peripheralWriteTimeoutCounts.getOrDefault(addr, 0) + 1;
-                        peripheralWriteTimeoutCounts.put(addr, count);
-                        if (count >= WATCHDOG_MAX_TIMEOUTS) {
-                            Log.w(TAG, "Evicting unresponsive peripheral " + addr);
-                            cleanupPeripheralLink(addr, connectedPeripherals.get(addr));
-                        } else {
-                            peripheralWriting.put(addr, false);
-                            processNextPeripheralWrite(addr);
+                        // A missing callback cannot be correlated with a later write on this GATT.
+                        if (connectedPeripherals.get(addr) == gatt && queue == peripheralWriteQueues.get(addr)) {
+                            cleanupPeripheralLink(addr, gatt);
                         }
                     }
                 }
@@ -1891,42 +1977,8 @@ public class NeerNetraNativeMeshManager {
 
     // ── Serialized Central Notification Queue (supports 0x53 & 0x54 slicing) ─
     private void enqueueSlicedFrames(Queue<byte[]> queue, byte[] data, int maxAttrLen) {
-        if (data.length <= maxAttrLen) {
-            queue.add(data);
-            return;
-        }
-        int pktId = rollingPacketId.incrementAndGet() & 0xFF;
-        int stdPayloadSize = Math.max(16, maxAttrLen - 4);
-        int stdSlices = (int) Math.ceil((double) data.length / stdPayloadSize);
-        if (stdSlices <= 255) {
-            for (int i = 0; i < stdSlices; i++) {
-                int start = i * stdPayloadSize;
-                int len = Math.min(start + stdPayloadSize, data.length) - start;
-                byte[] chunk = new byte[4 + len];
-                chunk[0] = (byte) 0x53;
-                chunk[1] = (byte) pktId;
-                chunk[2] = (byte) i;
-                chunk[3] = (byte) stdSlices;
-                System.arraycopy(data, start, chunk, 4, len);
-                queue.add(chunk);
-            }
-        } else {
-            // Extended slicing 0x54: [0x54, pktId, seqHi, seqLo, totalHi, totalLo, ...data]
-            int extPayloadSize = Math.max(14, maxAttrLen - 6);
-            int extSlices = Math.min(65535, (int) Math.ceil((double) data.length / extPayloadSize));
-            for (int i = 0; i < extSlices; i++) {
-                int start = i * extPayloadSize;
-                int len = Math.min(start + extPayloadSize, data.length) - start;
-                byte[] chunk = new byte[6 + len];
-                chunk[0] = (byte) 0x54;
-                chunk[1] = (byte) pktId;
-                chunk[2] = (byte) ((i >> 8) & 0xFF);
-                chunk[3] = (byte) (i & 0xFF);
-                chunk[4] = (byte) ((extSlices >> 8) & 0xFF);
-                chunk[5] = (byte) (extSlices & 0xFF);
-                System.arraycopy(data, start, chunk, 6, len);
-                queue.add(chunk);
-            }
+        synchronized (queue) {
+            BleFrames.split(queue, data, maxAttrLen, rollingPacketId.incrementAndGet() & 255);
         }
     }
 
@@ -1947,6 +1999,7 @@ public class NeerNetraNativeMeshManager {
     private void enqueueCentralNotification(BluetoothDevice device, byte[] data) {
         if (device == null || data == null || data.length == 0) return;
         String addr = device.getAddress();
+        if (!subscribers.contains(addr)) return;
         int devMtu = deviceMtus.getOrDefault(addr, 23);
         int maxAttrLen = Math.max(20, Math.min(509, devMtu - 3));
         Queue<byte[]> queue = notificationQueues.computeIfAbsent(addr, k -> new ConcurrentLinkedQueue<>());
@@ -1961,12 +2014,13 @@ public class NeerNetraNativeMeshManager {
             if (Boolean.TRUE.equals(isNotifying.get(addr))) return;
             Queue<byte[]> queue = notificationQueues.get(addr);
             if (queue == null || queue.isEmpty()) return;
-            byte[] chunk = queue.poll();
+            byte[] chunk = queue.peek();
             if (chunk == null) return;
 
             isNotifying.put(addr, true);
             boolean sent = sendRawNotification(device, chunk);
             if (!sent) {
+                completeFrame(queue, notificationTimeoutCounts, addr, false);
                 isNotifying.put(addr, false);
                 mainHandler.postDelayed(() -> processNextNotification(device), 60);
                 return;
@@ -1977,22 +2031,15 @@ public class NeerNetraNativeMeshManager {
             Runnable wd = () -> {
                 synchronized (isNotifying) {
                     if (Boolean.TRUE.equals(isNotifying.get(addr))) {
-                        int count = notificationTimeoutCounts.getOrDefault(addr, 0) + 1;
-                        notificationTimeoutCounts.put(addr, count);
-                        if (count >= WATCHDOG_MAX_TIMEOUTS) {
-                            Log.w(TAG, "Evicting unresponsive central " + addr + " after " + count + " timeouts");
-                            notificationTimeoutCounts.remove(addr);
-                            notificationWatchdogs.remove(addr);
-                            notificationQueues.remove(addr);
-                            isNotifying.remove(addr);
-                            deviceMtus.remove(addr);
-                            synchronized (connectedCentrals) {
-                                connectedCentrals.remove(device);
-                            }
-                        } else {
-                            isNotifying.put(addr, false);
-                            processNextNotification(device);
-                        }
+                        if (notificationQueues.get(addr) != queue) return;
+                        notificationTimeoutCounts.remove(addr);
+                        notificationWatchdogs.remove(addr);
+                        notificationQueues.remove(addr);
+                        isNotifying.remove(addr);
+                        deviceMtus.remove(addr);
+                        subscribers.remove(addr);
+                        synchronized (connectedCentrals) { connectedCentrals.remove(device); }
+                        try { if (gattServer != null) gattServer.cancelConnection(device); } catch (Exception ignored) {}
                     }
                 }
             };
@@ -2034,6 +2081,7 @@ public class NeerNetraNativeMeshManager {
 
         String msgId = "";
         int pktType = -1;
+        boolean restrictBle = bleOnlyMode;
         String destId = preferredTargetId != null ? preferredTargetId : "";
         // Register msgId in dedup cache so our own packet never loops back
         try {
@@ -2043,6 +2091,33 @@ public class NeerNetraNativeMeshManager {
                 msgId = firstNonEmpty(jo.optString("m", ""), jo.optString("msg_id", ""));
                 if (!msgId.isEmpty()) seenMessageIds.put(msgId, System.currentTimeMillis());
                 pktType = parsePacketType(jo);
+                restrictBle |= jo.optBoolean("bleOnly");
+                String callDest=jo.optString("d","").toLowerCase(Locale.US);
+                String origin=jo.optString("s","");
+                // Retry only on the originating device. Keep the logical message ID stable.
+                if(pktType==PKT_CHAT && restrictBle && !msgId.isEmpty() && data.length<=16384 &&
+                   !callDest.isEmpty() && !"broadcast".equals(callDest) && !"group_call".equals(callDest) &&
+                   jo.optInt("chatAttempt",0)==0 && pendingChats.size()<OUTBOX_MAX_ENTRIES &&
+                   origin.equalsIgnoreCase(getOrCreateLocalNodeId(appContext))){
+                    ChatRetry retry=new ChatRetry(msgId,jo.optString("d"),data);
+                    if(pendingChats.putIfAbsent(msgId,retry)==null)mainHandler.postDelayed(retry,6000L);
+                }
+                if (pktType>=PKT_CALL_REQ && pktType<=PKT_VOICE_BURST &&
+                        origin.equalsIgnoreCase(getOrCreateLocalNodeId(appContext)) &&
+                        !callDest.isEmpty() && !callDest.equals("group_call")) {
+                    if(pktType==PKT_CALL_REQ){
+                        pendingVoicePeer=callDest;
+                        connectedVoicePeer="";
+                        if(restrictBle)bleCallPeers.add(callDest);else bleCallPeers.remove(callDest);
+                    }
+                    if (bleCallPeers.contains(callDest))restrictBle=true;
+                    if (pktType==PKT_CALL_ACCEPT)connectedVoicePeer=callDest;
+                    if (pktType==PKT_CALL_END || pktType==PKT_CALL_DECLINE)clearVoicePeer(callDest);
+                }
+                if (restrictBle && !jo.optBoolean("bleOnly")) {
+                    jo.put("bleOnly", true);
+                    data = jo.toString().getBytes(StandardCharsets.UTF_8);
+                }
                 if (destId.isEmpty()) {
                     destId = firstNonEmpty(jo.optString("d", ""), jo.optString("dest_id", ""), jo.optString("to", ""));
                 }
@@ -2051,7 +2126,7 @@ public class NeerNetraNativeMeshManager {
 
         // 1. High-speed Wi-Fi Mesh (NAN + P2P + UDP 8765) — strictly bypassed in BLE-Only Mode!
         int wifiSent = 0;
-        if (!bleOnlyMode) {
+        if (!restrictBle) {
             try {
                 String excludeIp = (excludeTransport != null && excludeTransport.startsWith("wifi:"))
                         ? excludeTransport.substring(5) : null;
@@ -2066,7 +2141,7 @@ public class NeerNetraNativeMeshManager {
 
         // 2. Resolve direct or multi-hop nextHop BLE MAC for directed unicast forwarding
         boolean isUnicastTarget = !destId.isEmpty() && !"BROADCAST".equalsIgnoreCase(destId) && !"GROUP_CALL".equalsIgnoreCase(destId);
-        boolean eligibleForDirected = isUnicastTarget && (pktType == PKT_CALL_REQ || pktType == PKT_CALL_ACCEPT || pktType == PKT_CHAT);
+        boolean eligibleForDirected = isUnicastTarget && (pktType == PKT_CALL_REQ || pktType == PKT_CALL_ACCEPT || pktType == PKT_CHAT || pktType == PKT_VOICE_BURST);
         String directMac = isUnicastTarget ? resolveDirectBleMac(destId) : null;
 
         int bleSent = 0;
@@ -2086,20 +2161,9 @@ public class NeerNetraNativeMeshManager {
             bleSent = floodBytesToAllBleLinks(data, excludeTransport, null);
         }
 
-        // 3. Store-and-Forward Outbox (15 min / 50 pkts) for undelivered CHAT / CALL_REQ when offline/no links
+        // Only chat belongs in delayed delivery. A late call must never ring.
         if (bleSent == 0 && wifiSent == 0 && (pktType == PKT_CHAT || pktType == PKT_CALL_REQ)) {
-            // Also force-kick any connected peripheral whose writeChar exists even if CCCD callback was delayed
-            for (Map.Entry<String, BluetoothGattCharacteristic> entry : peripheralWriteChars.entrySet()) {
-                String pAddr = entry.getKey();
-                if (entry.getValue() != null && connectedPeripherals.containsKey(pAddr) && !Boolean.TRUE.equals(peripheralReady.get(pAddr))) {
-                    markPeripheralReadyAndGreet(pAddr);
-                    enqueuePeripheralWrite(pAddr, data);
-                    bleSent++;
-                }
-            }
-            if (bleSent == 0) {
-                enqueueOutbox(msgId, destId, pktType, data);
-            }
+            if (pktType == PKT_CHAT) enqueueOutbox(msgId, destId, pktType, data);
         }
         if (bleSent > 0) {
             lastTxTimestampMs = System.currentTimeMillis();
@@ -2113,7 +2177,8 @@ public class NeerNetraNativeMeshManager {
         try {
             String myNodeId = getOrCreateLocalNodeId(appContext);
             String myNodeName = getLocalNodeName(appContext, myNodeId);
-            String dest = (targetId != null && !targetId.trim().isEmpty()) ? targetId.trim() : "GROUP_CALL";
+            if (targetId == null || targetId.trim().isEmpty()) return;
+            String dest = targetId.trim();
             JSONObject p = new JSONObject();
             p.put("responderId", myNodeId);
             p.put("responderName", myNodeName);
@@ -2160,7 +2225,7 @@ public class NeerNetraNativeMeshManager {
         if (connectedPeripherals.containsKey(mac) && Boolean.TRUE.equals(peripheralReady.get(mac))) return true;
         synchronized (connectedCentrals) {
             for (BluetoothDevice d : connectedCentrals) {
-                if (mac.equalsIgnoreCase(d.getAddress())) return true;
+                if (mac.equalsIgnoreCase(d.getAddress()) && subscribers.contains(mac)) return true;
             }
         }
         return false;
@@ -2182,7 +2247,7 @@ public class NeerNetraNativeMeshManager {
                     }
                 }
             }
-            if (matched != null) {
+            if (matched != null && subscribers.contains(mac)) {
                 enqueueCentralNotification(matched, data);
                 return true;
             }
@@ -2220,6 +2285,7 @@ public class NeerNetraNativeMeshManager {
                 String addr = device.getAddress();
                 if (excludeTransport1 != null && excludeTransport1.equalsIgnoreCase(addr)) continue;
                 if (excludeTransport2 != null && excludeTransport2.equalsIgnoreCase(addr)) continue;
+                if (!subscribers.contains(addr)) continue;
                 enqueueCentralNotification(device, data);
                 bleSent++;
             }
@@ -2314,6 +2380,7 @@ public class NeerNetraNativeMeshManager {
         for (OutboxEntry e : outboxBuffer) {
             if (!bleOnlyMode) {
                 try {
+                    if (new JSONObject(new String(e.packetBytes, StandardCharsets.UTF_8)).optBoolean("bleOnly")) continue;
                     NeerNetraWifiMeshManager.getInstance(appContext).broadcastPacketOverWifi(e.packetBytes, e.targetId, null);
                 } catch (Exception ignored) {}
             }
@@ -2331,16 +2398,14 @@ public class NeerNetraNativeMeshManager {
             payload.put("id", myNodeId);
             payload.put("name", myNodeName);
             payload.put("hop_count", 1);
-            payload.put("battery", localBatteryPct > 0 ? localBatteryPct : 85);
-            if (hasLocalGps) {
-                payload.put("lat", localLat);
-                payload.put("lng", localLng);
-            }
+            if(localBatteryPct>0)payload.put("battery", localBatteryPct);
             payload.put("isGossip", true);
             payload.put("isAck", true);
+            // Throttle signed_hb attachment (~28s or when refreshed) to cut BLE airtime in 50-node crowds
             JSONObject hb = buildSignedHeartbeatJson(myNodeId, myNodeName, now);
-            if (hb != null) {
+            if (hb != null && (cachedSignedHbAtMs > lastSignedHbBeaconMs || (now - lastSignedHbBeaconMs >= 28_000L))) {
                 payload.put("signed_hb", hb);
+                lastSignedHbBeaconMs = now;
             }
 
             JSONArray neighborArray = new JSONArray();
@@ -2360,11 +2425,14 @@ public class NeerNetraNativeMeshManager {
                 return Long.compare(b.lastSeen, a.lastSeen);
             });
             List<MeshRoute> selected = new ArrayList<>();
-            int fixedCount = Math.min(eligible.size(), 12);
+            boolean smallMtu = peripheralMtus.values().stream().anyMatch(v -> v < 100)
+                || deviceMtus.values().stream().anyMatch(v -> v < 100);
+            int budget = smallMtu ? 4 : GOSSIP_MAX_NEIGHBORS;
+            int fixedCount = Math.min(eligible.size(), budget / 2);
             for (int i = 0; i < fixedCount; i++) selected.add(eligible.get(i));
-            if (eligible.size() > fixedCount && selected.size() < GOSSIP_MAX_NEIGHBORS) {
+            if (eligible.size() > fixedCount && selected.size() < budget) {
                 int rem = eligible.size() - fixedCount;
-                int slice = Math.min(rem, GOSSIP_MAX_NEIGHBORS - selected.size());
+                int slice = Math.min(rem, budget - selected.size());
                 int start = Math.floorMod(gossipCursor.getAndAdd(slice), rem);
                 for (int i = 0; i < slice; i++) {
                     selected.add(eligible.get(fixedCount + ((start + i) % rem)));
@@ -2375,11 +2443,8 @@ public class NeerNetraNativeMeshManager {
                 n.put("peer_id", route.peerId);
                 n.put("name", route.name);
                 n.put("hop_count", route.hopCount);
-                n.put("next_hop", route.nextHop);
                 n.put("last_seen", route.lastSeen);
-                n.put("lat", route.lat);
-                n.put("lng", route.lng);
-                n.put("battery", route.battery > 0 ? route.battery : 85);
+                if(route.battery>0)n.put("battery",route.battery);
                 String st = (now - route.lastSeen > 240_000L && !"SOS".equals(route.status)) ? "IDLE" : (route.status != null ? route.status : "SAFE");
                 n.put("status", st);
                 PeerHealth ph = peerHealthMap.get(route.peerId);
@@ -2402,7 +2467,6 @@ public class NeerNetraNativeMeshManager {
             envelope.put("d", "BROADCAST");
             envelope.put("ttl", 7);
             envelope.put("p", payload.toString());
-            envelope.put("neighbors", neighborArray);
             return envelope.toString().getBytes(StandardCharsets.UTF_8);
         } catch (Exception e) {
             Log.w(TAG, "buildGossipBeaconBytes error: " + e.getMessage());
@@ -2419,23 +2483,17 @@ public class NeerNetraNativeMeshManager {
 
     // ── Incoming GATT Server Callbacks ───────────────────────────────────────
     private final BluetoothGattServerCallback gattServerCallback = new BluetoothGattServerCallback() {
-        private final ByteArrayOutputStream prepareWriteBuffer = new ByteArrayOutputStream();
+        private final Map<String, ByteArrayOutputStream> prepared = new ConcurrentHashMap<>();
 
         @Override
         public void onConnectionStateChange(BluetoothDevice device, int status, int newState) {
             String addr = device.getAddress();
             if (newState == BluetoothProfile.STATE_CONNECTED) {
-                Log.i(TAG, "Central connected to our GATT server: " + addr);
-                cancelPendingReverseConnect(addr);
-                synchronized (connectedCentrals) {
-                    boolean exists = false;
-                    for (BluetoothDevice d : connectedCentrals) {
-                        if (addr.equalsIgnoreCase(d.getAddress())) { exists = true; break; }
-                    }
-                    if (!exists) connectedCentrals.add(device);
-                }
-                emitEventToReactNative("onCentralConnected", addr);
+                // Android can report controller links owned by unrelated applications.
+                // Wait for our own CCCD subscription before treating this device as a mesh link.
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                boolean wasSubscribed = subscribers.remove(addr);
+                prepared.remove(addr);
                 Log.i(TAG, "Central disconnected from our GATT server: " + addr);
                 notificationTimeoutCounts.remove(addr);
                 Runnable wd = notificationWatchdogs.remove(addr);
@@ -2446,7 +2504,7 @@ public class NeerNetraNativeMeshManager {
                 synchronized (connectedCentrals) {
                     connectedCentrals.removeIf(d -> addr.equalsIgnoreCase(d.getAddress()));
                 }
-                emitEventToReactNative("onCentralDisconnected", addr);
+                if(wasSubscribed) emitEventToReactNative("onCentralDisconnected", addr);
             }
         }
 
@@ -2462,7 +2520,14 @@ public class NeerNetraNativeMeshManager {
                 boolean responseNeeded, int offset, byte[] value) {
             if (WRITE_CHAR_UUID.equals(characteristic.getUuid())) {
                 if (preparedWrite) {
-                    if (value != null) prepareWriteBuffer.write(value, 0, value.length);
+                    ByteArrayOutputStream prepareWriteBuffer = prepared.computeIfAbsent(device.getAddress(), k -> new ByteArrayOutputStream());
+                    if (value == null || offset != prepareWriteBuffer.size() || offset + value.length > 512) {
+                        prepared.remove(device.getAddress());
+                        if (responseNeeded && gattServer != null)
+                            gattServer.sendResponse(device, requestId, BluetoothGatt.GATT_INVALID_OFFSET, offset, null);
+                        return;
+                    }
+                    prepareWriteBuffer.write(value, 0, value.length);
                     if (responseNeeded && gattServer != null) {
                         gattServer.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value);
                     }
@@ -2481,11 +2546,16 @@ public class NeerNetraNativeMeshManager {
         public void onNotificationSent(BluetoothDevice device, int status) {
             if (device == null) return;
             String addr = device.getAddress();
-            notificationTimeoutCounts.remove(addr);
-            Runnable wd = notificationWatchdogs.remove(addr);
-            if (wd != null) mainHandler.removeCallbacks(wd);
             synchronized (isNotifying) {
+                if (!Boolean.TRUE.equals(isNotifying.get(addr))) return;
+                Runnable wd = notificationWatchdogs.remove(addr);
+                if (wd != null) mainHandler.removeCallbacks(wd);
                 isNotifying.put(addr, false);
+                if (!completeFrame(notificationQueues.get(addr), notificationTimeoutCounts, addr,
+                        status == BluetoothGatt.GATT_SUCCESS)) {
+                    mainHandler.postDelayed(() -> processNextNotification(device), 80);
+                    return;
+                }
             }
             processNextNotification(device);
         }
@@ -2495,7 +2565,30 @@ public class NeerNetraNativeMeshManager {
                 BluetoothGattDescriptor descriptor, boolean preparedWrite,
                 boolean responseNeeded, int offset, byte[] value) {
             if (CLIENT_CONFIG_UUID.equals(descriptor.getUuid())) {
-                descriptor.setValue(value);
+                String addr = device.getAddress();
+                boolean enable=java.util.Arrays.equals(value,BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
+                boolean disable=java.util.Arrays.equals(value,BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE);
+                if (offset!=0 || preparedWrite || (!enable && !disable)) {
+                    if (responseNeeded && gattServer!=null)
+                        gattServer.sendResponse(device,requestId,BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED,offset,null);
+                    return;
+                }
+                if (disable) {
+                    if(subscribers.remove(addr))emitEventToReactNative("onCentralDisconnected",addr);
+                    synchronized(connectedCentrals){connectedCentrals.remove(device);}
+                    notificationQueues.remove(addr);
+                    Runnable timer=notificationWatchdogs.remove(addr);
+                    if(timer!=null)mainHandler.removeCallbacks(timer);
+                    isNotifying.remove(addr);
+                    if(responseNeeded && gattServer!=null)
+                        gattServer.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value);
+                    return;
+                }
+                cancelPendingReverseConnect(addr);
+                synchronized(connectedCentrals){
+                    if(!connectedCentrals.contains(device))connectedCentrals.add(device);
+                }
+                if(subscribers.add(addr))emitEventToReactNative("onCentralConnected",addr);
                 Log.i(TAG, "Central subscribed CCCD: " + device.getAddress());
                 // Immediately share our HELLO/gossip so peer learns our canonical ID and routes
                 mainHandler.postDelayed(() -> {
@@ -2515,81 +2608,66 @@ public class NeerNetraNativeMeshManager {
 
         @Override
         public void onDescriptorReadRequest(BluetoothDevice device, int requestId, int offset, BluetoothGattDescriptor descriptor) {
-            byte[] val = descriptor.getValue();
-            if (val == null) val = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE;
+            byte[] val = subscribers.contains(device.getAddress())
+                ? BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE : BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE;
             if (gattServer != null) gattServer.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, val);
         }
 
         @Override
         public void onExecuteWrite(BluetoothDevice device, int requestId, boolean execute) {
-            if (execute) {
-                byte[] fullData = prepareWriteBuffer.toByteArray();
-                prepareWriteBuffer.reset();
-                if (fullData.length > 0) handleIncomingPacketFromAnyTransport(device.getAddress(), fullData);
-            } else {
-                prepareWriteBuffer.reset();
-            }
+            ByteArrayOutputStream buffered = prepared.remove(device.getAddress());
+            if (execute && buffered != null) handleIncomingRawOrSlicedWrite(device.getAddress(), buffered.toByteArray());
             if (gattServer != null) gattServer.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null);
         }
     };
 
     // ── Slice Reassembly (0x53 standard & 0x54 extended) ─────────────────────
-    private void handleIncomingRawOrSlicedWrite(String deviceAddress, byte[] value) {
-        try {
-            long now = System.currentTimeMillis();
-            for (Map.Entry<String, Long> entry : new ArrayList<>(incomingWriteTimestamps.entrySet())) {
-                if (now - entry.getValue() > 30_000L) {
-                    incomingWriteBuffers.remove(entry.getKey());
-                    incomingWriteTotals.remove(entry.getKey());
-                    incomingWriteTimestamps.remove(entry.getKey());
-                }
-            }
-
-            if (value.length >= 4 && value[0] == (byte) 0x53) {
-                int pktId = value[1] & 0xFF;
-                int seq = value[2] & 0xFF;
-                int total = value[3] & 0xFF;
-                if (total > 1 && seq < total) {
-                    reassembleSlice(deviceAddress, "S_" + deviceAddress + "_" + pktId, seq, total, value, 4, now);
-                    return;
-                }
-            } else if (value.length >= 6 && value[0] == (byte) 0x54) {
-                int pktId = value[1] & 0xFF;
-                int seq = ((value[2] & 0xFF) << 8) | (value[3] & 0xFF);
-                int total = ((value[4] & 0xFF) << 8) | (value[5] & 0xFF);
-                if (total > 1 && seq < total) {
-                    reassembleSlice(deviceAddress, "X_" + deviceAddress + "_" + pktId, seq, total, value, 6, now);
-                    return;
-                }
-            }
-            handleIncomingPacketFromAnyTransport(deviceAddress, value);
-        } catch (Exception e) {
-            Log.e(TAG, "handleIncomingRawOrSlicedWrite error: " + e.getMessage());
+    private void handleIncomingRawOrSlicedWrite(String address, byte[] value) {
+        byte[] full = frames.accept(address, value, android.os.SystemClock.elapsedRealtime());
+        if (full != null && full.length > 0 && full[0] != 0x53 && full[0] != 0x54) {
+            handleIncomingPacketFromAnyTransport(address, full);
         }
     }
 
-    private void reassembleSlice(String deviceAddress, String bufferKey, int seq, int total, byte[] frame, int headerLen, long now) {
-        Map<Integer, byte[]> buffer = incomingWriteBuffers.computeIfAbsent(bufferKey, k -> {
-            incomingWriteTotals.put(bufferKey, total);
-            incomingWriteTimestamps.put(bufferKey, now);
-            return new ConcurrentHashMap<>();
-        });
-        int sliceLen = frame.length - headerLen;
-        byte[] sliceData = new byte[sliceLen];
-        System.arraycopy(frame, headerLen, sliceData, 0, sliceLen);
-        buffer.put(seq, sliceData);
+    // A one-shot, explicit location share. Do not persist in gossip, DTN or the route table.
+    public int shareMapPin(double lat, double lng) throws Exception {
+        JSONObject data = new JSONObject().put("lat",lat).put("lng",lng).put("timestamp",System.currentTimeMillis());
+        String me = getOrCreateLocalNodeId(appContext);
+        JSONObject env = new JSONObject().put("t",PKT_MAP_PIN).put("s",me)
+            .put("sn",getLocalNodeName(appContext,me)).put("d","BROADCAST").put("bleOnly",true)
+            .put("m","pin_" + UUID.randomUUID()).put("ttl",12).put("p",data);
+        return sendBytesToAllTransports(env.toString().getBytes(StandardCharsets.UTF_8),null,null);
+    }
 
-        if (buffer.size() >= total) {
-            ByteArrayOutputStream fullOut = new ByteArrayOutputStream();
-            for (int s = 0; s < total; s++) {
-                byte[] part = buffer.get(s);
-                if (part != null) fullOut.write(part, 0, part.length);
-            }
-            incomingWriteBuffers.remove(bufferKey);
-            incomingWriteTotals.remove(bufferKey);
-            incomingWriteTimestamps.remove(bufferKey);
-            handleIncomingPacketFromAnyTransport(deviceAddress, fullOut.toByteArray());
-        }
+    private synchronized boolean saveMapPin(String id, String name, JSONObject data, boolean sos) {
+        if (data == null || id.isEmpty()) return false;
+        double lat = data.optDouble("lat"), lng = data.optDouble("lng");
+        long now = System.currentTimeMillis();
+        long at = data.optLong("timestamp",sos ? now : 0);
+        if (!Double.isFinite(lat) || !Double.isFinite(lng) || Math.abs(lat)>90 || Math.abs(lng)>180 ||
+            (lat == 0 && lng == 0) || at < now - 300000 || at > now + 30000) return false;
+        JSONObject old = mapPins.get(id);
+        if (old != null && (old.optLong("at") >= at || (old.optBoolean("sos") && !sos && old.optLong("at") > now - 300000))) return false;
+        try {
+            mapPins.put(id, new JSONObject().put("id",id).put("name",name).put("lat",lat).put("lng",lng)
+                .put("at",at).put("sos",sos));
+            return true;
+        } catch (Exception e) { return false; }
+    }
+
+    public synchronized String currentMapPins() {
+        mapPins.values().removeIf(v -> v.optLong("at") < System.currentTimeMillis() - 300000);
+        return new JSONArray(mapPins.values()).toString();
+    }
+
+    private int sendRouteFrame(String frame, String exclude) {
+        return floodBytesToAllBleLinks(frame.getBytes(StandardCharsets.UTF_8), exclude, null);
+    }
+
+    public void checkBleRoute(String target, BleRouteCheck.Result result) {
+        String id = routeCheck.start(getOrCreateLocalNodeId(appContext), target,
+                android.os.SystemClock.elapsedRealtime(), this::sendRouteFrame, result);
+        if (id != null) mainHandler.postDelayed(() -> routeCheck.timeout(id), BleRouteCheck.TIMEOUT);
     }
 
     // ── Core Packet Ingest, Routing, Alerting, & Multi-Hop Relay ─────────────
@@ -2667,6 +2745,7 @@ public class NeerNetraNativeMeshManager {
 
     public void handleIncomingPacketFromAnyTransport(String fromTransportOrDevice, byte[] fullBytes) {
         if (fullBytes == null || fullBytes.length == 0) return;
+        if (bleOnlyMode && fromTransportOrDevice != null && fromTransportOrDevice.startsWith("wifi")) return;
         if (fullBytes.length >= 4 && (fullBytes[0] == (byte) 0x53 || fullBytes[0] == (byte) 0x54)) {
             handleIncomingRawOrSlicedWrite(fromTransportOrDevice, fullBytes);
             return;
@@ -2677,6 +2756,13 @@ public class NeerNetraNativeMeshManager {
             if (seenMessageIds.size() > DEDUP_MAX_ENTRIES) pruneExpiredState();
 
             String decoded = new String(fullBytes, StandardCharsets.UTF_8).trim();
+            if (decoded.startsWith(BleRouteCheck.PREFIX)) {
+                if (fromTransportOrDevice != null && BluetoothAdapter.checkBluetoothAddress(fromTransportOrDevice)) {
+                    routeCheck.receive(getOrCreateLocalNodeId(appContext), fromTransportOrDevice,
+                        decoded, android.os.SystemClock.elapsedRealtime(), this::sendRouteFrame);
+                }
+                return;
+            }
             if (!decoded.startsWith("{")) {
                 try {
                     byte[] b64 = android.util.Base64.decode(decoded, android.util.Base64.NO_WRAP);
@@ -2691,6 +2777,7 @@ public class NeerNetraNativeMeshManager {
 
             JSONObject packet = new JSONObject(decoded);
             int type = parsePacketType(packet);
+            if(type==PKT_CACHE_CLEAR)return;
             JSONObject payloadObj = parsePayloadObj(packet);
 
             String msgId = firstNonEmpty(packet.optString("m", ""), packet.optString("msg_id", ""), packet.optString("call_id", ""));
@@ -2718,6 +2805,16 @@ public class NeerNetraNativeMeshManager {
                 payloadObj != null ? payloadObj.optString("targetNodeId", "") : "",
                 "BROADCAST"
             );
+            if (MeshDestination.addressed(type)) {
+                String envelopeTarget = firstNonEmpty(packet.optString("d"), packet.optString("dest_id"), packet.optString("to"));
+                String payloadTarget = payloadObj == null ? "" :
+                    firstNonEmpty(payloadObj.optString("targetNodeId"), payloadObj.optString("targetId"));
+                if (payloadObj != null && !payloadObj.optString("targetId").isEmpty()
+                        && !payloadTarget.equalsIgnoreCase(payloadObj.optString("targetId"))) return;
+                targetId = MeshDestination.select(envelopeTarget, payloadTarget, type);
+                if (targetId.isEmpty()) return;
+                packet.put("d", targetId);
+            }
             int ttl = packet.optInt("ttl", 1);
 
             if (msgId.isEmpty()) {
@@ -2748,7 +2845,20 @@ public class NeerNetraNativeMeshManager {
             }
 
             // Dedup cache check (5 min / 5000 entries) + Meshtastic/Trickle overhear suppression!
-            if (seenMessageIds.containsKey(msgId)) {
+            boolean directChat=type==PKT_CHAT && !senderId.isEmpty() && !"BROADCAST".equalsIgnoreCase(targetId)
+                    && !"GROUP_CALL".equalsIgnoreCase(targetId);
+            int attempt=directChat?packet.optInt("chatAttempt",0):0;
+            if(attempt<0 || attempt>2)return;
+            String receiptKey=directChat ? "chat/"+senderId+"/"+targetId+"/"+msgId : msgId;
+            if(directChat && !myNodeId.equalsIgnoreCase(targetId))receiptKey+="/"+attempt;
+            if (seenMessageIds.putIfAbsent(receiptKey, now) != null) {
+                if(directChat){
+                    // An ACK can be lost independently. A repeated delivery should never notify twice.
+                    if(myNodeId.equalsIgnoreCase(targetId) && attempt>0 &&
+                            seenMessageIds.putIfAbsent(receiptKey+"/receipt/"+attempt,now)==null)
+                        sendMeshAck(senderId,msgId,"","DELIVERED",packet.optBoolean("bleOnly"));
+                    return;
+                }
                 if (type == PKT_HELLO && !senderId.isEmpty()) {
                     MeshRoute dr = routingTable.get(senderId);
                     if (dr != null) {
@@ -2758,13 +2868,14 @@ public class NeerNetraNativeMeshManager {
                                 (fromTransportOrDevice != null && fromTransportOrDevice.startsWith("wifi:")) ? "wifi" : "ble");
                     }
                 } else if (type != PKT_HELLO && type != PKT_CACHE_DIGEST && type != PKT_CACHE_DELTA) {
-                    int heard = relayHeardCounts.computeIfAbsent(msgId, k -> new AtomicInteger(0)).incrementAndGet();
+                    Set<String> heardLinks = relayHeardFromLinks.computeIfAbsent(msgId, k -> Collections.newSetFromMap(new ConcurrentHashMap<>()));
                     if (fromTransportOrDevice != null && !fromTransportOrDevice.isEmpty()) {
-                        relayHeardFromLinks.computeIfAbsent(msgId, k -> Collections.newSetFromMap(new ConcurrentHashMap<>())).add(fromTransportOrDevice);
+                        heardLinks.add(fromTransportOrDevice);
                     }
+                    int heard = heardLinks.size();
                     int kThreshold = (type == PKT_SOS || type == PKT_QUORUM_ALERT || type == PKT_CALL_REQ || type == PKT_CACHE_ACK || type == PKT_CACHE_CLEAR || type == PKT_SILENT_WITNESS) ? 3 : MANAGED_FLOOD_K;
                     // Only suppress when we have dense surroundings (>= 4 active links); edge/bridge nodes always relay!
-                    if (heard >= kThreshold && getConnectedLinkCount() >= 4) {
+                    if (type != PKT_SOS && type != PKT_SILENT_WITNESS && type != PKT_QUORUM_ALERT && heard >= kThreshold && getConnectedLinkCount() >= 4) {
                         Runnable pending = pendingManagedRelays.remove(msgId);
                         if (pending != null) {
                             mainHandler.removeCallbacks(pending);
@@ -2775,16 +2886,26 @@ public class NeerNetraNativeMeshManager {
                 }
                 return;
             }
-            seenMessageIds.put(msgId, now);
             if (fromTransportOrDevice != null && !fromTransportOrDevice.isEmpty()) {
                 relayHeardCounts.computeIfAbsent(msgId, k -> new AtomicInteger(1));
                 relayHeardFromLinks.computeIfAbsent(msgId, k -> Collections.newSetFromMap(new ConcurrentHashMap<>())).add(fromTransportOrDevice);
             }
 
+            if (type == PKT_QUORUM_ALERT && (payloadObj==null ||
+                    !"COLLAPSE".equalsIgnoreCase(payloadObj.optString("alertType")))) return;
+            if (type == PKT_TREMOR_REPORT) {
+                MotionWindow.Sample sample=readMotion(senderId,payloadObj,now);
+                if(sample==null || "IGNORED".equals(observeMotion(sample,now)))return;
+            }
+            if (type == PKT_MAP_PIN && !saveMapPin(senderId, senderName, payloadObj, false)) return;
+            if (type == PKT_SOS) saveMapPin(senderId, senderName, payloadObj, true);
+            if (type == PKT_SAFE) mapPins.remove(senderId);
+            if (type == PKT_SILENT_WITNESS && !handleIncomingSilentWitness(senderId, payloadObj)) return;
+
             // Update transport -> canonical nodeId map
             lastRxTimestampMs = now;
             boolean isBleSource = fromTransportOrDevice != null && !fromTransportOrDevice.startsWith("wifi:") && !fromTransportOrDevice.startsWith("wifi_aware");
-            if (isBleSource && !senderId.isEmpty() && !isRawMacAddress(senderId) && (existingPath == null || existingPath.length() == 0)) {
+            if (isBleSource && !senderId.isEmpty() && !isRawMacAddress(senderId) && (existingPath == null || existingPath.length() <= 1)) {
                 macToNodeId.put(fromTransportOrDevice, senderId);
                 nodeIdToMac.put(senderId, fromTransportOrDevice);
                 pendingMacPeers.remove(fromTransportOrDevice);
@@ -2797,7 +2918,7 @@ public class NeerNetraNativeMeshManager {
 
             // Update direct/multi-hop routing table entry for sender
             if (!senderId.isEmpty() && !isRawMacAddress(senderId)) {
-                int pktHops = (type == PKT_HELLO || existingPath == null || existingPath.length() == 0) ? 1 : (existingPath.length() + 1);
+                int pktHops = (type == PKT_HELLO || existingPath == null || existingPath.length() == 0) ? 1 : (existingPath.length());
                 MeshRoute dr = routingTable.get(senderId);
                 if (dr == null) dr = new MeshRoute();
                 dr.peerId = senderId;
@@ -2808,20 +2929,22 @@ public class NeerNetraNativeMeshManager {
                 }
                 if (pktHops == 1 || dr.hopCount <= 0 || pktHops < dr.hopCount || (now - dr.lastSeen > 120_000L)) {
                     dr.hopCount = pktHops;
-                    dr.nextHop = (isBleSource && pktHops == 1) ? fromTransportOrDevice : senderId;
+                    dr.nextHop = isBleSource ? fromTransportOrDevice : senderId;
                 }
                 dr.lastSeen = now;
                 if (payloadObj != null) {
                     double pLat = payloadObj.optDouble("lat", 0.0);
                     double pLng = payloadObj.optDouble("lng", 0.0);
-                    if (Math.abs(pLat) > 0.001 || Math.abs(pLng) > 0.001) {
+                    if (type != PKT_MAP_PIN && type != PKT_TREMOR_REPORT && (Math.abs(pLat) > 0.001 || Math.abs(pLng) > 0.001)) {
                         dr.lat = pLat;
                         dr.lng = pLng;
                     }
                     int bat = payloadObj.optInt("battery", 0);
                     if (bat > 0) dr.battery = bat;
                 }
-                dr.status = (type == PKT_SOS) ? "SOS" : "SAFE";
+                if(type==PKT_SOS)dr.status="SOS";
+                else if(type==PKT_SAFE)dr.status="SAFE";
+                else if(dr.status==null)dr.status="UNKNOWN";
                 routingTable.put(senderId, dr);
                 persistRoutingTable();
 
@@ -2835,8 +2958,8 @@ public class NeerNetraNativeMeshManager {
                     int rxRssi = isBleSource && fromTransportOrDevice != null
                         ? peerRssiByMac.getOrDefault(fromTransportOrDevice, -65)
                         : -60;
-                    if (existingPath == null || existingPath.length() == 0) {
-                        recordPeerContact(senderId, dr.name, rxRssi, dr.lat, dr.lng, dr.battery > 0 ? dr.battery : 85, now);
+                    if (existingPath == null || existingPath.length() <= 1) {
+                        if (type != PKT_MAP_PIN && type != PKT_TREMOR_REPORT) recordPeerContact(senderId, dr.name, rxRssi, dr.lat, dr.lng, dr.battery > 0 ? dr.battery : 85, now);
                     }
                     if (payloadObj != null) {
                         JSONObject hbObj = payloadObj.optJSONObject("signed_hb");
@@ -2844,7 +2967,7 @@ public class NeerNetraNativeMeshManager {
                             recordSignedHeartbeatForPeer(senderId, hbObj);
                         }
                     }
-                    if (silentLedger.containsKey(senderId)) {
+                    if ((existingPath == null || existingPath.length() <= 1) && silentLedger.containsKey(senderId)) {
                         recoverSilentPeer(senderId, type == PKT_SAFE ? "PKT_SAFE" : "PACKET_RX");
                     }
                 }
@@ -2855,23 +2978,41 @@ public class NeerNetraNativeMeshManager {
 
             // Deterministic exact targeting check
             boolean isGroupOrBroadcast = targetId.isEmpty() || "BROADCAST".equalsIgnoreCase(targetId) || "GROUP_CALL".equalsIgnoreCase(targetId);
-            boolean isStrictlyForMe = !isGroupOrBroadcast && (
-                targetId.equalsIgnoreCase(myNodeId)
-                || targetId.equalsIgnoreCase("self")
-                || targetId.equalsIgnoreCase("me")
-                || (!isDefaultGenericName(myNodeName) && targetId.equalsIgnoreCase(myNodeName))
-            );
-
-            // 1. Handle packet natively (24/7 even when RN app is closed/locked!)
-            handleNativePacketAction(fromTransportOrDevice, packet, payloadObj, type, msgId, senderId, senderName, targetId, isGroupOrBroadcast, isStrictlyForMe, myNodeId);
-
-            // 2. Forward raw packet to React Native JS if alive
-            byte[] normalizedBytes = packet.toString().getBytes(StandardCharsets.UTF_8);
-            String base64 = android.util.Base64.encodeToString(normalizedBytes, android.util.Base64.NO_WRAP);
-            WritableMap params = Arguments.createMap();
-            params.putString("fromDevice", fromTransportOrDevice != null ? fromTransportOrDevice : "mesh");
-            params.putString("data", base64);
-            emitEventMapToReactNative("onPacketReceived", params);
+            boolean isStrictlyForMe = !isGroupOrBroadcast && targetId.equalsIgnoreCase(myNodeId);
+            boolean deliver = !MeshDestination.addressed(type) || MeshDestination.local(targetId, myNodeId);
+            if (type == PKT_ACK && payloadObj != null) {
+                // Intermediate relays can cancel a fallback without exposing a private packet to JS.
+                String receivedId=payloadObj.optString("ackedMsgId","");
+                ChatRetry retry=pendingChats.get(receivedId);
+                if(retry==null || (isStrictlyForMe && retry.target.equalsIgnoreCase(senderId)))
+                    cancelPendingAckFallback(receivedId);
+                if("DELIVERED".equals(payloadObj.optString("status"))){
+                    outboxBuffer.removeIf(e->receivedId.equals(e.msgId) && senderId.equalsIgnoreCase(e.targetId));
+                }
+            }
+            if (deliver && isStrictlyForMe) {
+                if (type==PKT_CALL_REQ) {
+                    if(payloadObj==null || now-payloadObj.optLong("timestamp",now)>45000)return;
+                    if(packet.optBoolean("bleOnly"))bleCallPeers.add(senderId.toLowerCase(Locale.US));
+                }
+                if (type==PKT_CALL_ACCEPT && pendingVoicePeer.equalsIgnoreCase(senderId)) {
+                    connectedVoicePeer=senderId;
+                    sendMeshAck(senderId,msgId,packet.optString("call_id"),"ANSWERED",packet.optBoolean("bleOnly"));
+                }
+                if (type==PKT_VOICE_BURST && !senderId.equalsIgnoreCase(connectedVoicePeer)) return;
+                if (type==PKT_CALL_END || type==PKT_CALL_DECLINE) clearVoicePeer(senderId);
+            }
+            if (deliver) {
+                handleNativePacketAction(fromTransportOrDevice, packet, payloadObj, type, msgId, senderId,
+                        senderName, targetId, isGroupOrBroadcast, isStrictlyForMe, myNodeId);
+                if (type != PKT_MAP_PIN) {
+                    byte[] normalizedBytes = packet.toString().getBytes(StandardCharsets.UTF_8);
+                    WritableMap params = Arguments.createMap();
+                    params.putString("fromDevice", fromTransportOrDevice != null ? fromTransportOrDevice : "mesh");
+                    params.putString("data", android.util.Base64.encodeToString(normalizedBytes, android.util.Base64.NO_WRAP));
+                    emitEventMapToReactNative("onPacketReceived", params);
+                }
+            }
 
             // 3. Multi-Hop Relay (skip 1-hop HELLO/GOSSIP, 1-hop CACHE_DIGEST, hop-by-hop CACHE_DELTA, and packets strictly destined for us!)
             if (ttl > 1 && type != PKT_HELLO && type != PKT_CACHE_DIGEST && type != PKT_CACHE_DELTA && !isStrictlyForMe) {
@@ -2887,6 +3028,7 @@ public class NeerNetraNativeMeshManager {
                 }
                 packet.put("path", pathArr);
 
+                final String relayDestination = targetId;
                 final byte[] relayedBytes = packet.toString().getBytes(StandardCharsets.UTF_8);
                 if (isGroupOrBroadcast) {
                     // Meshtastic RSSI-weighted Managed Flood contention window (outer edge nodes win race!)
@@ -2901,7 +3043,7 @@ public class NeerNetraNativeMeshManager {
                         pendingManagedRelays.remove(fMsgId);
                         Set<String> excludeSet = relayHeardFromLinks.getOrDefault(fMsgId, Collections.emptySet());
                         int bleSent = floodBytesExcludingSet(relayedBytes, fFrom, excludeSet);
-                        if (!bleOnlyMode) {
+                        if (!bleOnlyMode && !packet.optBoolean("bleOnly")) {
                             try {
                                 String excludeIp = (fFrom != null && fFrom.startsWith("wifi:")) ? fFrom.substring(5) : null;
                                 NeerNetraWifiMeshManager wifi = NeerNetraWifiMeshManager.getInstance(appContext);
@@ -2918,7 +3060,7 @@ public class NeerNetraNativeMeshManager {
                 } else {
                     // Private 1-to-1 call/chat: directed nextHop first + 1.2s ACK fallback!
                     Log.i(TAG, "Directed relay pkt type=" + type + " id=" + msgId + " target=" + targetId + " ttl " + ttl + "->" + newTtl + " (hops=" + pathArr.length() + ")");
-                    sendBytesToAllTransports(relayedBytes, fromTransportOrDevice, targetId);
+                    sendBytesToAllTransports(relayedBytes, fromTransportOrDevice, relayDestination);
                 }
             }
         } catch (Exception e) {
@@ -2937,6 +3079,7 @@ public class NeerNetraNativeMeshManager {
                 String addr = device.getAddress();
                 if (sourceExclude != null && sourceExclude.equalsIgnoreCase(addr)) continue;
                 if (heardExclude != null && heardExclude.contains(addr)) continue;
+                if (!subscribers.contains(addr)) continue;
                 enqueueCentralNotification(device, data);
                 bleSent++;
             }
@@ -3021,9 +3164,13 @@ public class NeerNetraNativeMeshManager {
             String nId = firstNonEmpty(n.optString("peer_id", ""), n.optString("id", ""));
             String nName = n.optString("name", "");
             if (nId.isEmpty() || isRawMacAddress(nId) || nId.equalsIgnoreCase(myNodeId) || isTestOrSimulatedPeer(nId, nName)) continue;
+            // Preserve the original observation time. Repeating gossip cannot keep an absent phone live.
+            long observed = n.optLong("last_seen",0);
+            if (observed<=now-ROUTE_MAX_AGE_MS || observed>now+5000) continue;
             int nHop = n.optInt("hop_count", n.optInt("hops", 1)) + 1;
-            if (nHop > MAX_HOP_COUNT) continue;
+            if (nHop < 2 || nHop > MAX_HOP_COUNT) continue;
             MeshRoute existing = routingTable.get(nId);
+            if(existing!=null && existing.lastSeen>=observed)continue;
             boolean isFreshDirect = existing != null && existing.hopCount == 1 && (now - existing.lastSeen < 180_000L);
             boolean shouldUpdate = (existing == null)
                     || (!isFreshDirect && (nHop < existing.hopCount || (existing.nextHop != null && existing.nextHop.equals(senderId)) || (now - existing.lastSeen > 180_000L)));
@@ -3033,10 +3180,10 @@ public class NeerNetraNativeMeshManager {
                 rr.name = !nName.isEmpty() ? nName : (rr.name != null ? rr.name : "Citizen [" + idSuffix(nId) + "]");
                 rr.hopCount = nHop;
                 rr.nextHop = senderId;
-                rr.lastSeen = now;
+                rr.lastSeen = Math.min(now,observed);
                 rr.lat = n.optDouble("lat", rr.lat);
                 rr.lng = n.optDouble("lng", rr.lng);
-                rr.battery = n.optInt("battery", 80);
+                rr.battery = n.optInt("battery", 0);
                 rr.status = n.optString("status", "SAFE");
                 routingTable.put(nId, rr);
                 persistRoutingTable();
@@ -3047,6 +3194,12 @@ public class NeerNetraNativeMeshManager {
                 applyPeerWitness(nId, senderId, witnessTs);
             }
         }
+    }
+
+    private void clearVoicePeer(String id) {
+        bleCallPeers.remove(id.toLowerCase(Locale.US));
+        if(id.equalsIgnoreCase(connectedVoicePeer))connectedVoicePeer="";
+        if(id.equalsIgnoreCase(pendingVoicePeer))pendingVoicePeer="";
     }
 
     private void handleNativePacketAction(
@@ -3078,8 +3231,13 @@ public class NeerNetraNativeMeshManager {
                 );
                 String ackStatus = payloadObj != null ? payloadObj.optString("status", "DELIVERED") : "DELIVERED";
                 if (!ackedMsgId.isEmpty()) {
+                    ChatRetry retry=pendingChats.get(ackedMsgId);
+                    if(retry!=null){
+                        if(!"DELIVERED".equals(ackStatus) || !retry.target.equalsIgnoreCase(senderId))return;
+                        pendingChats.remove(ackedMsgId,retry);
+                        mainHandler.removeCallbacks(retry);
+                    }
                     cancelPendingAckFallback(ackedMsgId);
-                    outboxBuffer.removeIf(e -> ackedMsgId.equals(e.msgId));
                     try {
                         WritableMap map = Arguments.createMap();
                         map.putString("ackedMsgId", ackedMsgId);
@@ -3102,7 +3260,7 @@ public class NeerNetraNativeMeshManager {
                 boolean matchesActiveCallId = !activeCallId.isEmpty() && callId.equalsIgnoreCase(activeCallId);
                 boolean matchesGroupEnd = isGroupOrBroadcast && isGroupCallActive && ("GROUP_CALL".equalsIgnoreCase(targetId) || "BROADCAST".equalsIgnoreCase(targetId));
 
-                if (!isStrictlyForMe && !matchesActiveCaller && !matchesActiveCallId && !matchesGroupEnd) {
+                if ((!activeCallerId.isEmpty() || !isStrictlyForMe) && !matchesActiveCaller && !matchesActiveCallId && !matchesGroupEnd) {
                     Log.i(TAG, "Ignoring unrelated CALL_END/DECLINE from " + senderId + " -> " + targetId + " (relaying silently)");
                     return;
                 }
@@ -3112,10 +3270,7 @@ public class NeerNetraNativeMeshManager {
             }
 
             case PKT_CALL_REQ: {
-                boolean isGroup = "GROUP_CALL".equalsIgnoreCase(targetId)
-                        || (payloadObj != null && payloadObj.optBoolean("isGroupCall", false))
-                        || packet.optBoolean("isGroupCall", false)
-                        || isGroupOrBroadcast;
+                boolean isGroup = "GROUP_CALL".equalsIgnoreCase(targetId);
 
                 // Intermediate relay nodes MUST stay silent on private 1-to-1 calls!
                 if (!isGroup && !isStrictlyForMe) {
@@ -3125,7 +3280,7 @@ public class NeerNetraNativeMeshManager {
 
                 // Send delivery ACK back across mesh (TTL 20) so caller gets immediate confirmation
                 if (!senderId.isEmpty()) {
-                    sendMeshAck(senderId, msgId, callId, "RINGING");
+                    sendMeshAck(senderId, msgId, callId, "RINGING", packet.optBoolean("bleOnly"));
                 }
 
                 Bundle b = new Bundle();
@@ -3150,7 +3305,7 @@ public class NeerNetraNativeMeshManager {
                     return;
                 }
                 if (isStrictlyForMe && !senderId.isEmpty()) {
-                    sendMeshAck(senderId, msgId, "", "DELIVERED");
+                    sendMeshAck(senderId, msgId, "", "DELIVERED", packet.optBoolean("bleOnly"));
                 }
                 String text = payloadObj != null ? payloadObj.optString("text", "") : packet.optString("text", "");
                 if (!text.isEmpty()) {
@@ -3181,9 +3336,7 @@ public class NeerNetraNativeMeshManager {
 
             case PKT_VOICE_BURST: {
                 // Play private voice bursts STRICTLY on the addressed peer (never on unknown relays!)
-                boolean isGroup = isGroupOrBroadcast
-                        || (payloadObj != null && payloadObj.optBoolean("isGroupCall", false))
-                        || packet.optBoolean("isGroupCall", false);
+                boolean isGroup = "GROUP_CALL".equalsIgnoreCase(targetId);
                 if (!isGroup && !isStrictlyForMe) {
                     return;
                 }
@@ -3192,6 +3345,7 @@ public class NeerNetraNativeMeshManager {
                     packet.optString("audio", "")
                 );
                 if (!audioData.isEmpty()) {
+                    if (isStrictlyForMe) sendMeshAck(senderId,msgId,"","VOICE_RECEIVED",packet.optBoolean("bleOnly"));
                     NeerNetraGattModule.playVoiceAudioStatic(appContext, audioData);
                     try {
                         WritableMap map = Arguments.createMap();
@@ -3201,22 +3355,6 @@ public class NeerNetraNativeMeshManager {
                         map.putBoolean("isGroupCall", isGroup);
                         emitEventMapToReactNative("onNativeVoiceBurstReceived", map);
                     } catch (Exception ignored) {}
-                }
-                break;
-            }
-
-            case PKT_TREMOR_REPORT: {
-                if (payloadObj != null) {
-                    ingestRemoteSensorReport(
-                        "LANDSLIDE",
-                        senderId,
-                        payloadObj.optDouble("lat", 0.0),
-                        payloadObj.optDouble("lng", 0.0),
-                        payloadObj.optDouble("deltaG", 0.15),
-                        payloadObj.optString("sectorId", ""),
-                        payloadObj.optInt("activeNodes", 0),
-                        payloadObj.optBoolean("simulated", false)
-                    );
                 }
                 break;
             }
@@ -3276,16 +3414,6 @@ public class NeerNetraNativeMeshManager {
                 break;
             }
 
-            case PKT_CACHE_CLEAR: {
-                if (payloadObj != null) {
-                    long remoteEpoch = payloadObj.optLong("clearEpoch", 0L);
-                    if (remoteEpoch > dtnClearEpochMs) {
-                        applyRemoteCacheClear(remoteEpoch);
-                    }
-                }
-                break;
-            }
-
             case PKT_CACHE_ACK: {
                 if (payloadObj != null) {
                     handleIncomingCacheAck(payloadObj);
@@ -3294,9 +3422,7 @@ public class NeerNetraNativeMeshManager {
             }
 
             case PKT_SILENT_WITNESS: {
-                if (payloadObj != null) {
-                    handleIncomingSilentWitness(senderId, payloadObj);
-                }
+                // Validated before native dispatch and forwarding.
                 break;
             }
 
@@ -3305,7 +3431,7 @@ public class NeerNetraNativeMeshManager {
         }
     }
 
-    private void sendMeshAck(String toPeerId, String ackedMsgId, String callId, String status) {
+    private void sendMeshAck(String toPeerId, String ackedMsgId, String callId, String status, boolean viaBle) {
         try {
             String myNodeId = getOrCreateLocalNodeId(appContext);
             String myNodeName = getLocalNodeName(appContext, myNodeId);
@@ -3316,6 +3442,7 @@ public class NeerNetraNativeMeshManager {
 
             JSONObject env = new JSONObject();
             env.put("t", PKT_ACK);
+            if (viaBle) env.put("bleOnly", true);
             env.put("type", "ACK");
             env.put("m", "ack_" + System.currentTimeMillis() + "_" + idSuffix(myNodeId));
             env.put("s", myNodeId);
@@ -3353,57 +3480,130 @@ public class NeerNetraNativeMeshManager {
         return Math.max(3, count);
     }
 
-    public String reportLocalTremor(double deltaG, long durationMs, String sectorId, int activeNodesOverride, boolean simulate, boolean forceQuorum) {
-        String myNodeId = getOrCreateLocalNodeId(appContext);
-        if (!hasLocalGps) {
-            Log.w(TAG, "[QuorumEngine] Skipping local tremor broadcast without a real GPS fix.");
-            return "NO_GPS";
-        }
-        double lat = localLat;
-        double lng = localLng;
-        String effSector = deriveSectorId(lat, lng, sectorId);
-        int totalNodes = activeNodesOverride > 0 ? Math.max(3, activeNodesOverride) : countNearbyActiveNodes(lat, lng, 2500.0);
-        // Auto-arm emergency cache when offline so node locations propagate automatically
-        if (!hasValidatedInternet) {
-            setZoneDisasterActive(true, "LOCAL_TREMOR");
-        }
+    // One observation per Android node, never an evacuation order.
+    private final MotionWindow motion = new MotionWindow();
+    private final AtomicBoolean uploadingMotion = new AtomicBoolean();
+    private volatile long localFixMs, lastMotionNotice;
+    private static final String MOTION_OUTBOX = "motion_pending_v2";
 
-        // Broadcast TREMOR_REPORT (t=12) across mesh (TTL=16)
+    private int activeMotionNodes(double lat,double lng,long now) {
+        Set<String> ids = new HashSet<>();
+        ids.add(getOrCreateLocalNodeId(appContext).toLowerCase(Locale.US));
+        for (MeshRoute r : routingTable.values()) {
+            if (r.peerId==null || !r.peerId.matches("dev_[a-zA-Z0-9_-]{4,60}") || now-r.lastSeen>=60000) continue;
+            boolean located = Math.abs(r.lat)>=0.001 || Math.abs(r.lng)>=0.001;
+            // Recent unlocated mesh members contribute to the estimated denominator only.
+            if (!located || isWithinMeters(lat,lng,r.lat,r.lng,2500))
+                ids.add(r.peerId.toLowerCase(Locale.US));
+        }
+        return ids.size();
+    }
+
+    private MotionWindow.Sample readMotion(String sender,JSONObject p,long now) {
+        if (p==null || sender==null || p.optBoolean("simulated") || p.optBoolean("simulate")
+                || p.optBoolean("forceQuorum") || p.optBoolean("force_quorum")) return null;
+        MotionWindow.Sample s=new MotionWindow.Sample(sender,p.optLong("timestamp"),p.optDouble("lat"),
+                p.optDouble("lng"),p.optDouble("deltaG"),p.optLong("durationMs"),p.optInt("activeNodes"));
+        return s.valid(now)?s:null;
+    }
+
+    public String reportLocalTremor(double deltaG,long durationMs,String sectorId,int activeNodesOverride,
+            boolean simulate,boolean forceQuorum) {
+        if (simulate || forceQuorum || activeNodesOverride!=0) return "IGNORED";
+        long now=System.currentTimeMillis();
+        if (now-localFixMs>120000) tryRefreshOsLastKnownGps();
+        if (!hasLocalGps || now-localFixMs>120000 || localFixMs>now+5000 || localGpsAcc>100) return "NO_GPS";
+        String me=getOrCreateLocalNodeId(appContext);
         try {
-            JSONObject p = new JSONObject();
-            p.put("lat", lat);
-            p.put("lng", lng);
-            p.put("deltaG", deltaG);
-            p.put("durationMs", durationMs);
-            p.put("sectorId", effSector);
-            p.put("activeNodes", totalNodes);
-            p.put("simulated", simulate);
-            p.put("timestamp", System.currentTimeMillis());
+            JSONObject p=new JSONObject().put("lat",localLat).put("lng",localLng).put("timestamp",now)
+                .put("durationMs",durationMs).put("deltaG",deltaG)
+                .put("activeNodes",activeMotionNodes(localLat,localLng,now));
+            MotionWindow.Sample s=readMotion(me,p,now);
+            if(s==null)return "INVALID";
+            String status=observeMotion(s,now);
+            JSONObject env=new JSONObject().put("t",PKT_TREMOR_REPORT).put("type","TREMOR_REPORT")
+                .put("m","motion_"+UUID.randomUUID()).put("s",me).put("sn",getLocalNodeName(appContext,me))
+                .put("d","BROADCAST").put("ttl",CALL_TTL).put("p",p.toString());
+            sendBytesToAllTransports(env.toString().getBytes(StandardCharsets.UTF_8),null,null);
+            return status;
+        } catch(Exception error) {return "ERROR";}
+    }
 
-            JSONObject env = new JSONObject();
-            env.put("t", PKT_TREMOR_REPORT);
-            env.put("type", "TREMOR_REPORT");
-            env.put("m", "trm_" + System.currentTimeMillis() + "_" + idSuffix(myNodeId));
-            env.put("s", myNodeId);
-            env.put("sn", getLocalNodeName(appContext, myNodeId));
-            env.put("d", "BROADCAST");
-            env.put("ttl", CALL_TTL);
-            env.put("p", p.toString());
-            sendBytesToAllTransports(env.toString().getBytes(StandardCharsets.UTF_8), null, null);
-        } catch (Exception e) {
-            Log.w(TAG, "Error broadcasting TREMOR_REPORT: " + e.getMessage());
+    private synchronized String observeMotion(MotionWindow.Sample sample,long now) {
+        MotionWindow.Group group=motion.ingest(sample,now);
+        if(group==null)return "IGNORED";
+        try {
+            JSONObject row=new JSONObject().put("device_id",sample.id).put("timestamp",sample.at)
+                .put("lat",sample.lat).put("lng",sample.lng).put("tremor_g",sample.g)
+                .put("duration_s",sample.duration/1000.0).put("total_active_phones",sample.population);
+            appContext.getSharedPreferences(MOTION_OUTBOX,Context.MODE_PRIVATE)
+                .edit().putString(sample.id,row.toString()).apply();
+        }catch(Exception ignored){}
+        if(group.count<group.threshold())return "PENDING";
+        if(now-lastMotionNotice>=MotionWindow.WINDOW && hasLocalGps && now-localFixMs<=120000 &&
+                isWithinMeters(localLat,localLng,group.anchor.lat,group.anchor.lng,MotionWindow.RADIUS)) {
+            lastMotionNotice=now;
+            try {
+                WritableMap msg=Arguments.createMap();
+                msg.putString("alertType","LANDSLIDE");
+                msg.putBoolean("localReview",true);
+                msg.putInt("affectedCount",group.count);
+                msg.putInt("totalNodes",group.population);
+                msg.putInt("quorumThreshold",group.threshold());
+                emitEventMapToReactNative("onNativeQuorumAlert",msg);
+            }catch(Exception ignored){}
         }
+        return "QUORUM_REACHED";
+    }
 
-        if (forceQuorum) {
-            int thr = Math.max(2, (int) Math.ceil(totalNodes / 3.0));
-            broadcastQuorumAlert(
-                "LANDSLIDE", lat, lng, 2500.0, effSector, thr, totalNodes, thr,
-                "⛰️ LANDSLIDE CONFIRMED (1/3RD CONSENSUS)",
-                "Sector " + effSector + ": " + thr + "/" + totalNodes + " devices detected sustained harmonic tremors — EVACUATE NOW!"
-            );
-            return "CONFIRMED";
-        }
-        return ingestRemoteSensorReport("LANDSLIDE", myNodeId, lat, lng, deltaG, effSector, totalNodes, simulate);
+    // Persist pending samples over app restarts. Expired observations are never re-timestamped.
+    private synchronized void removeMotion(String id,String raw) {
+        SharedPreferences prefs=appContext.getSharedPreferences(MOTION_OUTBOX,Context.MODE_PRIVATE);
+        if(raw.equals(prefs.getString(id,"")))prefs.edit().remove(id).apply();
+    }
+    private void flushMotion() {
+        motion.prune(System.currentTimeMillis());
+        SharedPreferences prefs=appContext.getSharedPreferences(MOTION_OUTBOX,Context.MODE_PRIVATE);
+        if (prefs.getAll().isEmpty() || !uploadingMotion.compareAndSet(false,true))return;
+        meshExecutor.execute(()->{
+            HttpURLConnection conn=null;
+            try {
+                long now=System.currentTimeMillis();
+                Map<String,String> batch=new HashMap<>();
+                JSONArray rows=new JSONArray();
+                for(Map.Entry<String,?> item:prefs.getAll().entrySet()){
+                    String raw=String.valueOf(item.getValue());
+                    try {
+                        JSONObject row=new JSONObject(raw);
+                        long age=now-row.optLong("timestamp");
+                        if(age>=MotionWindow.WINDOW || age< -5000){removeMotion(item.getKey(),raw);continue;}
+                        if(rows.length()<64){rows.put(row); batch.put(item.getKey(),raw);}
+                    } catch(Exception e){removeMotion(item.getKey(),raw);}
+                }
+                if(rows.length()==0||!hasReachableNetworkForUpload())return;
+                String base=getBackendGatewayUrl();
+                if(base==null||base.trim().isEmpty())base="https://data-sih-three.vercel.app";
+                URL url=new URL(base.replaceAll("/+$","")+"/api/landslide/report");
+                if(!"https".equalsIgnoreCase(url.getProtocol()))return;
+                conn=(HttpURLConnection)url.openConnection();
+                conn.setInstanceFollowRedirects(false);
+                conn.setRequestMethod("POST");conn.setDoOutput(true);
+                conn.setConnectTimeout(3500);conn.setReadTimeout(8500);
+                conn.setRequestProperty("Content-Type","application/json");
+                byte[] bytes=new JSONObject().put("reports",rows).toString().getBytes(StandardCharsets.UTF_8);
+                try(java.io.OutputStream out=conn.getOutputStream()){out.write(bytes);}
+                if(conn.getResponseCode()==200){
+                    StringBuilder response=new StringBuilder();
+                    try(java.io.BufferedReader in=new java.io.BufferedReader(new java.io.InputStreamReader(conn.getInputStream(),StandardCharsets.UTF_8))){
+                        char[] buf=new char[2048]; int n;
+                        while((n=in.read(buf))!=-1&&response.length()<131072)response.append(buf,0,n);
+                    }
+                    JSONObject ack=new JSONObject(response.toString());
+                    if(ack.optBoolean("success")&&ack.optLong("window_ms")==MotionWindow.WINDOW)batch.forEach(this::removeMotion);
+                }
+            }catch(Exception ignored){ /* Retry on the next 6 s tick within the original window. */ }
+            finally {if(conn!=null)conn.disconnect();uploadingMotion.set(false);}
+        });
     }
 
     public String reportLocalCollapse(double peakG, long freeFallMs, String sectorId, int activeNodesOverride, boolean simulate, boolean forceQuorum) {
@@ -3545,6 +3745,7 @@ public class NeerNetraNativeMeshManager {
     }
 
     private void handleIncomingQuorumAlert(JSONObject p) {
+        if (!"COLLAPSE".equalsIgnoreCase(p.optString("alertType")))return;
         String alertType = p.optString("alertType", "LANDSLIDE").toUpperCase(Locale.US);
         double lat = p.optDouble("lat", 0.0);
         double lng = p.optDouble("lng", 0.0);
@@ -3826,11 +4027,11 @@ public class NeerNetraNativeMeshManager {
         return n;
     }
 
-    public synchronized boolean recordLocalDtnSnapshot(boolean isSos, String reason, double lat, double lng, double acc) {
+    public synchronized boolean recordLocalDtnSnapshot(boolean isSos, String reason, double lat, double lng, double acc, long fixAt) {
         if (Math.abs(lat) > 0.001 || Math.abs(lng) > 0.001) {
-            setLocalLocation(lat, lng, acc);
+            if(fixAt>0)setLocalFix(lat,lng,acc,fixAt);
         }
-        return recordLocalDtnSnapshotInternal(isSos, reason, acc, true);
+        return recordLocalDtnSnapshotInternal(isSos, reason, localGpsAcc, true);
     }
 
     private synchronized boolean recordLocalDtnSnapshotInternal(boolean isSos, String reason, double acc, boolean forceRecord) {
@@ -3869,6 +4070,9 @@ public class NeerNetraNativeMeshManager {
                 useAcc = localGpsAcc;
             }
         }
+        stale=localFixMs<=0 || System.currentTimeMillis()-localFixMs>120000L ||
+                localFixMs>System.currentTimeMillis()+5000L || useAcc>250;
+        if(!isSos && stale)return false;
         if (existing != null && (Math.abs(useLat) < 0.001 && Math.abs(useLng) < 0.001)
                 && (Math.abs(existing.la) > 0.001 || Math.abs(existing.ln) > 0.001)) {
             useLat = existing.la;
@@ -3946,10 +4150,12 @@ public class NeerNetraNativeMeshManager {
             Log.w(TAG, "[Crypto] DTN sign/seal skipped: " + e.getMessage());
         }
 
+        if (!finalIsSos && (entry.ct == null || entry.ct.isEmpty() || entry.sig == null || entry.sig.isEmpty())) return false;
         dtnCache.put(myNodeId, entry);
-        if (finalIsSos) activeSosIds.add(myNodeId);
+        if (finalIsSos) activeSosIds.add(myNodeId);else activeSosIds.remove(myNodeId);
+        reportedReceipts.remove(myNodeId);
         enforceDtnEvictionLimit();
-        persistDtnCacheAtomic();
+        boolean saved = persistDtnCacheAtomic();
         evaluateDtnState();
         emitDtnCacheUpdated();
 
@@ -3959,7 +4165,7 @@ public class NeerNetraNativeMeshManager {
         if (hasValidatedInternet && hasDirtyDtnEntries()) {
             flushDtnCacheNow();
         }
-        return true;
+        return saved;
     }
 
     private void recordSosForDtn(String victimId, String victimName, JSONObject payloadObj) {
@@ -3983,8 +4189,10 @@ public class NeerNetraNativeMeshManager {
         entry.path.add(idSuffix(getOrCreateLocalNodeId(appContext)));
         entry.ack = false;
 
-        activeSosIds.add(victimId);
-        mergeDtnEntry(entry, victimId, true);
+        // Never invent a higher sequence for an existing signed observation.
+        if(prev!=null&&!prev.sig.isEmpty())return;
+        if(!mergeDtnEntry(entry,victimId,true))return;
+        persistDtnCacheAtomic();
         if (hasValidatedInternet) {
             flushDtnCacheNow();
         } else {
@@ -4049,7 +4257,8 @@ public class NeerNetraNativeMeshManager {
                 inc.sigStatus = (vr == 1) ? "VERIFIED" : "LEGACY_UNSIGNED";
             }
         } catch (Exception e) {
-            Log.w(TAG, "[Crypto] verify skipped: " + e.getMessage());
+            Log.w(TAG, "[Crypto] DTN validation unavailable");
+            return false;
         }
 
         boolean incIsSos = "SOS".equalsIgnoreCase(inc.st);
@@ -4073,7 +4282,8 @@ public class NeerNetraNativeMeshManager {
         }
 
         // LWW-CRDT merge check
-        if (local != null) {
+        if(local!=null&&!"LEGACY_UNSIGNED".equals(local.sigStatus)&&"LEGACY_UNSIGNED".equals(inc.sigStatus))return false;
+        if (local != null && !("LEGACY_UNSIGNED".equals(local.sigStatus)&&!"LEGACY_UNSIGNED".equals(inc.sigStatus))) {
             boolean newerSeq = inc.seq > local.seq;
             boolean sameSeqNewerTs = (inc.seq == local.seq && inc.ts > local.ts);
             boolean sosUpgrade = incIsSos && !"SOS".equals(local.st) && Math.abs(inc.ts - local.ts) <= 60L;
@@ -4084,15 +4294,13 @@ public class NeerNetraNativeMeshManager {
 
         // Never let a periodic non-SOS snapshot downgrade an existing active SOS entry
         boolean incExplicitSafe = inc.sos != null && inc.sos.toUpperCase(Locale.US).contains("SAFE_CONFIRM");
-        if (local != null && "SOS".equalsIgnoreCase(local.st) && !incIsSos && !incExplicitSafe) {
-            inc.st = "SOS";
-            inc.sos = local.sos;
-            incIsSos = true;
+        if (local != null && "SOS".equalsIgnoreCase(local.st) && !incIsSos && (!incExplicitSafe || !"VERIFIED".equals(inc.sigStatus))) {
+            return false; // Retain the original SOS without rewriting signed fields.
         }
 
         // Never overwrite valid non-zero GPS with 0,0 or degraded indoor jump (>250m)
         // Skip mixing plaintext local coords into sealed privacy-protected entries!
-        if (!incIsSealed) {
+        if (!incIsSealed && "LEGACY_UNSIGNED".equals(inc.sigStatus)) {
             boolean incHasValidGps = (Math.abs(inc.la) > 0.001 || Math.abs(inc.ln) > 0.001);
             boolean localHasValidGps = local != null && (Math.abs(local.la) > 0.001 || Math.abs(local.ln) > 0.001);
             if (localHasValidGps && (!incHasValidGps || (inc.acc > 250.0 && local.acc <= 250.0))) {
@@ -4122,10 +4330,12 @@ public class NeerNetraNativeMeshManager {
             }
         }
 
+        if(inc.ack)reportedReceipts.put(inc.id,inc.seq);else reportedReceipts.remove(inc.id);
+        inc.ack=false;
         dtnCache.put(inc.id, inc);
-        if (incIsSos && !inc.ack) activeSosIds.add(inc.id);
+        if (incIsSos) activeSosIds.add(inc.id);else activeSosIds.remove(inc.id);
         enforceDtnEvictionLimit();
-        persistDtnCacheAtomic();
+        // The caller commits the whole received delta once.
         return true;
     }
 
@@ -4149,16 +4359,19 @@ public class NeerNetraNativeMeshManager {
             }
             if (victim == null) break;
             dtnCache.remove(victim.id);
+            activeSosIds.remove(victim.id);
+            reportedReceipts.remove(victim.id);
         }
     }
 
-    private void pruneDtnCache() {
+    private synchronized void pruneDtnCache() {
         long cutoffSec = (System.currentTimeMillis() - DTN_MAX_AGE_MS) / 1000L;
         boolean changed = false;
         Iterator<Map.Entry<String, DtnCacheEntry>> it = dtnCache.entrySet().iterator();
         while (it.hasNext()) {
             DtnCacheEntry e = it.next().getValue();
-            if (e == null || e.ts < cutoffSec) {
+            if (e == null || !DtnDelivery.current(e.ts,System.currentTimeMillis(),dtnClearEpochMs)) {
+                if(e!=null){activeSosIds.remove(e.id);reportedReceipts.remove(e.id);}
                 it.remove();
                 changed = true;
             }
@@ -4178,7 +4391,7 @@ public class NeerNetraNativeMeshManager {
             if (e == null) continue;
             if (e.ts > maxTs) maxTs = e.ts;
             if (!e.ack && "SOS".equals(e.st)) dirtySos++;
-            String token = e.id + ":" + e.seq + ":" + (e.ack ? 1 : 0);
+            String token = e.id + ":" + e.seq + ":" + e.ts + ":" + e.st;
             keys.add(token);
             bucketKeys[fnv1aBucket(e.id, DTN_BUCKET_COUNT)].add(token);
         }
@@ -4198,7 +4411,7 @@ public class NeerNetraNativeMeshManager {
             p.put("count", dtnCache.size());
             p.put("dirty", countDirtyEntries());
             p.put("dirtySos", dirtySos);
-            p.put("clr", dtnClearEpochMs);
+            // Clear watermarks are never propagated to other phones.
             p.put("hash8", hash8);
             p.put("b", bucketsArr); // 8-bucket Merkle-style summary (cuts re-sync up to 87.5% for 500-node circles!)
             if (!disasterReason.isEmpty() && countDirtyEntries() > 0) p.put("reason", disasterReason);
@@ -4234,7 +4447,8 @@ public class NeerNetraNativeMeshManager {
             for (String p : providers) {
                 try {
                     Location loc = lm.getLastKnownLocation(p);
-                    if (loc == null) continue;
+                    if (loc == null || loc.isFromMockProvider() || loc.getTime()<localFixMs ||
+                        loc.getTime()>System.currentTimeMillis()+5000L || System.currentTimeMillis()-loc.getTime()>120000L) continue;
                     if (Math.abs(loc.getLatitude()) < 0.001 && Math.abs(loc.getLongitude()) < 0.001) continue;
                     if (best == null || loc.getTime() > best.getTime()) {
                         best = loc;
@@ -4242,6 +4456,7 @@ public class NeerNetraNativeMeshManager {
                 } catch (SecurityException ignored) {}
             }
             if (best != null) {
+                this.localFixMs = best.getTime();
                 this.localLat = best.getLatitude();
                 this.localLng = best.getLongitude();
                 this.localGpsAcc = best.hasAccuracy() ? best.getAccuracy() : 35.0;
@@ -4252,138 +4467,20 @@ public class NeerNetraNativeMeshManager {
         return false;
     }
 
-    public synchronized WritableMap simulateFloodCache(boolean includeSos) {
-        String myNodeId = getOrCreateLocalNodeId(appContext);
-        long nowMs = System.currentTimeMillis();
-        this.manualDisasterMode = true;
-        this.manualDisasterStartedMs = nowMs;
-        this.disasterReason = includeSos ? "SIM_FLOOD_SOS" : "SIM_FLOOD_DEMO";
-        this.disasterLastSignalMs = nowMs;
-        try {
-            appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putBoolean("manual_disaster_cache_mode", true)
-                .putLong("manual_disaster_started_ms", nowMs)
-                .apply();
-        } catch (Exception ignored) {}
-
-        // Use real GPS (or OS last-known fix) — NEVER invent fake Mathura coordinates!
-        if (!hasLocalGps || (Math.abs(localLat) < 0.001 && Math.abs(localLng) < 0.001)) {
-            tryRefreshOsLastKnownGps();
-        }
-        double useLat = localLat;
-        double useLng = localLng;
-        double useAcc = localGpsAcc;
-        boolean usedFallbackGps = !hasLocalGps || (Math.abs(useLat) < 0.001 && Math.abs(useLng) < 0.001);
-        if (usedFallbackGps) {
-            Log.w(TAG, "[DTN] No real GPS fix on this phone yet; caching entry as stale/no-fix instead of fake Mathura coords");
-        }
-
-        // Force a fresh local snapshot (bumping seq+1 so it propagates & uploads even after prior ACK)
-        recordLocalDtnSnapshotInternal(includeSos, includeSos ? "SIM_FLOOD_SOS" : "SIM_FLOOD_DEMO", useAcc, true);
-        DtnCacheEntry mine = dtnCache.get(myNodeId);
-        if (mine != null && usedFallbackGps) {
-            mine.isStaleGps = true;
-            persistDtnCacheAtomic();
-        }
-        refreshConnectivitySnapshot();
-        evaluateDtnState();
-        // Reset Trickle immediately so nearby phones pull the simulated flood cache within <1s!
-        dtnTrickleIntervalMs = TRICKLE_IMIN_MS;
-        dtnTrickleMatchCount.set(0);
-        sendCacheDigest(null);
-        emitDtnCacheUpdated();
-        Log.i(TAG, "[DTN] Simulated flood cache snapshot seq=" + localDtnSeq + " sos=" + includeSos + " lat=" + useLat + " lng=" + useLng + " fallbackGps=" + usedFallbackGps);
+    public synchronized WritableMap simulateFloodCache(boolean ignored) {
+        // Compatibility with old JS bundles. A field build cannot inject drill data.
         return getDtnCacheStatusMap();
     }
 
     public synchronized WritableMap clearDtnCache() {
-        long nowMs = System.currentTimeMillis();
-        dtnClearEpochMs = Math.max(dtnClearEpochMs + 1L, nowMs);
-        resetLocalDtnStateLocked(dtnClearEpochMs);
-        broadcastCacheClear(dtnClearEpochMs);
-        // When online, also clear the cloud portal so cleared entries never bounce back!
-        if (hasReachableNetworkForUpload()) {
-            dtnUploadExecutor.execute(() -> {
-                String base = (lastWorkingGatewayUrl != null && !lastWorkingGatewayUrl.isEmpty())
-                        ? lastWorkingGatewayUrl
-                        : "https://data-sih-three.vercel.app";
-                HttpURLConnection conn = null;
-                try {
-                    URL url = new URL(base + "/api/mesh/sync-cache");
-                    conn = (HttpURLConnection) url.openConnection();
-                    conn.setRequestMethod("DELETE");
-                    conn.setConnectTimeout(3000);
-                    conn.setReadTimeout(4000);
-                    int code = conn.getResponseCode();
-                    Log.i(TAG, "[DTN] Propagated portal DELETE /api/mesh/sync-cache -> HTTP " + code);
-                } catch (Exception e) {
-                    Log.w(TAG, "[DTN] Portal DELETE failed: " + e.getMessage());
-                } finally {
-                    if (conn != null) conn.disconnect();
-                }
-            });
-        }
-        Log.i(TAG, "[DTN] Cleared local DTN cache & broadcast CACHE_CLEAR epoch=" + dtnClearEpochMs);
-        return getDtnCacheStatusMap();
-    }
-
-    private synchronized void applyRemoteCacheClear(long remoteEpochMs) {
-        if (remoteEpochMs <= dtnClearEpochMs) return;
-        dtnClearEpochMs = remoteEpochMs;
-        resetLocalDtnStateLocked(remoteEpochMs);
-        Log.i(TAG, "[DTN] Applied remote CACHE_CLEAR epoch=" + remoteEpochMs + " (cache wiped & disarmed)");
-    }
-
-    private void resetLocalDtnStateLocked(long epochMs) {
-        dtnCache.clear();
-        activeSosIds.clear();
-        neighborNewIdQuota.clear();
-        lastDigestReplyByPeer.clear();
-        manualDisasterMode = false;
-        manualDisasterStartedMs = 0L;
-        zoneDisasterActive = false;
-        disasterReason = "";
-        disasterLastSignalMs = 0L;
-        lastDtnUploadAtMs = 0L;
-        lastDtnUploadedCount = 0;
-        lastDtnUploadError = "";
-        lastGatewayId = "";
-        consecutiveUploadFailures.set(0);
-        dtnNextUploadAllowedMs = 0L;
-        dtnTrickleIntervalMs = TRICKLE_IMIN_MS;
-        dtnTrickleMatchCount.set(0);
-        try {
-            appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putBoolean("manual_disaster_cache_mode", false)
-                .putLong("manual_disaster_started_ms", 0L)
-                .putLong("dtn_clear_epoch_ms", epochMs)
-                .apply();
-        } catch (Exception ignored) {}
-        persistDtnCacheAtomic();
+        // A citizen can remove only this handset's confirmed copies. Leave every pending
+        // report and every active SOS intact. Never issue a radio or cloud wipe.
+        dtnCache.entrySet().removeIf(it->it.getValue().ack&&!"SOS".equals(it.getValue().st));
+        reportedReceipts.keySet().retainAll(dtnCache.keySet());
+        if(persistDtnCacheAtomic())dtnDisk.forgetPrevious();
         evaluateDtnState();
         emitDtnCacheUpdated();
-    }
-
-    private void broadcastCacheClear(long epochMs) {
-        try {
-            String myNodeId = getOrCreateLocalNodeId(appContext);
-            JSONObject p = new JSONObject();
-            p.put("clearEpoch", epochMs);
-            JSONObject env = new JSONObject();
-            env.put("t", PKT_CACHE_CLEAR);
-            env.put("type", "CACHE_CLEAR");
-            env.put("m", "ccl_" + epochMs + "_" + rollingDtnMsgSeq.incrementAndGet() + "_" + pathToken(myNodeId));
-            env.put("s", myNodeId);
-            env.put("sn", getLocalNodeName(appContext, myNodeId));
-            env.put("d", "BROADCAST");
-            env.put("ttl", 24);
-            env.put("p", p.toString());
-            sendBytesToAllTransports(env.toString().getBytes(StandardCharsets.UTF_8), null, null);
-        } catch (Exception e) {
-            Log.w(TAG, "[DTN] broadcastCacheClear error: " + e.getMessage());
-        }
+        return getDtnCacheStatusMap();
     }
 
     private byte[] buildCacheDigestBytes() {
@@ -4416,19 +4513,8 @@ public class NeerNetraNativeMeshManager {
 
     private void handleIncomingCacheDigest(String fromTransport, String senderId, JSONObject peerDigest) {
         if (peerDigest == null) return;
-        // Synchronize clear epoch FIRST so cleared caches stay cleared across the entire mesh!
-        long peerClr = peerDigest.optLong("clr", 0L);
-        if (peerClr > dtnClearEpochMs) {
-            applyRemoteCacheClear(peerClr);
-        }
-        int peerCount = peerDigest.optInt("count", 0);
-        long peerMaxTs = peerDigest.optLong("maxTs", 0L);
-        if (dtnClearEpochMs > peerClr && peerCount > 0 && (peerMaxTs * 1000L) <= dtnClearEpochMs) {
-            // Peer still holds deleted pre-clear data — tell it to wipe!
-            broadcastCacheClear(dtnClearEpochMs);
-            return;
-        }
-
+        int peerCount = peerDigest.optInt("count",0);
+        long peerMaxTs = peerDigest.optLong("maxTs",0L);
         JSONObject local = computeDtnDigestObj();
         String peerHash = peerDigest.optString("hash8", "");
         String localHash = local.optString("hash8", "");
@@ -4548,7 +4634,7 @@ public class NeerNetraNativeMeshManager {
         }
     }
 
-    private void handleIncomingCacheDelta(String fromTransport, String senderId, JSONObject payloadObj) {
+    private synchronized void handleIncomingCacheDelta(String fromTransport, String senderId, JSONObject payloadObj) {
         JSONArray entries = payloadObj.optJSONArray("entries");
         if (entries == null || entries.length() == 0) return;
         String reason = payloadObj.optString("reason", "");
@@ -4563,6 +4649,7 @@ public class NeerNetraNativeMeshManager {
             }
         }
         if (merged > 0) {
+            persistDtnCacheAtomic();
             // Reset Trickle timer so updated wave propagates rapidly across the 4-phone demo & 500-person circle!
             dtnTrickleIntervalMs = localBatteryPct < DTN_BATTERY_LOW_PCT ? 60_000L : TRICKLE_IMIN_MS;
             dtnTrickleMatchCount.set(0);
@@ -4585,34 +4672,33 @@ public class NeerNetraNativeMeshManager {
         }
     }
 
-    private void handleIncomingCacheAck(JSONObject payloadObj) {
-        JSONArray synced = payloadObj.optJSONArray("synced");
-        if (synced == null || synced.length() == 0) return;
-        int updated = 0;
-        for (int i = 0; i < synced.length(); i++) {
-            JSONObject s = synced.optJSONObject(i);
-            if (s == null) continue;
-            String id = s.optString("id", "").trim();
-            int ackedSeq = s.optInt("seq", 0);
-            DtnCacheEntry e = dtnCache.get(id);
-            if (e != null && !e.ack && e.seq <= ackedSeq) {
-                e.ack = true;
-                updated++;
-                if ("SOS".equals(e.st)) {
-                    activeSosIds.remove(id);
-                }
-            }
+    private synchronized void handleIncomingCacheAck(JSONObject p) {
+        // A relay can report a delivery, but only a direct portal response retires it.
+        JSONArray rows=p.optJSONArray("synced");
+        if(rows==null)return;
+        for(int i=0;i<rows.length();i++){
+            JSONObject row=rows.optJSONObject(i);
+            if(row==null)continue;
+            DtnCacheEntry cached=dtnCache.get(row.optString("id"));
+            if(cached!=null&&!cached.ack&&cached.seq==row.optInt("seq"))reportedReceipts.put(cached.id,cached.seq);
         }
-        if (updated > 0) {
-            String gwId = payloadObj.optString("gwId", "");
-            lastGatewayId = gwId;
-            lastDtnUploadAtMs = payloadObj.optLong("syncedAt", System.currentTimeMillis());
-            if (lastDtnUploadAtMs < 10_000_000_000L) lastDtnUploadAtMs *= 1000L;
-            persistDtnCacheAtomic();
-            Log.i(TAG, "[DTN] Marked " + updated + " cached entries SYNCED via Gateway " + gwId);
-            evaluateDtnState();
-            emitDtnCacheUpdated();
+        emitDtnCacheUpdated();
+    }
+
+    private synchronized JSONArray commitDelivery(JSONObject resp,String batchId,Map<String,Integer> sent) throws Exception {
+        if(!resp.optBoolean("success")||!batchId.equals(resp.optString("batch_id")))
+            throw new java.io.IOException("Unexpected portal response");
+        JSONArray list=resp.getJSONArray("accepted_acks"),confirmed=new JSONArray();
+        for(int i=0;i<list.length();i++){
+            JSONObject r=list.optJSONObject(i);
+            if(r==null)continue;
+            String id=r.optString("id","");
+            DtnCacheEntry row=dtnCache.get(id);
+            if(row==null||row.ack||!DtnDelivery.accepted(sent,id,r.optInt("seq"),row.seq))continue;
+            row.ack=true;activeSosIds.remove(id);reportedReceipts.remove(id);confirmed.put(r);
         }
+        if(confirmed.length()>0)persistDtnCacheAtomic();
+        return confirmed;
     }
 
     public void flushDtnCacheNow() {
@@ -4622,15 +4708,12 @@ public class NeerNetraNativeMeshManager {
         evaluateDtnState();
         dtnUploadExecutor.execute(() -> {
             try {
+                pruneDtnCache();
                 List<DtnCacheEntry> dirty = new ArrayList<>();
                 for (DtnCacheEntry e : dtnCache.values()) {
                     if (e != null && !e.ack) dirty.add(e);
                 }
-                if (dirty.isEmpty()) {
-                    dtnUploadInFlight.set(false);
-                    evaluateDtnState();
-                    return;
-                }
+                if (dirty.isEmpty()) return;
                 // Upload SOS entries FIRST in case gateway only has 4G for 5 seconds!
                 dirty.sort((a, b) -> {
                     int as = "SOS".equals(a.st) ? 0 : 1;
@@ -4645,7 +4728,12 @@ public class NeerNetraNativeMeshManager {
                 String batchId = "dtn_" + idSuffix(myNodeId) + "_" + nowMs;
 
                 JSONArray arr = new JSONArray();
-                for (DtnCacheEntry e : dirty) arr.put(e.toJson());
+                Map<String,Integer> submitted=new HashMap<>();
+                for (DtnCacheEntry e : dirty) {
+                    if(!DtnDelivery.current(e.ts,nowMs,dtnClearEpochMs))continue;
+                    arr.put(e.toJson());submitted.put(e.id,e.seq);
+                }
+                if(arr.length()==0)return;
 
                 JSONObject body = new JSONObject();
                 body.put("gateway_device_id", myNodeId);
@@ -4655,22 +4743,10 @@ public class NeerNetraNativeMeshManager {
                 body.put("entries", arr);
                 String payloadStr = body.toString();
 
-                List<String> bases = new ArrayList<>();
-                if (lastWorkingGatewayUrl != null && !lastWorkingGatewayUrl.isEmpty()) {
-                    bases.add(lastWorkingGatewayUrl);
-                }
-                if (backendGatewayUrl != null && !backendGatewayUrl.isEmpty()) {
-                    String norm = backendGatewayUrl.replaceAll("/+$", "");
-                    if (!bases.contains(norm)) bases.add(norm);
-                }
-                String[] defaults = new String[]{
-                    "https://data-sih-three.vercel.app",
-                    "http://192.168.31.205:3000",
-                    "http://127.0.0.1:3000"
-                };
-                for (String d : defaults) {
-                    if (!bases.contains(d)) bases.add(d);
-                }
+                String configured=getBackendGatewayUrl();
+                String destination=(configured==null||configured.trim().isEmpty())
+                    ?"https://data-sih-three.vercel.app":configured.trim().replaceAll("/+$","");
+                List<String> bases=Collections.singletonList(destination);
 
                 boolean uploaded = false;
                 String lastErr = "All endpoints unreachable";
@@ -4679,7 +4755,9 @@ public class NeerNetraNativeMeshManager {
                     HttpURLConnection conn = null;
                     try {
                         URL url = new URL(base + "/api/mesh/sync-cache");
+                        if(!"https".equalsIgnoreCase(url.getProtocol()))throw new java.io.IOException("Use an HTTPS gateway");
                         conn = (HttpURLConnection) url.openConnection();
+                        conn.setInstanceFollowRedirects(false);
                         conn.setRequestMethod("POST");
                         conn.setConnectTimeout(isLan ? 1200 : 3500);
                         conn.setReadTimeout(isLan ? 2500 : 5000);
@@ -4697,42 +4775,25 @@ public class NeerNetraNativeMeshManager {
                             while ((line = br.readLine()) != null) sb.append(line);
                             br.close();
                             JSONObject resp = new JSONObject(sb.toString());
-                            long serverClearEpoch = resp.optLong("clear_epoch_ms", 0L);
-                            if (serverClearEpoch > dtnClearEpochMs) {
-                                applyRemoteCacheClear(serverClearEpoch);
-                                broadcastCacheClear(serverClearEpoch);
-                                lastWorkingGatewayUrl = base;
-                                uploaded = true;
-                                Log.i(TAG, "[DTN Gateway] Portal clear_epoch_ms=" + serverClearEpoch + " — wiped local cache & flooded CACHE_CLEAR!");
-                                break;
-                            }
-                            JSONArray acks = resp.optJSONArray("accepted_acks");
-                            JSONArray broadcastAcks = new JSONArray();
-                            int syncedCount = 0;
-                            if (acks != null) {
-                                for (int i = 0; i < acks.length(); i++) {
-                                    JSONObject a = acks.optJSONObject(i);
-                                    if (a == null) continue;
-                                    String aid = a.optString("id", "");
-                                    int aseq = a.optInt("seq", 0);
-                                    DtnCacheEntry local = dtnCache.get(aid);
-                                    if (local != null && local.seq <= aseq) {
-                                        local.ack = true;
-                                        if ("SOS".equals(local.st)) activeSosIds.remove(aid);
-                                        syncedCount++;
-                                    }
-                                    broadcastAcks.put(a);
-                                }
+                            JSONArray broadcastAcks=commitDelivery(resp,batchId,submitted);
+                            int syncedCount=broadcastAcks.length();
+                            int unresolved=submitted.size()-syncedCount;
+                            if(syncedCount==0){
+                                lastErr="No records acknowledged. "+unresolved+" still pending";
+                                JSONArray rejected=resp.optJSONArray("rejected");
+                                if(rejected!=null&&rejected.optJSONObject(0)!=null)
+                                    lastErr+=" ("+rejected.optJSONObject(0).optString("reason","rejected")+")";
+                                continue;
                             }
                             consecutiveUploadFailures.set(0);
                             dtnNextUploadAllowedMs = 0L;
                             cleanInternetSinceMs = nowMs;
                             lastDtnUploadAtMs = nowMs;
                             lastDtnUploadedCount = syncedCount;
-                            lastDtnUploadError = "";
+                            lastDtnUploadError=unresolved==0?"":unresolved+" unconfirmed. Will retry.";
+                            if(unresolved>0)dtnNextUploadAllowedMs=System.currentTimeMillis()+15000L;
                             lastGatewayId = myNodeId;
                             lastWorkingGatewayUrl = base;
-                            persistDtnCacheAtomic();
                             uploaded = true;
                             Log.i(TAG, "[DTN Gateway] Uploaded " + syncedCount + " offline citizen locations to " + base);
 
@@ -4753,13 +4814,13 @@ public class NeerNetraNativeMeshManager {
 
                 if (!uploaded) {
                     int fails = consecutiveUploadFailures.incrementAndGet();
-                    long backoffMs = Math.min(60_000L, 5_000L * (1L << Math.min(4, fails - 1)));
+                    long backoffMs = DtnDelivery.backoff(fails);
                     dtnNextUploadAllowedMs = System.currentTimeMillis() + backoffMs;
                     lastDtnUploadError = lastErr;
                     Log.w(TAG, "[DTN Gateway] Upload failed (" + fails + "x, backoff " + (backoffMs / 1000) + "s): " + lastErr);
                 }
             } catch (Exception e) {
-                consecutiveUploadFailures.incrementAndGet();
+                dtnNextUploadAllowedMs=System.currentTimeMillis()+DtnDelivery.backoff(consecutiveUploadFailures.incrementAndGet());
                 lastDtnUploadError = e.getMessage() != null ? e.getMessage() : "Upload error";
             } finally {
                 dtnUploadInFlight.set(false);
@@ -4806,68 +4867,50 @@ public class NeerNetraNativeMeshManager {
         }
     }
 
-    private void persistDtnCacheAtomic() {
-        synchronized (dtnFileLock) {
-            try {
-                File dir = appContext.getFilesDir();
-                File target = new File(dir, DTN_CACHE_FILENAME);
-                File tmp = new File(dir, DTN_CACHE_FILENAME + ".tmp");
-                JSONArray arr = new JSONArray();
-                for (DtnCacheEntry e : dtnCache.values()) {
-                    if (e != null) arr.put(e.toJson());
-                }
-                JSONObject root = new JSONObject();
-                root.put("version", 1);
-                root.put("updatedAt", System.currentTimeMillis());
-                root.put("entries", arr);
-                byte[] bytes = root.toString().getBytes(StandardCharsets.UTF_8);
-                try (FileOutputStream fos = new FileOutputStream(tmp, false)) {
-                    fos.write(bytes);
-                    fos.flush();
-                    fos.getFD().sync();
-                }
-                if (!tmp.renameTo(target)) {
-                    try (FileOutputStream fos = new FileOutputStream(target, false)) {
-                        fos.write(bytes);
-                        fos.flush();
-                    }
-                    tmp.delete();
-                }
-            } catch (Exception e) {
-                Log.w(TAG, "[DTN] Atomic cache write error: " + e.getMessage());
-            }
+    private synchronized boolean persistDtnCacheAtomic() {
+        try {
+            JSONArray rows=new JSONArray();
+            for(DtnCacheEntry row:dtnCache.values())if(row!=null)rows.put(row.toJson());
+            JSONObject root=new JSONObject().put("version",2).put("entries",rows)
+                .put("localSeq",localDtnSeq).put("updatedAt",System.currentTimeMillis());
+            dtnDisk.save(root.toString().getBytes(StandardCharsets.UTF_8));
+            diskRetry=false;dtnDiskError="";
+            return true;
+        }catch(Exception ex){
+            diskRetry=true;dtnDiskError="Storage failed. Pending changes are in memory only.";
+            Log.w(TAG,"DTN snapshot not committed",ex);
+            return false;
         }
     }
 
-    private void loadDtnCacheFromDisk() {
-        synchronized (dtnFileLock) {
-            File target = new File(appContext.getFilesDir(), DTN_CACHE_FILENAME);
-            if (!target.exists()) return;
-            try (FileInputStream fis = new FileInputStream(target)) {
-                ByteArrayOutputStream bos = new ByteArrayOutputStream();
-                byte[] buf = new byte[4096];
-                int r;
-                while ((r = fis.read(buf)) != -1) bos.write(buf, 0, r);
-                JSONObject root = new JSONObject(new String(bos.toByteArray(), StandardCharsets.UTF_8));
-                JSONArray arr = root.optJSONArray("entries");
-                long cutoffSec = (System.currentTimeMillis() - DTN_MAX_AGE_MS) / 1000L;
-                if (arr != null) {
-                    for (int i = 0; i < arr.length(); i++) {
-                        DtnCacheEntry e = DtnCacheEntry.fromJson(arr.optJSONObject(i));
-                        if (e == null || e.ts < cutoffSec || isRawMacAddress(e.id) || isTestOrSimulatedPeer(e.id, e.nm)) continue;
-                        dtnCache.put(e.id, e);
-                        if ("SOS".equals(e.st) && !e.ack) activeSosIds.add(e.id);
-                    }
-                }
-                Log.i(TAG, "[DTN] Loaded " + dtnCache.size() + " persisted DTN cache entries from disk");
-            } catch (Exception e) {
-                Log.w(TAG, "[DTN] Cache load error: " + e.getMessage());
+    private synchronized void loadDtnCacheFromDisk() {
+        try {
+            byte[] bytes=dtnDisk.load();
+            if(bytes==null)return;
+            JSONObject root=new JSONObject(new String(bytes,StandardCharsets.UTF_8));
+            JSONArray rows=root.getJSONArray("entries");
+            long now=System.currentTimeMillis();
+            String me=getOrCreateLocalNodeId(appContext);
+            localDtnSeq=Math.max(localDtnSeq,root.optInt("localSeq",0));
+            boolean legacy=root.optInt("version",1)<2;
+            for(int i=0;i<rows.length();i++){
+                DtnCacheEntry row=DtnCacheEntry.fromJson(rows.optJSONObject(i));
+                if(row==null||!DtnDelivery.current(row.ts,now,dtnClearEpochMs)||isRawMacAddress(row.id)
+                        ||isTestOrSimulatedPeer(row.id,row.nm)||row.seq<=0||String.valueOf(row.sos).startsWith("SIM_FLOOD"))continue;
+                // v1 may have treated an unverified relay hint as a portal receipt.
+                if(legacy)row.ack=false;
+                if(me.equals(row.id))localDtnSeq=Math.max(localDtnSeq,row.seq);
+                dtnCache.put(row.id,row);
+                if("SOS".equals(row.st)&&!row.ack)activeSosIds.add(row.id);
             }
+            if(legacy)persistDtnCacheAtomic();
+        }catch(Exception ex){
+            dtnDiskError="Could not restore saved reports. Check device storage.";
+            Log.w(TAG,"DTN restore failed",ex);
         }
     }
 
-    // ── Gone-Silent Survival Ledger (Hybrid Phi-Accrual + SWIM Witness) ──────
-
+    // Gone-silent survival ledger
     public void recordLocalShockTimestamp(long nowMs) {
         this.lastLocalShockMs = nowMs > 0 ? nowMs : System.currentTimeMillis();
         Log.i(TAG, "[GoneSilent] Recorded shock corroboration timestamp=" + this.lastLocalShockMs);
@@ -4887,6 +4930,7 @@ public class NeerNetraNativeMeshManager {
                     useLng = localLng;
                 }
             }
+            if (localFixMs<=0 || nowMs-localFixMs>120000L || localFixMs>nowMs+5000L || localGpsAcc>250) return null;
             if (Math.abs(useLat) < 0.001 && Math.abs(useLng) < 0.001) return null;
 
             String curSt = activeSosIds.contains(myNodeId) ? "SOS" : "SAFE";
@@ -4919,7 +4963,7 @@ public class NeerNetraNativeMeshManager {
             hb.put("ts", tsSec);
             hb.put("seq", hbSeq);
             hb.put("st", curSt);
-            hb.put("bat", localBatteryPct > 0 ? localBatteryPct : 85);
+            hb.put("bat", localBatteryPct);
             hb.put("pub", crypto.getPublicKeySpkiB64());
             hb.put("sig", sig);
             hb.put("pow", crypto.getPowNonce());
@@ -4938,9 +4982,7 @@ public class NeerNetraNativeMeshManager {
                     hb.put("grid", sealed.optString("grid", ""));
                     hb.put("sig_status", "SEALED");
                 } else {
-                    hb.put("la", useLat);
-                    hb.put("ln", useLng);
-                    hb.put("sig_status", "VERIFIED");
+                    return null; // Never downgrade a private heartbeat to plaintext.
                 }
             }
 
@@ -5037,7 +5079,8 @@ public class NeerNetraNativeMeshManager {
             if (witnessTsMs > ph.lastSeenMs) {
                 ph.lastSeenMs = witnessTsMs;
                 ph.wasAlive = true;
-                if (silentLedger.containsKey(peerId)) {
+                SilentLedgerEntry missing = silentLedger.get(peerId);
+                if (missing != null && witnessTsMs > missing.detectedMs) {
                     recoverSilentPeer(peerId, "SWIM_WITNESS:" + idSuffix(witnessSenderId));
                 }
             }
@@ -5051,7 +5094,7 @@ public class NeerNetraNativeMeshManager {
         if (ph != null) ph.wasAlive = true;
         if (removed != null) {
             Log.i(TAG, "[GoneSilent] Peer recovered: " + peerId + " via " + reason);
-            recoveredPeersPendingSync.add(peerId);
+            if (!removed.simulated) recoveredPeersPendingSync.put(peerId, System.currentTimeMillis());
             emitSilentLedgerUpdated();
             if (hasValidatedInternet && !removed.simulated) {
                 flushSilentRecoveriesNow(peerId);
@@ -5060,7 +5103,10 @@ public class NeerNetraNativeMeshManager {
     }
 
     private void flushSilentRecoveriesNow(String victimId) {
+        Long recoveredAt = recoveredPeersPendingSync.get(victimId);
+        if (recoveredAt == null) return;
         survivalUploadExecutor.execute(() -> {
+            if (!recoveredAt.equals(recoveredPeersPendingSync.get(victimId))) return;
             String base = (lastWorkingGatewayUrl != null && !lastWorkingGatewayUrl.isEmpty())
                 ? lastWorkingGatewayUrl : "https://data-sih-three.vercel.app";
             HttpURLConnection conn = null;
@@ -5068,6 +5114,7 @@ public class NeerNetraNativeMeshManager {
                 JSONObject body = new JSONObject();
                 body.put("victim_id", victimId);
                 body.put("action", "RECOVERED");
+                body.put("observed_ms", recoveredAt);
                 body.put("resolved_by", getOrCreateLocalNodeId(appContext));
                 URL url = new URL(base + "/api/survival/resolve");
                 conn = (HttpURLConnection) url.openConnection();
@@ -5082,7 +5129,8 @@ public class NeerNetraNativeMeshManager {
                 }
                 int code = conn.getResponseCode();
                 if (code >= 200 && code < 300) {
-                    recoveredPeersPendingSync.remove(victimId);
+                    recoveredPeersPendingSync.remove(victimId, recoveredAt);
+                    persistSilentLedger();
                 }
             } catch (Exception ignored) {
             } finally {
@@ -5142,7 +5190,7 @@ public class NeerNetraNativeMeshManager {
         lastSilentEvalRunMs = nowMs;
 
         // Prune very stale simulated/resolved entries (> 2h)
-        silentLedger.entrySet().removeIf(en -> en.getValue() == null || (nowMs - en.getValue().detectedMs > 2 * 3_600_000L));
+        silentLedger.entrySet().removeIf(en -> en.getValue() == null || (nowMs - en.getValue().detectedMs > (en.getValue().uploaded || en.getValue().simulated ? 2 : 24) * 3_600_000L));
 
         int prevAlive = 0;
         int remainingAlive = 0;
@@ -5192,8 +5240,8 @@ public class NeerNetraNativeMeshManager {
             se.victimId = ph.peerId;
             se.victimName = ph.name != null ? ph.name : ("Citizen [" + idSuffix(ph.peerId) + "]");
             se.cause = cause;
-            se.lat = (Math.abs(ph.lat) > 0.001 || Math.abs(ph.lng) > 0.001) ? ph.lat : localLat;
-            se.lng = (Math.abs(ph.lat) > 0.001 || Math.abs(ph.lng) > 0.001) ? ph.lng : localLng;
+            se.lat = ph.lat;
+            se.lng = ph.lng;
             se.lastBat = ph.lastBat;
             se.lastRssiDbm = ph.lastRssiDbm;
             se.rssiSlope = ph.rssiSlopeDb;
@@ -5213,7 +5261,7 @@ public class NeerNetraNativeMeshManager {
         // Escalate healthy vanished peers within 15s & 100m -> SILENT_CLUSTER
         List<SilentLedgerEntry> healthySilent = new ArrayList<>();
         for (SilentLedgerEntry se : silentLedger.values()) {
-            if (se == null || "BATTERY_DEAD".equals(se.cause) || "LEFT_RANGE".equals(se.cause)) continue;
+            if (se == null || se.simulated || "BATTERY_DEAD".equals(se.cause) || "LEFT_RANGE".equals(se.cause)) continue;
             if (se.lastBat > SILENT_HEALTHY_BAT_PCT) healthySilent.add(se);
         }
         int totalN = Math.max(3, peerHealthMap.size() + 1);
@@ -5222,8 +5270,9 @@ public class NeerNetraNativeMeshManager {
             int nearCount = 0;
             for (SilentLedgerEntry other : healthySilent) {
                 if (Math.abs(se.detectedMs - other.detectedMs) <= SILENT_CLUSTER_WINDOW_MS
-                        && (Math.abs(se.lat) < 0.001 || Math.abs(other.lat) < 0.001
-                            || isWithinMeters(se.lat, se.lng, other.lat, other.lng, SILENT_CLUSTER_RADIUS_M))) {
+                        && (Math.abs(se.lat) > 0.001 || Math.abs(se.lng) > 0.001)
+                        && (Math.abs(other.lat) > 0.001 || Math.abs(other.lng) > 0.001)
+                        && isWithinMeters(se.lat, se.lng, other.lat, other.lng, SILENT_CLUSTER_RADIUS_M)) {
                     nearCount++;
                 }
             }
@@ -5241,7 +5290,7 @@ public class NeerNetraNativeMeshManager {
 
         if (changed) {
             for (SilentLedgerEntry se : silentLedger.values()) {
-                if (se != null && se.witnessClaimJson != null && !se.uploaded &&
+                if (se != null && !se.simulated && se.witnessClaimJson != null && !se.uploaded &&
                         ("SUSPECT_SILENT".equals(se.cause) || "SILENT_CLUSTER".equals(se.cause))) {
                     broadcastSilentWitnessClaim(se.witnessClaimJson);
                 }
@@ -5317,22 +5366,22 @@ public class NeerNetraNativeMeshManager {
         } catch (Exception ignored) {}
     }
 
-    private void handleIncomingSilentWitness(String senderId, JSONObject payloadObj) {
-        if (payloadObj == null) return;
+    private boolean handleIncomingSilentWitness(String senderId, JSONObject payloadObj) {
+        if (payloadObj == null) return false;
         try {
             JSONObject vObj = payloadObj.optJSONObject("victim_entry");
-            String witnessId = payloadObj.optString("witness_id", senderId);
+            String witnessId = payloadObj.optString("witness_id", "");
             String witnessPub = payloadObj.optString("witness_pub", "");
             String witnessSig = payloadObj.optString("witness_sig", "");
             String witnessPow = payloadObj.optString("witness_pow", "");
-            if (vObj == null || witnessId.isEmpty() || witnessPub.isEmpty() || witnessSig.isEmpty()) return;
+            if (vObj == null || witnessId.isEmpty() || witnessPub.isEmpty() || witnessSig.isEmpty()) return false;
 
             String victimId = vObj.optString("id", "").trim();
-            if (victimId.isEmpty() || victimId.equalsIgnoreCase(getOrCreateLocalNodeId(appContext))) return;
-            if (witnessId.equalsIgnoreCase(victimId)) return;
+            if (victimId.isEmpty() || victimId.equalsIgnoreCase(getOrCreateLocalNodeId(appContext))) return false;
+            if (witnessId.equalsIgnoreCase(victimId)) return false;
 
             NeerNetraCrypto crypto = NeerNetraCrypto.getInstance(appContext);
-            if (crypto.isPeerBanned(witnessId)) return;
+            if (crypto.isPeerBanned(witnessId)) return false;
 
             String cause = payloadObj.optString("cause", "SUSPECT_SILENT");
             double phi = payloadObj.optDouble("phi", SILENT_PHI_TRIGGER);
@@ -5343,9 +5392,13 @@ public class NeerNetraNativeMeshManager {
             long vTsSec = vObj.optLong("ts", detectedSec);
             if (vTsSec > 10_000_000_000L) vTsSec = vTsSec / 1000L;
 
-            if (witnessPow != null && !witnessPow.isEmpty() && !NeerNetraCrypto.verifySybilPow(witnessPub, witnessPow, 12)) {
+            long nowSec = System.currentTimeMillis() / 1000L;
+            if (victimId.startsWith("sim_silent_") || payloadObj.optBoolean("simulated", false)
+                    || !payloadObj.has("detected_ts") || detectedSec < nowSec - 86400 || detectedSec > nowSec + 120
+                    || vTsSec > detectedSec + 120 || vTsSec < nowSec - 86400 || !vObj.has("ts")) return false;
+            if (!NeerNetraCrypto.verifySybilPow(witnessPub, witnessPow, 12)) {
                 crypto.recordBadSignature(witnessId);
-                return;
+                return false;
             }
             String wCanonical = NeerNetraCrypto.canonicalWitnessMessage(
                 witnessId, victimId, vSeq, vTsSec, cause, phi, lastBat, shock, detectedSec
@@ -5353,10 +5406,21 @@ public class NeerNetraNativeMeshManager {
             if (!crypto.verifyEcdsa(witnessPub, wCanonical, witnessSig)) {
                 crypto.recordBadSignature(witnessId);
                 Log.w(TAG, "[GoneSilent] Rejected invalid witness signature from " + witnessId);
-                return;
+                return false;
             }
 
+            DtnCacheEntry v = DtnCacheEntry.fromJson(vObj);
+            if (v == null || witnessPub.equals(v.pub)) return false;
+            if (!v.ct.isEmpty() || !v.epk.isEmpty() || !v.iv.isEmpty()) {
+                if (v.ct.isEmpty() || v.epk.isEmpty() || v.iv.isEmpty()
+                        || crypto.verifySealedHeader(v.id, v.pub, v.sig, v.pow) != 1) return false;
+            } else if (crypto.verifyDtnEntry(v.id, v.pub, v.sig, v.pow, v.seq, v.ts, v.st,
+                    v.la, v.ln, v.bat, v.isStaleGps) != 1) return false;
+            if (!crypto.pinVerified(witnessId, witnessPub)) return false;
             SilentLedgerEntry se = silentLedger.get(victimId);
+            Long recovered = recoveredPeersPendingSync.get(victimId);
+            if (recovered != null && detectedSec * 1000L <= recovered) return false;
+            if (se != null && detectedSec < se.detectedMs / 1000L) return false;
             if (se == null) {
                 se = new SilentLedgerEntry();
                 se.victimId = victimId;
@@ -5378,13 +5442,15 @@ public class NeerNetraNativeMeshManager {
                 if ("SILENT_CLUSTER".equals(cause)) se.cause = "SILENT_CLUSTER";
                 if (shock) se.shockCorroborated = true;
             }
-            se.witnesses.add(witnessId);
+            if (!se.witnesses.add(witnessId)) return false;
             emitSilentLedgerUpdated();
             if (hasValidatedInternet && !se.uploaded) {
                 flushSilentClaimsNow();
             }
+            return true;
         } catch (Exception e) {
             Log.w(TAG, "[GoneSilent] handleIncomingSilentWitness error: " + e.getMessage());
+            return false;
         }
     }
 
@@ -5392,8 +5458,7 @@ public class NeerNetraNativeMeshManager {
         survivalUploadExecutor.execute(() -> {
             List<SilentLedgerEntry> pending = new ArrayList<>();
             for (SilentLedgerEntry se : silentLedger.values()) {
-                if (se != null && !se.uploaded && se.witnessClaimJson != null &&
-                        ("SUSPECT_SILENT".equals(se.cause) || "SILENT_CLUSTER".equals(se.cause))) {
+                if (se != null && !se.simulated && !se.uploaded && se.witnessClaimJson != null) {
                     pending.add(se);
                 }
             }
@@ -5402,6 +5467,8 @@ public class NeerNetraNativeMeshManager {
             String base = (lastWorkingGatewayUrl != null && !lastWorkingGatewayUrl.isEmpty())
                 ? lastWorkingGatewayUrl : "https://data-sih-three.vercel.app";
             for (SilentLedgerEntry se : pending) {
+                if (se != silentLedger.get(se.victimId) || se.uploaded) continue;
+                JSONObject sending = se.witnessClaimJson;
                 HttpURLConnection conn = null;
                 try {
                     URL url = new URL(base + "/api/survival/report");
@@ -5412,12 +5479,12 @@ public class NeerNetraNativeMeshManager {
                     conn.setDoOutput(true);
                     conn.setRequestProperty("Content-Type", "application/json");
                     try (OutputStream os = conn.getOutputStream()) {
-                        os.write(se.witnessClaimJson.toString().getBytes(StandardCharsets.UTF_8));
+                        os.write(sending.toString().getBytes(StandardCharsets.UTF_8));
                         os.flush();
                     }
                     int code = conn.getResponseCode();
                     if (code >= 200 && code < 300) {
-                        se.uploaded = true;
+                        se.uploaded = se.witnessClaimJson == sending;
                         Log.i(TAG, "[GoneSilent] Uploaded verified witness claim for " + se.victimId + " -> HTTP " + code);
                     }
                 } catch (Exception e) {
@@ -5430,7 +5497,7 @@ public class NeerNetraNativeMeshManager {
         });
     }
 
-    public WritableMap simulateSilentCluster(int count) {
+    public synchronized WritableMap simulateSilentCluster(int count) {
         int n = Math.max(2, Math.min(6, count));
         double useLat = hasLocalGps ? localLat : 0.0;
         double useLng = hasLocalGps ? localLng : 0.0;
@@ -5448,7 +5515,6 @@ public class NeerNetraNativeMeshManager {
 
         long nowMs = System.currentTimeMillis();
         long tsSec = nowMs / 1000L;
-        this.lastLocalShockMs = nowMs;
         String myNodeId = getOrCreateLocalNodeId(appContext);
         NeerNetraCrypto crypto = NeerNetraCrypto.getInstance(appContext);
 
@@ -5506,7 +5572,7 @@ public class NeerNetraNativeMeshManager {
                 claim.put("detected_ts", tsSec);
                 claim.put("simulated", true);
                 se.witnessClaimJson = claim;
-                broadcastSilentWitnessClaim(claim);
+                // Local drill only. Never publish to other phones or command center.
             } catch (Exception ignored) {}
 
             silentLedger.put(vid, se);
@@ -5521,6 +5587,7 @@ public class NeerNetraNativeMeshManager {
 
     public WritableMap clearSilentLedger() {
         silentLedger.clear();
+        recoveredPeersPendingSync.clear();
         selfIsolatedFlag = false;
         emitSilentLedgerUpdated();
         return getSilentLedgerStatusMap();
@@ -5577,7 +5644,60 @@ public class NeerNetraNativeMeshManager {
         return out;
     }
 
+    // Private snapshot. Keep the signed envelope exactly as received.
+    private synchronized void persistSilentLedger() {
+        try {
+            JSONArray entries = new JSONArray();
+            for (SilentLedgerEntry se : silentLedger.values()) {
+                if (se.simulated || se.witnessClaimJson == null) continue;
+                entries.put(new JSONObject().put("claim", se.witnessClaimJson)
+                    .put("uploaded", se.uploaded).put("witnesses", new JSONArray(se.witnesses)));
+            }
+            appContext.getSharedPreferences("mesh_silence_v1", Context.MODE_PRIVATE).edit()
+                .putString("entries", entries.toString())
+                .putString("recoveries", new JSONObject(recoveredPeersPendingSync).toString()).apply();
+        } catch (Exception e) { Log.w(TAG, "Silent snapshot failed"); }
+    }
+
+    private void restoreSilentLedger() {
+        try {
+            SharedPreferences prefs = appContext.getSharedPreferences("mesh_silence_v1", Context.MODE_PRIVATE);
+            long now = System.currentTimeMillis();
+            JSONObject recovered = new JSONObject(prefs.getString("recoveries", "{}"));
+            for (java.util.Iterator<String> it = recovered.keys(); it.hasNext();) {
+                String id = it.next();
+                long at = recovered.optLong(id);
+                if (at >= now - 86_400_000L && at <= now + 120_000L) recoveredPeersPendingSync.put(id, at);
+            }
+            JSONArray entries = new JSONArray(prefs.getString("entries", "[]"));
+            for (int i = 0; i < entries.length(); i++) {
+                JSONObject row = entries.getJSONObject(i), c = row.getJSONObject("claim");
+                JSONObject v = c.getJSONObject("victim_entry");
+                SilentLedgerEntry se = new SilentLedgerEntry();
+                se.detectedMs = c.getLong("detected_ts") * 1000L;
+                if (se.detectedMs < now - 86_400_000L || se.detectedMs > now + 120_000L) continue;
+                se.victimId = v.getString("id");
+                se.victimName = v.optString("nm", se.victimId);
+                se.lat = v.optDouble("la", 0);
+                se.lng = v.optDouble("ln", 0);
+                se.lastSeenMs = v.optLong("ts") * 1000L;
+                se.lastBat = c.optInt("last_bat");
+                se.lastRssiDbm = c.optInt("last_rssi_dbm");
+                se.rssiSlope = c.optDouble("rssi_slope", 0);
+                se.phi = c.optDouble("phi", 0);
+                se.shockCorroborated = c.optBoolean("shock_corroborated");
+                se.cause = c.getString("cause");
+                se.uploaded = row.optBoolean("uploaded");
+                se.witnessClaimJson = c;
+                JSONArray ids = row.getJSONArray("witnesses");
+                for (int k = 0; k < ids.length(); k++) se.witnesses.add(ids.getString(k));
+                silentLedger.put(se.victimId, se);
+            }
+        } catch (Exception e) { Log.w(TAG, "Silent snapshot unavailable"); }
+    }
+
     private void emitSilentLedgerUpdated() {
+        persistSilentLedger();
         try {
             emitEventMapToReactNative("onNativeSilentLedgerUpdated", getSilentLedgerStatusMap());
         } catch (Exception ignored) {}
@@ -5616,6 +5736,7 @@ public class NeerNetraNativeMeshManager {
             em.putInt("bat", e.bat);
             em.putInt("hop", e.hop);
             em.putBoolean("ack", e.ack);
+            em.putBoolean("relayReported",Integer.valueOf(e.seq).equals(reportedReceipts.get(e.id)));
             em.putBoolean("isStaleGps", e.isStaleGps);
             em.putString("sigStatus", e.sigStatus != null ? e.sigStatus : "LEGACY_UNSIGNED");
             em.putBoolean("sealed", isSealed);
@@ -5641,7 +5762,8 @@ public class NeerNetraNativeMeshManager {
         m.putInt("sosPendingCount", sosPending);
         m.putDouble("lastUploadAtMs", lastDtnUploadAtMs);
         m.putInt("lastUploadedCount", lastDtnUploadedCount);
-        m.putString("lastUploadError", lastDtnUploadError != null ? lastDtnUploadError : "");
+        m.putString("lastUploadError", !dtnDiskError.isEmpty()?dtnDiskError:lastDtnUploadError);
+        m.putBoolean("diskSaved",dtnDiskError.isEmpty());
         m.putString("lastGatewayId", lastGatewayId != null ? lastGatewayId : "");
         m.putString("lastWorkingGatewayUrl", lastWorkingGatewayUrl != null ? lastWorkingGatewayUrl : "");
         m.putBoolean("reachableNetwork", hasReachableNetworkForUpload());
@@ -5727,6 +5849,7 @@ public class NeerNetraNativeMeshManager {
     }
 
     public synchronized void stopMeshEngine() {
+        mainHandler.removeCallbacks(permissionRetry);
         try {
             mainHandler.removeCallbacks(gossipRunnable);
             mainHandler.removeCallbacks(maintenanceRunnable);
@@ -5736,6 +5859,8 @@ public class NeerNetraNativeMeshManager {
             pendingReverseConnects.clear();
             for (Runnable r : pendingAckFallbacks.values()) mainHandler.removeCallbacks(r);
             pendingAckFallbacks.clear();
+            for(ChatRetry r:pendingChats.values())mainHandler.removeCallbacks(r);
+            pendingChats.clear();
             for (Runnable r : pendingManagedRelays.values()) mainHandler.removeCallbacks(r);
             pendingManagedRelays.clear();
             relayHeardCounts.clear();

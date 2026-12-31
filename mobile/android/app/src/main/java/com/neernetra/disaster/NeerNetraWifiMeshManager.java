@@ -93,7 +93,7 @@ public class NeerNetraWifiMeshManager {
     private volatile boolean isUdpListening = false;
     private volatile boolean shouldRunUdp = false;
     private final java.util.concurrent.atomic.AtomicInteger rollingUdpPktId = new java.util.concurrent.atomic.AtomicInteger(0);
-    private Thread udpListenerThread;
+    private volatile Thread udpListenerThread;
 
     // Peer IP tracking for zero-loss direct unicast UDP mesh (with expiry)
     private final Map<String, InetAddress> knownPeerIps = new ConcurrentHashMap<>();
@@ -101,8 +101,9 @@ public class NeerNetraWifiMeshManager {
     private final Set<InetAddress> allKnownPeerAddresses = java.util.Collections.newSetFromMap(new ConcurrentHashMap<>());
     private volatile boolean wifiMeshEnabled = true;
 
-    public void setWifiMeshEnabled(boolean enabled) {
+    public synchronized void setWifiMeshEnabled(boolean enabled) {
         this.wifiMeshEnabled = enabled;
+        if (!enabled) stopWifiMesh();
         Log.i(TAG, "Wi-Fi Mesh transport enabled=" + enabled);
     }
 
@@ -165,6 +166,7 @@ public class NeerNetraWifiMeshManager {
      * Bootstraps Wi-Fi Aware NAN, Wi-Fi Direct P2P, and Local UDP Socket Mesh engine.
      */
     public synchronized void startWifiMesh() {
+        if (!wifiMeshEnabled || shouldRunUdp) return;
         Log.i(TAG, "Starting NeerNetra High-Speed Long-Range Wi-Fi Mesh Subsystem...");
         acquireMulticastAndWifiLocks();
         startUdpSocketListener();
@@ -189,10 +191,8 @@ public class NeerNetraWifiMeshManager {
                 payload.put("name", myNodeName);
                 payload.put("transport", "wifi_direct");
                 payload.put("hop_count", 1);
-                payload.put("range", 250);
                 payload.put("isBeacon", true);
                 payload.put("isAck", true);
-                payload.put("battery", 85);
 
                 // Ingest active distance-vector gossip routing table for long-range multi-hop (up to kilometers)
                 org.json.JSONArray neighborsArray = new org.json.JSONArray();
@@ -208,8 +208,6 @@ public class NeerNetraWifiMeshManager {
                             nObj.put("next_hop", r.nextHop);
                             String st = (nowMs - r.lastSeen > 240000 && !"SOS".equals(r.status)) ? "IDLE" : (r.status != null ? r.status : "SAFE");
                             nObj.put("status", st);
-                            nObj.put("lat", r.lat);
-                            nObj.put("lng", r.lng);
                             nObj.put("battery", r.battery > 0 ? r.battery : 85);
                             neighborsArray.put(nObj);
                         }
@@ -404,6 +402,7 @@ public class NeerNetraWifiMeshManager {
                 @Override
                 public void onAttached(WifiAwareSession session) {
                     super.onAttached(session);
+                    if (!wifiMeshEnabled || !shouldRunUdp) { session.close(); return; }
                     awareSession = session;
                     isAwareAttached = true;
                     Log.i(TAG, "⚡ Wi-Fi Aware NAN attached successfully! Publishing & Subscribing service: " + WIFI_AWARE_SERVICE_NAME);
@@ -533,18 +532,23 @@ public class NeerNetraWifiMeshManager {
 
         isUdpListening = true;
         udpListenerThread = new Thread(() -> {
-            while (shouldRunUdp && !Thread.currentThread().isInterrupted()) {
+            while (shouldRunUdp && Thread.currentThread() == udpListenerThread && !Thread.currentThread().isInterrupted()) {
+                DatagramSocket listener = null;
                 try {
-                    udpSocket = new DatagramSocket(null);
-                    udpSocket.setReuseAddress(true);
-                    udpSocket.bind(new InetSocketAddress(MESH_PORT));
-                    udpSocket.setBroadcast(true);
+                    synchronized (NeerNetraWifiMeshManager.this) {
+                        if (!shouldRunUdp || Thread.currentThread() != udpListenerThread) break;
+                        listener = new DatagramSocket(null);
+                        udpSocket = listener;
+                    }
+                    listener.setReuseAddress(true);
+                    listener.bind(new InetSocketAddress(MESH_PORT));
+                    listener.setBroadcast(true);
                     Log.i(TAG, "📻 Native Wi-Fi Mesh UDP Socket listening on 0.0.0.0:" + MESH_PORT);
 
                     byte[] buffer = new byte[65535];
                     while (shouldRunUdp && !Thread.currentThread().isInterrupted()) {
                         DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
-                        udpSocket.receive(packet);
+                        listener.receive(packet);
 
                         int length = packet.getLength();
                         if (length > 0) {
@@ -599,16 +603,18 @@ public class NeerNetraWifiMeshManager {
                         Log.w(TAG, "UDP listener transient error (auto-restarting in 2s): " + e.getMessage());
                     }
                 } finally {
-                    if (udpSocket != null && !udpSocket.isClosed()) {
-                        try { udpSocket.close(); } catch (Exception ignored) {}
-                    }
+                    if (listener != null) listener.close();
                 }
                 if (shouldRunUdp && !Thread.currentThread().isInterrupted()) {
                     try { Thread.sleep(2000); } catch (InterruptedException ie) { break; }
                 }
             }
-            shouldRunUdp = false;
-        isUdpListening = false;
+            synchronized (NeerNetraWifiMeshManager.this) {
+                if (Thread.currentThread() == udpListenerThread) {
+                    shouldRunUdp = false;
+                    isUdpListening = false;
+                }
+            }
         }, "NeerNetra-WifiMeshListener");
         udpListenerThread.start();
     }

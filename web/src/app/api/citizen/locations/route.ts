@@ -41,6 +41,10 @@ export async function GET(req: NextRequest) {
   if (global.__NEERNETRA_CITIZENS__) {
     global.__NEERNETRA_CITIZENS__ = global.__NEERNETRA_CITIZENS__.filter((c) => {
       if (!isGenuineDevice(c.device_uuid, c.name)) return false;
+      if(c.captured_at_iso){
+        c.last_seen_minutes_ago=Math.max(0,Math.floor((Date.now()-Date.parse(c.captured_at_iso))/60000));
+        if(c.last_seen_minutes_ago>=3)c.is_live=false;
+      }
       const maxMins = c.is_cached_dtn || String(c.sos_type || "").startsWith("DTN_CACHED_") ? DTN_RETENTION_MINUTES : 30;
       return (c.last_seen_minutes_ago ?? 0) < maxMins;
     });
@@ -91,18 +95,18 @@ export async function GET(req: NextRequest) {
         sos_type: rec.status === "SOS" ? `DTN_CACHED_SOS (${rec.sos_type})` : "DTN_CACHED_LOCATION",
         mesh_hops: rec.mesh_hops,
         mesh_relay_chain: [...(rec.relay_path || []), `GW:${String(rec.relayed_via_gateway || "").slice(-4)}`],
-        medical_distress: rec.status === "SOS" ? "WATER_RISING" : "NONE",
+        medical_distress: "NONE",
         is_cached_dtn: true,
         relayed_via_gateway: rec.relayed_via_gateway,
         relayed_by_gateways: rec.relayed_by_gateways,
         relay_path: rec.relay_path,
-        captured_at_iso: rec.captured_at_iso,
+        captured_at_iso: rec.captured_at_iso || new Date(rec.captured_at_ms).toISOString(),
         synced_at_iso: rec.synced_at_iso,
         seq: rec.seq,
         is_stale_gps: rec.is_stale_gps,
       };
       if (existingIdx >= 0) {
-        result[existingIdx] = { ...result[existingIdx], ...dtnCit };
+        if ((Date.parse(result[existingIdx].captured_at_iso || "") || 0) <= rec.captured_at_ms) result[existingIdx] = dtnCit;
       } else {
         result.push(dtnCit);
       }
@@ -130,9 +134,10 @@ export async function GET(req: NextRequest) {
           lng: Number(dev.lng),
           is_live: isLive,
           last_seen_minutes_ago: lastSeenMins,
-          accuracy_radius_m: Number(dev.accuracy) || 10,
+          captured_at_iso:new Date(Date.now()-elapsedSecs*1000).toISOString(),
+          accuracy_radius_m: Number(dev.accuracy) || undefined,
           drift_radius_m: 0,
-          battery_pct: Number(dev.battery_level) || 85,
+          battery_pct: dev.battery_level ?? undefined,
           status: dev.status === "SOS" ? "SOS" : "SAFE",
           sos_type: dev.status === "SOS" ? "MOBILE DISTRESS" : "LOCATION_TRACKING",
           mesh_hops: Number(dev.mesh_hops) || 0,
@@ -140,7 +145,7 @@ export async function GET(req: NextRequest) {
           medical_distress: "NONE",
         };
         if (existingIdx >= 0) {
-          result[existingIdx] = { ...result[existingIdx], ...citObj };
+          if((Date.parse(result[existingIdx].captured_at_iso || "") || 0) < Date.parse(citObj.captured_at_iso!)) result[existingIdx] = citObj;
         } else {
           result.push(citObj);
         }
@@ -268,10 +273,11 @@ export async function GET(req: NextRequest) {
           lng: Number(alert.lng),
           is_live: isLiveInDisasterMode,
           last_seen_minutes_ago: lastSeenMins,
-          accuracy_radius_m: 10,
+          captured_at_iso:alert.created_at,
+          accuracy_radius_m: Number(alert.accuracy_radius_m) || undefined,
           drift_radius_m: 0,
-          battery_pct: Number(alert.battery_level) || 84,
-          status: isExplicitSos ? "SOS" : "SAFE",
+          battery_pct: alert.battery_level ?? undefined,
+          status: isExplicitSos ? "SOS" : alert.status === "HELPING" ? "HELPING" : "SAFE",
           sos_type: parsedSosType,
           mesh_hops: Number(alert.mesh_hops || alert.hops) || 0,
           medical_distress: parsedMedical as any,
@@ -280,11 +286,9 @@ export async function GET(req: NextRequest) {
 
         if (existingIdx >= 0) {
           const existing = result[existingIdx];
-          if (existing.is_live && (existing.last_seen_minutes_ago ?? 0) <= lastSeenMins) {
-            result[existingIdx] = { ...parsedCitizen, ...existing };
-          } else {
-            result[existingIdx] = { ...existing, ...parsedCitizen };
-          }
+          const previous=Date.parse(existing.captured_at_iso || "");
+          if(Number.isFinite(previous) ? previous<alertMs : (existing.last_seen_minutes_ago??Infinity)>lastSeenMins)
+            result[existingIdx]=parsedCitizen;
         } else {
           result.push(parsedCitizen);
         }
@@ -366,9 +370,10 @@ export async function POST(req: NextRequest) {
       lng: Number(body.lng),
       is_live: body.is_live !== undefined ? Boolean(body.is_live) : true,
       last_seen_minutes_ago: Number(body.last_seen_minutes_ago) || 0,
-      accuracy_radius_m: Number(body.accuracy_radius_m) || 15,
+      captured_at_iso:new Date().toISOString(),
+      accuracy_radius_m: Number(body.accuracy_radius_m) || undefined,
       drift_radius_m: Number(body.drift_radius_m) || (body.is_live ? 0 : 300),
-      battery_pct: Number(body.battery_pct) || 80,
+      battery_pct: body.battery_pct ?? undefined,
       status: body.status || "SOS",
       sos_type: body.sos_type || "MOBILE DISTRESS BEACON",
       mesh_hops: Number(body.mesh_hops) || 0,

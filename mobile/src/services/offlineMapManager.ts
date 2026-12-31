@@ -1,154 +1,141 @@
-import * as FileSystem from 'expo-file-system';
-import AsyncStorage from '@react-native-async-storage/async-storage';
-import { getNearestSafeRoute, SafeRouteResponse } from './api';
+import * as FS from 'expo-file-system/legacy';
+import {buildNetwork, Network, Point, valid} from './walkingGraph';
 
-const OFFLINE_SAFE_ROUTE_KEY = '@neernetra_offline_safe_route_v1';
-const OFFLINE_MAPS_READY_KEY = '@neernetra_offline_maps_ready_v1';
-const OFFLINE_MAP_METADATA_KEY = '@neernetra_offline_map_meta_v1';
+const STREETS_PATH = FS.documentDirectory + 'streets-2.json';
+const TILE_DIR = FS.documentDirectory + 'offline_tiles/';
+const TILE_META_PATH = TILE_DIR + 'meta.json';
 
-export const getMapCacheDir = (): string => {
-  const fs = FileSystem as any;
-  const baseDir = fs.documentDirectory || fs.cacheDirectory || (fs.Paths?.cache?.uri) || '';
-  return baseDir + 'map_tiles/';
-};
+export interface OfflineTileMeta {
+  center: Point;
+  at: number;
+  count: number;
+  zooms: number[];
+  source: string;
+}
 
-export const initMapCache = async (): Promise<string> => {
-  const cacheDir = getMapCacheDir();
-  const fs = FileSystem as any;
+export const OFFLINE_TILE_ROOT_URI = TILE_DIR.replace(/\/$/, '');
+
+function latLngToTile(lat: number, lng: number, z: number): {x: number; y: number} {
+  const n = Math.pow(2, z);
+  const clampedLat = Math.max(-85.0511, Math.min(85.0511, lat));
+  const rad = (clampedLat * Math.PI) / 180;
+  const x = Math.floor(((lng + 180) / 360) * n);
+  const y = Math.floor(((1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2) * n);
+  return {
+    x: Math.max(0, Math.min(n - 1, x)),
+    y: Math.max(0, Math.min(n - 1, y)),
+  };
+}
+
+export async function cachedNetwork(): Promise<Network | null> {
   try {
-    if (fs.getInfoAsync) {
-      const dirInfo = await fs.getInfoAsync(cacheDir);
-      if (!dirInfo.exists && fs.makeDirectoryAsync) {
-        await fs.makeDirectoryAsync(cacheDir, { intermediates: true });
-      }
-    }
-  } catch (err) {
-    console.warn('[OfflineMapManager] Cache dir init error:', err);
-  }
-  return cacheDir;
-};
-
-/**
- * Downloads a focused 3x3 tile grid for the current disaster zone (Zoom level 14)
- * and simultaneously caches the nearest safe evacuation route and shelter coordinates.
- */
-export const downloadMapForZone = async (
-  lat: number,
-  lng: number,
-  onProgress: (progress: number) => void
-): Promise<{ success: boolean; cachedTiles: number; safeRoute: SafeRouteResponse | null }> => {
-  const cacheDir = await initMapCache();
-  let downloadedCount = 0;
-  let cachedSafeRoute: SafeRouteResponse | null = null;
-
-  try {
-    // 1. First step: 10% - Fetch and cache nearest safe evacuation route from backend
-    onProgress(0.1);
-    try {
-      cachedSafeRoute = await getNearestSafeRoute(lat, lng);
-      if (cachedSafeRoute) {
-        await AsyncStorage.setItem(OFFLINE_SAFE_ROUTE_KEY, JSON.stringify(cachedSafeRoute));
-      }
-    } catch (routeErr) {
-      console.warn('[OfflineMapManager] Safe route fetch error (will use fallback):', routeErr);
-    }
-
-    onProgress(0.25);
-
-    // 2. Compute tile coordinates for Zoom 14
-    const z = 14;
-    const n = Math.pow(2, z);
-    const latRad = (lat * Math.PI) / 180;
-    const centerTileX = Math.floor(((lng + 180.0) / 360.0) * n);
-    const centerTileY = Math.floor(
-      ((1.0 - Math.asinh(Math.tan(latRad)) / Math.PI) / 2.0) * n
-    );
-
-    // 5x5 grid around center tile = 25 tiles total for wide sector coverage
-    const tilesToDownload: { x: number; y: number }[] = [];
-    for (let dx = -2; dx <= 2; dx++) {
-      for (let dy = -2; dy <= 2; dy++) {
-        tilesToDownload.push({ x: centerTileX + dx, y: centerTileY + dy });
-      }
-    }
-
-    const totalTiles = tilesToDownload.length;
-
-    for (let i = 0; i < totalTiles; i++) {
-      const { x, y } = tilesToDownload[i];
-      const tileUrl = `https://mt1.google.com/vt/lyrs=m&x=${x}&y=${y}&z=${z}&key=AIzaSyBuZa36PDwWKduUlVQKPWoqPS7TiwW10EI`;
-      const tileFolder = `${cacheDir}${z}/${x}`;
-      const localFilePath = `${tileFolder}/${y}.png`;
-
-      try {
-        const folderInfo = await FileSystem.getInfoAsync(tileFolder);
-        if (!folderInfo.exists) {
-          await FileSystem.makeDirectoryAsync(tileFolder, { intermediates: true });
-        }
-
-        // Check if already cached
-        const fileInfo = await FileSystem.getInfoAsync(localFilePath);
-        if (!fileInfo.exists) {
-          await FileSystem.downloadAsync(tileUrl, localFilePath, {
-            headers: {
-              'User-Agent': 'NeerNetra-Emergency-Disaster-App/1.0',
-              'Accept': 'image/png,image/*',
-            },
-          });
-        }
-        downloadedCount++;
-      } catch (tileErr) {
-        console.warn(`[OfflineMapManager] Tile (${z}/${x}/${y}) download error:`, tileErr);
-        // Continue loop even if one tile fails so user is never permanently blocked!
-      }
-
-      // Progress scales from 0.25 to 0.95
-      const currentRatio = 0.25 + ((i + 1) / totalTiles) * 0.70;
-      onProgress(Math.min(0.95, currentRatio));
-    }
-
-    // 3. Mark offline map as ready
-    await AsyncStorage.setItem(OFFLINE_MAPS_READY_KEY, 'true');
-    await AsyncStorage.setItem(
-      OFFLINE_MAP_METADATA_KEY,
-      JSON.stringify({
-        centerLat: lat,
-        centerLng: lng,
-        zoom: z,
-        tilesCached: downloadedCount,
-        downloadedAt: new Date().toISOString(),
-      })
-    );
-
-    onProgress(1.0);
-    return { success: true, cachedTiles: downloadedCount, safeRoute: cachedSafeRoute };
-  } catch (globalErr) {
-    console.error('[OfflineMapManager] Fatal download error:', globalErr);
-    // Even if error occurs, mark completed so user isn't stuck at 0%
-    onProgress(1.0);
-    return { success: false, cachedTiles: downloadedCount, safeRoute: cachedSafeRoute };
-  }
-};
-
-export const isOfflineMapReady = async (): Promise<boolean> => {
-  try {
-    const val = await AsyncStorage.getItem(OFFLINE_MAPS_READY_KEY);
-    return val === 'true';
-  } catch {
-    return false;
-  }
-};
-
-export const getCachedSafeRoute = async (): Promise<SafeRouteResponse | null> => {
-  try {
-    const raw = await AsyncStorage.getItem(OFFLINE_SAFE_ROUTE_KEY);
-    if (!raw) return null;
-    return JSON.parse(raw) as SafeRouteResponse;
+    const n = JSON.parse(await FS.readAsStringAsync(STREETS_PATH));
+    return valid(n.center) && Number.isFinite(n.at) && n.edges?.length && n.nodes && Array.isArray(n.assembly)
+      ? n
+      : null;
   } catch {
     return null;
   }
-};
+}
 
-export const getLocalTileUrlTemplate = (): string => {
-  return `${getMapCacheDir()}{z}/{x}/{y}.png`;
-};
+export async function cachedTileMeta(): Promise<OfflineTileMeta | null> {
+  try {
+    const m = JSON.parse(await FS.readAsStringAsync(TILE_META_PATH));
+    return valid(m.center) && Number.isFinite(m.count) && m.count > 0 ? (m as OfflineTileMeta) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveNetwork(p: Point): Promise<Network> {
+  const center = {lat: +p.lat.toFixed(3), lng: +p.lng.toFixed(3)};
+  const around = `(around:1400,${center.lat},${center.lng})`;
+  const q =
+    `[out:json][timeout:20];(way${around}["highway"~"^(residential|unclassified|living_street|tertiary|secondary|footway|path|pedestrian|service|steps|track|cycleway)$"];node${around}["emergency"="assembly_point"];);(._;>;);out body;`;
+  const controller = new AbortController();
+  const t = setTimeout(() => controller.abort(), 30000);
+  try {
+    const r = await fetch('https://overpass-api.de/api/interpreter?data=' + encodeURIComponent(q), {
+      signal: controller.signal,
+      headers: {Accept: 'application/json'},
+    });
+    if (!r.ok) throw Error('OSM server returned ' + r.status);
+    const net = buildNetwork(center, await r.json());
+    await FS.writeAsStringAsync(STREETS_PATH + '.tmp', JSON.stringify(net));
+    await FS.moveAsync({from: STREETS_PATH + '.tmp', to: STREETS_PATH});
+    return net;
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+/** Downloads real raster terrain/topo tiles around `p` (~2 km, z12-z15) for true offline display anywhere. */
+export async function saveOfflineTiles(
+  p: Point,
+  onProgress?: (done: number, total: number) => void
+): Promise<{saved: number; failed: number; meta: OfflineTileMeta | null}> {
+  if (!valid(p)) throw Error('Valid GPS location required');
+  // Radius in tile steps per zoom: covers ~2-4 km cleanly with ~65-80 tiles (~1-1.5 MB)
+  const specs: Array<{z: number; r: number}> = [
+    {z: 12, r: 0},
+    {z: 13, r: 1},
+    {z: 14, r: 1},
+    {z: 15, r: 2},
+  ];
+  const jobs: Array<{z: number; x: number; y: number}> = [];
+  for (const {z, r} of specs) {
+    const c = latLngToTile(p.lat, p.lng, z);
+    for (let dx = -r; dx <= r; dx++) {
+      for (let dy = -r; dy <= r; dy++) {
+        jobs.push({z, x: c.x + dx, y: c.y + dy});
+      }
+    }
+  }
+
+  let saved = 0;
+  let failed = 0;
+  let done = 0;
+  const total = jobs.length;
+  const conc = 4;
+
+  const downloadOne = async (job: {z: number; x: number; y: number}) => {
+    const dir = `${TILE_DIR}${job.z}/${job.x}/`;
+    const file = `${dir}${job.y}.png`;
+    const url = `https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/${job.z}/${job.y}/${job.x}`;
+    try {
+      await FS.makeDirectoryAsync(dir, {intermediates: true});
+      const res = await FS.downloadAsync(url, file);
+      if (res.status >= 200 && res.status < 300) {
+        saved++;
+      } else {
+        failed++;
+        try {
+          await FS.deleteAsync(file, {idempotent: true});
+        } catch {}
+      }
+    } catch {
+      failed++;
+    } finally {
+      done++;
+      onProgress?.(done, total);
+    }
+  };
+
+  for (let i = 0; i < jobs.length; i += conc) {
+    await Promise.all(jobs.slice(i, i + conc).map(downloadOne));
+  }
+
+  let meta: OfflineTileMeta | null = null;
+  if (saved > 0) {
+    meta = {
+      center: {lat: +p.lat.toFixed(4), lng: +p.lng.toFixed(4)},
+      at: Date.now(),
+      count: saved,
+      zooms: specs.map((s) => s.z),
+      source: 'Esri World Topo',
+    };
+    await FS.makeDirectoryAsync(TILE_DIR, {intermediates: true});
+    await FS.writeAsStringAsync(TILE_META_PATH, JSON.stringify(meta));
+  }
+  return {saved, failed, meta};
+}

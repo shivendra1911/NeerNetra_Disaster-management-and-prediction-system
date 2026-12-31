@@ -2,7 +2,6 @@
 
 import React, { useState, useEffect } from "react";
 import { SafeEvacuationRoute, EvacuationGuidelines, HazardZone } from "@/lib/types";
-import { AlgorithmicSafeSpace } from "@/lib/safeSpaceAlgorithm";
 import {
   X,
   ShieldCheck,
@@ -39,7 +38,6 @@ export default function SafeRouteGuidelineModal({
   onBroadcastGuidelines,
 }: SafeRouteGuidelineModalProps) {
   const [activeTab, setActiveTab] = useState<"SAFE_SPACE" | "MANUAL_WRITE" | "VIEW_ROUTES">("SAFE_SPACE");
-  const [algorithmicSafeSpace, setAlgorithmicSafeSpace] = useState<AlgorithmicSafeSpace | null>(null);
   const [loadingSafeSpace, setLoadingSafeSpace] = useState(false);
   const [selectedRouteId, setSelectedRouteId] = useState<string>(safeRoutes[0]?.id || "");
   const [broadcastDone, setBroadcastDone] = useState(false);
@@ -67,9 +65,6 @@ export default function SafeRouteGuidelineModal({
       .then((res) => res.json())
       .then((data) => {
         if (isMounted) {
-          if (data.algorithmic_safe_space) {
-            setAlgorithmicSafeSpace(data.algorithmic_safe_space);
-          }
           if (data.guidelines) {
             setActiveGuidelines(data.guidelines);
             if (!manualActions) {
@@ -201,92 +196,11 @@ export default function SafeRouteGuidelineModal({
           </button>
         </div>
 
-        {/* TAB 1: SAFE REFUGE HAVEN */}
         {activeTab === "SAFE_SPACE" && (
-          <div className="space-y-4">
-            <div className="p-4 rounded-2xl bg-[#faf9f5] border border-slate-200 space-y-3">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <span className="w-2 h-2 rounded-full bg-emerald-600 animate-pulse" />
-                  <span className="text-xs font-extrabold uppercase tracking-wider text-slate-800">
-                    Designated Safe Haven Refuge
-                  </span>
-                </div>
-                <span className="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300">
-                  Verified Safe Zone
-                </span>
-              </div>
-
-              <div className="p-4 rounded-xl bg-white border border-slate-200 space-y-2.5">
-                <div className="flex items-baseline justify-between">
-                  <div>
-                    <h3 className="text-base font-extrabold text-slate-950">
-                      {algorithmicSafeSpace?.haven_name || "Joshimath High-Ridge Sanctuary"}
-                    </h3>
-                    <p className="text-xs text-slate-600">
-                      High-ground evacuation sanctuary situated safely above flood level
-                    </p>
-                  </div>
-                  <span className="text-xs font-black px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-300">
-                    {algorithmicSafeSpace?.safety_score_pct || 99.4}% Safety Index
-                  </span>
-                </div>
-
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-2">
-                  <div className="p-2.5 rounded-lg bg-[#faf9f5] border border-slate-200">
-                    <span className="text-[10px] font-bold text-slate-500 uppercase">Base Elevation</span>
-                    <p className="text-base font-black text-slate-950">
-                      {algorithmicSafeSpace?.base_elevation_m || 1820}m
-                    </p>
-                    <span className="text-[10px] text-slate-500">River Basin</span>
-                  </div>
-
-                  <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200">
-                    <span className="text-[10px] font-bold text-emerald-800 uppercase">Safe Haven Level</span>
-                    <p className="text-base font-black text-emerald-950">
-                      {algorithmicSafeSpace?.safe_elevation_m || 1980}m
-                    </p>
-                    <span className="text-[10px] font-bold text-emerald-700">
-                      +{algorithmicSafeSpace?.vertical_clearance_m || 160}m Clearance
-                    </span>
-                  </div>
-
-                  <div className="p-2.5 rounded-lg bg-[#faf9f5] border border-slate-200">
-                    <span className="text-[10px] font-bold text-slate-500 uppercase">Distance</span>
-                    <p className="text-base font-black text-slate-950">
-                      {algorithmicSafeSpace?.distance_km || 1.8} km
-                    </p>
-                    <span className="text-[10px] text-slate-500">Uphill Ascent</span>
-                  </div>
-
-                  <div className="p-2.5 rounded-lg bg-[#faf9f5] border border-slate-200">
-                    <span className="text-[10px] font-bold text-slate-500 uppercase">Walk Time</span>
-                    <p className="text-base font-black text-slate-950">
-                      ~{algorithmicSafeSpace?.evacuation_walk_time_minutes || 24} mins
-                    </p>
-                    <span className="text-[10px] text-slate-500">Fast Walking</span>
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs text-slate-600">
-                  <span>
-                    📍 Safe Coordinates:{" "}
-                    <strong className="text-slate-900 font-mono">
-                      {algorithmicSafeSpace?.safe_coords[0]}°N, {algorithmicSafeSpace?.safe_coords[1]}°E
-                    </strong>
-                  </span>
-                  <span>
-                    👥 Refuge Capacity:{" "}
-                    <strong className="text-slate-900 font-mono">
-                      {algorithmicSafeSpace?.safe_capacity_people || 1400} Citizens
-                    </strong>
-                  </span>
-                </div>
-              </div>
-            </div>
+          <div className="rounded-xl bg-slate-50 p-4 text-sm text-slate-700">
+            No verified shelter coordinates, live capacity or safe corridor available for this area.
           </div>
         )}
-
         {/* TAB 2: MANUAL WRITE OPTION FOR GUIDELINES & DIRECTIVES */}
         {activeTab === "MANUAL_WRITE" && (
           <form onSubmit={handleSaveManualDirectives} className="space-y-4">

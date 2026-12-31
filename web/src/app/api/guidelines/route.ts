@@ -5,7 +5,6 @@ import {
   getSafeRoutesForZone,
   getGuidelinesForZone,
 } from "@/lib/constants";
-import { computeAlgorithmicSafeSpace } from "@/lib/safeSpaceAlgorithm";
 import { EvacuationGuidelines, HazardZone } from "@/lib/types";
 import { supabase } from "@/lib/supabase";
 
@@ -64,15 +63,6 @@ export async function GET(req: NextRequest) {
     };
   }
 
-  // 1. Compute Safe Space dynamically via algorithm and Open-Elevation API
-  const algorithmicSafeSpace = await computeAlgorithmicSafeSpace(
-    zone.id,
-    zone.name,
-    zone.center,
-    zone.dangerMarkM,
-    zone.telemetry?.slope_deg || 15.0
-  );
-
   // 2. Retrieve custom manually-written guidelines if available, otherwise baseline template
   const customGuide = global.__NEERNETRA_CUSTOM_GUIDELINES__?.[zoneId];
 
@@ -93,7 +83,7 @@ export async function GET(req: NextRequest) {
       status: "success",
       zone_id: zoneId,
       zone_name: zone.name,
-      algorithmic_safe_space: algorithmicSafeSpace,
+      algorithmic_safe_space: null,
       guidelines,
       safe_routes: safeRoutes,
       is_custom_written: Boolean(customGuide),
@@ -156,15 +146,12 @@ export async function POST(req: NextRequest) {
         message:
           newGuidelines.immediate_actions.join(" • ") ||
           "Custom evacuation instructions broadcasted by command center.",
-        safe_havens: [
-          `${zone.name} Algorithmic High Ridge Sanctuary`,
-          "Designated Multi-Hazard Community Shelter",
-        ],
+        safe_havens: [],
         trigger_acoustic_siren: true,
         dispatched_at: new Date().toISOString(),
         status: "ACTIVE_IN_EDGE_MESH",
-        target_nodes_count: 1420,
-        delivery_rate_pct: 99.1,
+        target_nodes_count: 0,
+        delivery_rate_pct: 0,
       });
     }
 

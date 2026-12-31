@@ -53,7 +53,6 @@ public final class NeerNetraCrypto {
     private static volatile NeerNetraCrypto instance;
     private final Context appContext;
     private final SecureRandom secureRandom = new SecureRandom();
-    private final Map<String, String> tofuPins = new ConcurrentHashMap<>();
     private final Map<String, Integer> badSigCounts = new ConcurrentHashMap<>();
     private final Map<String, Long> bannedPeersUntil = new ConcurrentHashMap<>();
 
@@ -159,20 +158,26 @@ public final class NeerNetraCrypto {
         }
     }
 
+    // Match Number.toFixed(5) on the exact binary double, including negative zero.
+    private static String fixed5(double x) {
+        return (x < 0 ? "-" : "") + new java.math.BigDecimal(Math.abs(x))
+            .setScale(5, java.math.RoundingMode.HALF_UP).toPlainString();
+    }
+
     public static String canonicalDtnMessage(String id, String fp10, int seq, long tsSec,
                                              String st, double la, double ln, int bat, boolean stale) {
         int clampedBat = Math.max(0, Math.min(100, bat));
         String normSt = (st == null || st.trim().isEmpty()) ? "SAFE" : st.trim().toUpperCase(Locale.US);
         return String.format(
             Locale.US,
-            "v1|%s|%s|%d|%d|%s|%.5f|%.5f|%d|%d",
+            "v1|%s|%s|%d|%d|%s|%s|%s|%d|%d",
             id != null ? id.trim() : "",
             fp10 != null ? fp10 : "",
             seq,
             tsSec,
             normSt,
-            la,
-            ln,
+            fixed5(la),
+            fixed5(ln),
             clampedBat,
             stale ? 1 : 0
         );
@@ -221,12 +226,12 @@ public final class NeerNetraCrypto {
         if (spkiB64 == null || spkiB64.isEmpty() || sigB64 == null || sigB64.isEmpty()) {
             return -1;
         }
-        if (pow != null && !pow.isEmpty() && !verifySybilPow(spkiB64, pow, POW_ZERO_BITS)) {
+        if (!verifySybilPow(spkiB64, pow, POW_ZERO_BITS)) {
             return -1;
         }
         String key = id != null ? id.trim().toLowerCase(Locale.US) : "";
         if (!key.isEmpty()) {
-            String pinned = tofuPins.get(key);
+            String pinned = pins().getString(key, null);
             if (pinned != null && !pinned.equals(spkiB64)) {
                 Log.w(TAG, "TOFU key substitution blocked for peer " + id);
                 return -1;
@@ -239,14 +244,7 @@ public final class NeerNetraCrypto {
             if (!verifyEcdsa(spkiB64, canonical, sigB64)) {
                 return -1;
             }
-            if (!key.isEmpty()) {
-                tofuPins.putIfAbsent(key, spkiB64);
-                if (tofuPins.size() > 2500) {
-                    tofuPins.clear();
-                    tofuPins.put(key, spkiB64);
-                }
-            }
-            return 1;
+            return pinVerified(id, spkiB64) ? 1 : -1;
         } catch (Exception e) {
             return -1;
         }
@@ -257,23 +255,33 @@ public final class NeerNetraCrypto {
         if (spkiB64 == null || spkiB64.isEmpty() || sigB64 == null || sigB64.isEmpty()) {
             return -1;
         }
-        if (pow != null && !pow.isEmpty() && !verifySybilPow(spkiB64, pow, POW_ZERO_BITS)) {
+        if (!verifySybilPow(spkiB64, pow, POW_ZERO_BITS)) {
             return -1;
         }
         String key = id != null ? id.trim().toLowerCase(Locale.US) : "";
         if (!key.isEmpty()) {
-            String pinned = tofuPins.get(key);
+            String pinned = pins().getString(key, null);
             if (pinned != null && !pinned.equals(spkiB64)) {
                 Log.w(TAG, "TOFU key substitution blocked on sealed entry for peer " + id);
                 return -1;
             }
-            tofuPins.putIfAbsent(key, spkiB64);
-            if (tofuPins.size() > 2500) {
-                tofuPins.clear();
-                tofuPins.put(key, spkiB64);
-            }
+            // Only the command center can verify sealed content. Never enroll from a header.
         }
         return 1;
+    }
+
+    private SharedPreferences pins() {
+        return appContext.getSharedPreferences("mesh_verified_keys_v1", Context.MODE_PRIVATE);
+    }
+
+    public synchronized boolean pinVerified(String id, String pub) {
+        String key = id == null ? "" : id.trim().toLowerCase(Locale.US);
+        if (key.isEmpty() || key.length() > 128) return false;
+        String pinned = pins().getString(key, null);
+        if (pinned != null) return pinned.equals(pub);
+        if (pins().getAll().size() >= 2500) return false;
+        pins().edit().putString(key, pub).apply();
+        return true;
     }
 
     /** Generates a real ephemeral EC P-256 demo victim signature for stage simulation (passes strict double-sig verification). */

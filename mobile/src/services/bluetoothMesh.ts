@@ -215,7 +215,12 @@ function encodePacket(
     type === BLEMsgType.CHAT ? 'CHAT' :
     type === BLEMsgType.SOS ? 'SOS' :
     type === BLEMsgType.SAFE ? 'SAFE' : 'BLE_PACKET';
+  let bleOnly: boolean | undefined;
+  if (type === BLEMsgType.CHAT || type === BLEMsgType.CALL_REQUEST) {
+    try { if (JSON.parse(payload).bleOnly === true) bleOnly = true; } catch {}
+  }
   const envelope = {
+    bleOnly,
     t: type,
     type: typeLabel,
     m,
@@ -967,8 +972,6 @@ class NeerNetraBLEMesh {
             next_hop_mac: p.nextHop || p.id,
             last_seen: Date.now(),
             status: p.status || 'SAFE',
-            lat: p.lat,
-            lng: p.lng,
           });
         }
       });
@@ -977,9 +980,6 @@ class NeerNetraBLEMesh {
         id: this.myDeviceId,
         name: this.myName || 'Citizen Node',
         hop_count: 1,
-        battery: 88,
-        lat: 27.6015,
-        lng: 77.5975,
         neighbors: neighborList,
         isGossip: true,
         isAck: true,
@@ -1548,30 +1548,20 @@ class NeerNetraBLEMesh {
     }
     this.markMessageSeen(packet.msgId);
 
-    // Deterministic EXACT nodeId addressing (no substring collisions!)
-    const tUpper = (packet.targetId || '').toUpperCase();
-    const isBroadcast = !packet.targetId || tUpper === 'BROADCAST' || tUpper === 'GROUP_CALL';
-
-    let payloadTargetId: string | undefined;
-    if (typeof packet.payload === 'string' && packet.payload.trim().startsWith('{')) {
+    const addressed = packet.type === BLEMsgType.CHAT || (packet.type >= 6 && packet.type <= 11);
+    let inner = '';
+    if (addressed) {
       try {
-        const parsed = JSON.parse(packet.payload);
-        if (parsed.targetNodeId) payloadTargetId = String(parsed.targetNodeId);
-        else if (parsed.targetId) payloadTargetId = String(parsed.targetId);
+        const p = JSON.parse(packet.payload);
+        inner = String(p.targetNodeId || p.targetId || '').trim().toLowerCase();
+        if (p.targetId && inner !== String(p.targetId).trim().toLowerCase()) return;
       } catch {}
     }
-
-    const effTarget = payloadTargetId || packet.targetId || 'BROADCAST';
-    const effTargetUpper = effTarget.toUpperCase();
-    const isTargetingMe = Boolean(
-      this.myDeviceId && (
-        effTarget.toLowerCase() === this.myDeviceId.toLowerCase() ||
-        (packet.targetId && packet.targetId.toLowerCase() === this.myDeviceId.toLowerCase()) ||
-        effTargetUpper === 'SELF' ||
-        effTargetUpper === 'ME'
-      )
-    );
-    const isForMe = isBroadcast || isTargetingMe;
+    const effTarget = (packet.targetId || '').trim().toLowerCase();
+    if (addressed && (!effTarget || (inner && inner !== effTarget))) return;
+    const isTargetingMe = !!this.myDeviceId && effTarget === this.myDeviceId.toLowerCase();
+    const isForMe = isTargetingMe || effTarget === 'group_call' ||
+      (effTarget === 'broadcast' && (!addressed || packet.type === BLEMsgType.CHAT));
 
     if (isForMe || packet.type === BLEMsgType.HELLO || packet.type === BLEMsgType.TREMOR_REPORT || packet.type === BLEMsgType.COLLAPSE_REPORT || packet.type === BLEMsgType.QUORUM_ALERT) {
       switch (packet.type) {
@@ -1677,7 +1667,8 @@ class NeerNetraBLEMesh {
           const nId = String(n.peer_id || n.id || n.device_id || n.nodeId || '');
           if (!nId || nId === this.myDeviceId || isMacAddress(nId) || nId.startsWith('wifi:')) continue;
           const nHop = (n.hop_count || n.hops || 1) + 1;
-          const nDist = nHop * 200;
+          const observed=Number(n.last_seen);
+          if(!Number.isFinite(observed)||observed<Date.now()-600000||observed>Date.now()+5000||nHop>32)continue;
           const existing = this.activePeers.get(nId);
           const nowMs = Date.now();
           const isFreshDirect = Boolean(existing && (existing.hopCount || 1) === 1 && existing.lastSeen && (nowMs - new Date(existing.lastSeen).getTime() < 180000));
@@ -1695,12 +1686,12 @@ class NeerNetraBLEMesh {
             signalStrength: -75 - (nHop * 5),
             relayedPacketsCount: (n.relayedPacketsCount || 0) + 1,
             role: 'Mesh Relay Node',
-            distanceMeters: nDist,
+            distanceMeters: undefined,
             status: n.status || 'SAFE',
-            lastSeen: new Date(),
+            lastSeen: new Date(observed),
             hopCount: nHop,
             nextHop: actualNodeId || senderId,
-            batteryLevel: n.battery || n.battery_level || 82,
+            batteryLevel: n.battery ?? n.battery_level,
             lat: n.lat || existing?.lat,
             lng: n.lng || existing?.lng,
           };
@@ -1708,7 +1699,7 @@ class NeerNetraBLEMesh {
           if (isMacAddress(deviceId)) {
             this.peerNodeIdToMac.set(nId, deviceId);
           }
-          console.log(`[BLE Mesh] 🗺️ [GossipRouting] Registered remote neighbor ${cleanName} via ${actualNodeId} (${nHop} hops, ${nDist}m)`);
+
         }
         this.emitPeersUpdate();
       }
@@ -1783,20 +1774,8 @@ class NeerNetraBLEMesh {
       }
 
       const now = Date.now();
-      // Deduplicate: check if this message already exists in chatMessages
-      const isDuplicate = this.chatMessages.some((m) => {
-        if (msgId && m.id === msgId) return true;
-        if (m.text === data.text && (m.senderId === senderId || m.senderName === data.senderName)) {
-          const mTime = m.timestampMs || 0;
-          if (now - mTime < 4000) return true;
-        }
-        return false;
-      });
-      if (isDuplicate) {
-        console.log(`[BLE Mesh] Duplicate chat dropped: "${data.text}"`);
-        return;
-      }
-
+      if (typeof data.text !== 'string' || !data.text.trim() ||
+          (msgId && this.chatMessages.some(m=>m.id===msgId))) return;
       const msg: MeshChatMessage = {
         id: msgId || `msg_${now}_${senderId}`,
         senderId,
@@ -1903,14 +1882,12 @@ class NeerNetraBLEMesh {
       if (senderId === this.myDeviceId || (data.callerId && data.callerId === this.myDeviceId)) return;
 
       const tId = String(data.targetNodeId || data.targetId || 'BROADCAST');
-      const isGroup = Boolean(data.isGroupCall || tId.toUpperCase() === 'GROUP_CALL' || tId.toUpperCase() === 'BROADCAST');
+      const isGroup = Boolean(tId.toUpperCase() === 'GROUP_CALL');
 
       if (!isGroup) {
         const isTargetedToMe = Boolean(
           this.myDeviceId && (
-            tId.toLowerCase() === this.myDeviceId.toLowerCase() ||
-            tId.toLowerCase() === 'self' ||
-            tId.toLowerCase() === 'me'
+            tId.toLowerCase() === this.myDeviceId.toLowerCase()
           )
         );
         if (!isTargetedToMe) {
@@ -1966,9 +1943,10 @@ class NeerNetraBLEMesh {
       const data = JSON.parse(payload);
       if (senderId === this.myDeviceId) return;
       const tId = String(data.targetNodeId || data.targetId || '');
-      const matchesMe = isTargetingMe
-        || Boolean(this.myDeviceId && tId.toLowerCase() === this.myDeviceId.toLowerCase())
-        || Boolean(this.activeCallPeerId && (senderId.toLowerCase() === this.activeCallPeerId.toLowerCase() || this.activeCallPeerId === 'GROUP_CALL'));
+      if (!isTargetingMe || !this.activeCallPeerId) return;
+      const matchesMe = this.activeCallPeerId === 'GROUP_CALL' ||
+        senderId.toLowerCase() === this.activeCallPeerId.toLowerCase();
+      if (!matchesMe) return;
       if (tId && !matchesMe) {
         console.log(`[BLE Mesh] Ignoring CALL_ACCEPT addressed to ${tId} (not us)`);
         return;
@@ -1988,7 +1966,7 @@ class NeerNetraBLEMesh {
     try {
       if (senderId === this.myDeviceId) return;
       const matchesActive = Boolean(this.activeCallPeerId && senderId.toLowerCase() === this.activeCallPeerId.toLowerCase());
-      if (!isTargetingMe && !matchesActive) return;
+      if (!isTargetingMe || !matchesActive) return;
       this.activeCallPeerId = '';
       if (this.onCallDeclined) this.onCallDeclined(senderId);
       this.callDeclinedListeners.forEach((cb) => {
@@ -2004,7 +1982,7 @@ class NeerNetraBLEMesh {
     try {
       if (senderId === this.myDeviceId) return;
       const matchesActive = Boolean(this.activeCallPeerId && senderId.toLowerCase() === this.activeCallPeerId.toLowerCase());
-      if (!isTargetingMe && !matchesActive && this.activeCallPeerId !== 'GROUP_CALL') return;
+      if (!(isTargetingMe && matchesActive) && this.activeCallPeerId !== 'GROUP_CALL') return;
       this.activeCallPeerId = '';
       if (this.onCallEnded) this.onCallEnded(senderId);
       this.callEndedListeners.forEach((cb) => {
@@ -2024,14 +2002,12 @@ class NeerNetraBLEMesh {
       }
 
       const tId = String(data.targetNodeId || data.targetId || 'BROADCAST');
-      const isGroup = Boolean(data.isGroupCall || tId.toUpperCase() === 'GROUP_CALL' || tId.toUpperCase() === 'BROADCAST');
+      const isGroup = Boolean(tId.toUpperCase() === 'GROUP_CALL');
 
       if (!isGroup && !isTargetingMe) {
         const isDirect = Boolean(
           this.myDeviceId && (
-            tId.toLowerCase() === this.myDeviceId.toLowerCase() ||
-            tId.toLowerCase() === 'self' ||
-            tId.toLowerCase() === 'me'
+            tId.toLowerCase() === this.myDeviceId.toLowerCase()
           )
         );
         if (!isDirect) {
@@ -2145,7 +2121,7 @@ class NeerNetraBLEMesh {
   // ── Public API ─────────────────────────────────────────────────────────────
 
   /** Send a text message to all nearby peers via mesh */
-  async sendChatMessage(senderName: string, text: string, targetPeerId?: string): Promise<MeshChatMessage> {
+  async sendChatMessage(senderName: string, text: string, targetPeerId?: string, bleOnly = false, beforeSend?:(id:string)=>void): Promise<MeshChatMessage> {
     const now = Date.now();
     const msgId = `msg_${now}_${Math.random().toString(36).substring(2, 6)}`;
     const msg: MeshChatMessage = {
@@ -2160,6 +2136,8 @@ class NeerNetraBLEMesh {
     };
 
     this.chatMessages.push(msg);
+    if(this.chatMessages.length>100)this.chatMessages.shift();
+    this.messageListeners.forEach(cb=>{try{cb(msg);}catch{}});
     this.markMessageSeen(msgId);
 
     const peer = targetPeerId ? (this.activePeers.get(targetPeerId) || Array.from(this.activePeers.values()).find((p) => p.id === targetPeerId || p.nodeId === targetPeerId)) : undefined;
@@ -2169,17 +2147,18 @@ class NeerNetraBLEMesh {
       senderId: this.myDeviceId,
       senderName: this.myName || 'Citizen Node',
       text,
-      targetId: targetNodeId,
+      targetId: targetNodeId, bleOnly,
     });
 
+    beforeSend?.(msgId);
     await this.broadcastToAll(BLEMsgType.CHAT, payload, 32, msgId, this.myDeviceId, targetNodeId);
 
-    console.log(`[BLE Mesh] Broadcast chat "${text}" across dual-radio mesh (id=${msgId}, target=${targetNodeId}, TTL=32)`);
+
     return msg;
   }
 
   /** Send explicit long-range Wi-Fi Direct message (up to 250m) */
-  async sendWifiDirectMessage(text: string, targetPeerId?: string): Promise<MeshChatMessage> {
+  async sendWifiDirectMessage(text: string, targetPeerId?: string, bleOnly = false): Promise<MeshChatMessage> {
     console.log(`[Mesh Engine] 📶 SENDING LONG-RANGE WI-FI DIRECT MESSAGE: "${text}" to ${targetPeerId || 'BROADCAST'}`);
     return this.sendChatMessage('You', text, targetPeerId);
   }
@@ -2187,7 +2166,9 @@ class NeerNetraBLEMesh {
   /** Broadcast SOS beacon via BLE mesh (all hops, TTL=32) */
   async broadcastMultiHopSOS(payload: SOSPayload): Promise<{ hops: number; peersReached: number }> {
     console.warn('[BLE Mesh] Broadcasting SOS across full mesh (TTL=32)...');
-    await saveSOSToOfflineQueue({ ...payload, is_mesh_relayed: true });
+    if(payload.status!=='SOS')throw Error('Only SOS reports may use the distress channel');
+    await saveSOSToOfflineQueue({ ...payload, is_mesh_relayed:true }).catch(()=>{});
+
 
     const data = JSON.stringify({
       deviceId: payload.device_uuid,
@@ -2224,7 +2205,7 @@ class NeerNetraBLEMesh {
   }
 
   /** Initiate a BLE voice intercom call to a peer or group (TTL=16) */
-  async initiateCall(targetPeerId: string, targetName?: string, isGroupCall: boolean = false): Promise<boolean> {
+  async initiateCall(targetPeerId: string, targetName?: string, isGroupCall: boolean = false, bleOnly=false): Promise<boolean> {
     const isGroup = Boolean(isGroupCall || targetPeerId === 'GROUP_CALL');
     console.log(`[BLE Mesh] Initiating ${isGroup ? '🚨 GROUP EMERGENCY CALL' : '1-to-1 call'} to: ${targetPeerId}`);
 
@@ -2236,10 +2217,10 @@ class NeerNetraBLEMesh {
     const resolvedName = isGroup ? 'ALL NEARBY CITIZENS (GROUP CALL)' : (targetName || peer?.name || 'Citizen Node');
 
     // On-demand connection if target peer is not connected in this.connectedDevices
-    if (!isGroup) {
+    if (!isGroup && !this.nativeDualRoleActive) {
       const targetBleMac = this.peerNodeIdToMac.get(targetPeerId) || (isMacAddress(targetPeerId) ? targetPeerId : (peer?.nextHop && isMacAddress(peer.nextHop) ? peer.nextHop : targetPeerId));
       const isAlreadyConnected = (targetBleMac && this.connectedDevices.has(targetBleMac)) || this.connectedDevices.has(targetPeerId);
-      if (!isAlreadyConnected && targetBleMac) {
+      if (!isAlreadyConnected && targetBleMac && isMacAddress(targetBleMac)) {
         console.log(`[BLE Mesh] 🔌 On-demand connecting to target peer ${targetBleMac} (${targetPeerId}) before call...`);
         try {
           await Promise.race([
@@ -2253,6 +2234,7 @@ class NeerNetraBLEMesh {
     }
 
     const payload = JSON.stringify({
+      bleOnly,
       callerId: this.myDeviceId,
       callerName: this.myName || 'Citizen Node',
       targetId: isGroup ? 'GROUP_CALL' : targetNodeId,
@@ -2264,7 +2246,7 @@ class NeerNetraBLEMesh {
 
     const hops = peer?.hopCount || 1;
     const callInfo = {
-      id: isGroup ? 'GROUP_CALL' : targetPeerId,
+      id: targetNodeId,
       name: resolvedName,
       distance: peer?.distanceMeters || (hops >= 2 ? hops * 200 : (peer?.signalStrength ? this.rssiToDistance(peer.signalStrength) : 50)),
       hopCount: hops,
@@ -2314,7 +2296,7 @@ class NeerNetraBLEMesh {
     const payload = JSON.stringify({
       responderId: this.myDeviceId,
       responderName: this.myName || 'Citizen Node',
-      targetId: callerId,
+      targetId: targetNodeId,
       targetNodeId,
       status: 'ACCEPTED',
       timestamp: Date.now(),
@@ -2324,6 +2306,7 @@ class NeerNetraBLEMesh {
 
   /** Decline an incoming call (TTL=16) */
   async declineCall(callerId: string): Promise<void> {
+    this.activeCallPeerId = '';
     console.log(`[BLE Mesh] Declining call from: ${callerId}`);
     cancelAllVibrations().catch(() => {});
     const peer = this.activePeers.get(callerId) || Array.from(this.activePeers.values()).find((p) => p.id === callerId || p.nodeId === callerId);
@@ -2334,7 +2317,7 @@ class NeerNetraBLEMesh {
 
     const payload = JSON.stringify({
       responderId: this.myDeviceId,
-      targetId: callerId,
+      targetId: targetNodeId,
       targetNodeId,
       status: 'DECLINED',
       timestamp: Date.now(),
@@ -2346,6 +2329,7 @@ class NeerNetraBLEMesh {
 
   /** Terminate an ongoing call (TTL=16) */
   async endCall(peerId: string): Promise<void> {
+    this.activeCallPeerId = '';
     console.log(`[BLE Mesh] Ending call with: ${peerId}`);
     cancelAllVibrations().catch(() => {});
     const peer = this.activePeers.get(peerId) || Array.from(this.activePeers.values()).find((p) => p.id === peerId || p.nodeId === peerId);
@@ -2356,7 +2340,7 @@ class NeerNetraBLEMesh {
 
     const payload = JSON.stringify({
       senderId: this.myDeviceId,
-      targetId: peerId,
+      targetId: targetNodeId,
       targetNodeId,
       status: 'ENDED',
       timestamp: Date.now(),
@@ -2370,7 +2354,7 @@ class NeerNetraBLEMesh {
   }
 
   /** Send real compressed microphone audio burst across dual-radio (Wi-Fi Direct 250m + BLE Mesh 50m) */
-  async sendVoiceBurst(targetPeerId: string, base64Audio: string, isGroupCall: boolean = false): Promise<void> {
+  async sendVoiceBurst(targetPeerId: string, base64Audio: string, isGroupCall: boolean = false, clipId?:string): Promise<void> {
     if (!base64Audio || base64Audio.trim().length === 0) return;
 
     let safeAudio = base64Audio.trim();
@@ -2378,7 +2362,10 @@ class NeerNetraBLEMesh {
       safeAudio = 'IyFBTVIK' + safeAudio;
     }
 
-    const isGroup = Boolean(isGroupCall || targetPeerId === 'GROUP_CALL' || targetPeerId === 'BROADCAST');
+    const isGroup = isGroupCall && targetPeerId === 'GROUP_CALL';
+    if (!isGroup && (!targetPeerId || /^(BROADCAST|GROUP_CALL)$/i.test(targetPeerId))) {
+      throw Error('Select a voice destination');
+    }
     const peer = this.activePeers.get(targetPeerId) || Array.from(this.activePeers.values()).find((p) => p.id === targetPeerId || p.nodeId === targetPeerId);
     let targetNodeId = isGroup ? 'GROUP_CALL' : (peer?.nodeId || this.macToNodeId.get(targetPeerId) || targetPeerId);
     if (peer?.nodeId && peer.nodeId.startsWith('dev_')) {
@@ -2396,10 +2383,10 @@ class NeerNetraBLEMesh {
       timestamp: Date.now(),
     });
 
-    console.log(`[Dual Radio Mesh] 🎙️ Transmitting voice burst (${safeAudio.length} chars, TTL=24) to ${isGroup ? '🚨 ALL NODES (GROUP)' : (peer?.name || targetPeerId)}`);
+    console.log(`[Dual Radio Mesh] 🎙️ Transmitting voice burst (${safeAudio.length} chars, TTL=32) to ${isGroup ? '🚨 ALL NODES (GROUP)' : (peer?.name || targetPeerId)}`);
 
     // Broadcast across all transports (notifyAllCentrals dispatches over Wi-Fi UDP 8765 + BLE GATT Server, plus sendToPeer for BLE GATT Client)
-    await this.broadcastToAll(BLEMsgType.VOICE_BURST, payload, 24, undefined, this.myDeviceId, targetNodeId);
+    await this.broadcastToAll(BLEMsgType.VOICE_BURST, payload, 32, clipId, this.myDeviceId, targetNodeId);
   }
 
   private handleTremorReportPacket(senderId: string, payload: string) {
@@ -2429,6 +2416,7 @@ class NeerNetraBLEMesh {
   private handleQuorumAlertPacket(payload: string, fromNative: boolean = false) {
     try {
       const data = JSON.parse(payload);
+      if (String(data.alertType).toUpperCase() !== 'COLLAPSE') return;
       DeviceEventEmitter.emit('NEERNETRA_QUORUM_ALERT', data);
       if (!fromNative) {
         wakeUpScreenAndShowCall(data.title || `${data.alertType} CONFIRMED`, true, `QUORUM_${data.sectorId || 'SECTOR'}`).catch(() => {});

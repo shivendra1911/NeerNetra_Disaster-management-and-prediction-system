@@ -38,7 +38,7 @@ const getHopBadgeInfo = (peer: MeshPeer) => {
 
   if (isIdle) {
     return {
-      label: `⚪ ${hops <= 1 ? 'Direct' : `${hops} hops`}${viaNode} • ~${distLabel}${statusSuffix}`,
+      label: `⚪ ${hops <= 1 ? 'Direct' : `${hops} hops`}${viaNode}${statusSuffix}`,
       bg: '#f1f5f9',
       border: '#94a3b8',
       text: '#475569',
@@ -47,21 +47,21 @@ const getHopBadgeInfo = (peer: MeshPeer) => {
 
   if (hops <= 1) {
     return {
-      label: `🟢 Direct • ~${distLabel}`,
+      label: `🟢 Direct`,
       bg: '#ecfdf5',
       border: '#10b981',
       text: '#047857',
     };
   } else if (hops === 2) {
     return {
-      label: `🟡 Relayed • 2 hops${viaNode} • ~${distLabel}`,
+      label: `🟡 Relayed • 2 hops${viaNode}`,
       bg: '#fefce8',
       border: '#eab308',
       text: '#a16207',
     };
   } else {
     return {
-      label: `🔵 Relayed • ${hops} hops${viaNode} • ~${distLabel}`,
+      label: `🔵 Relayed • ${hops} hops${viaNode}`,
       bg: '#eff6ff',
       border: '#3b82f6',
       text: '#1d4ed8',
@@ -171,9 +171,7 @@ export const NearbyVictimsHelpCard: React.FC<NearbyVictimsHelpCardProps> = ({
                     <View style={styles.metaRow}>
                       <MapPin size={11} color="#64748b" />
                       <Text style={styles.metaText}>
-                        {peer.distanceMeters ? `${peer.distanceMeters}m away` : peer.location || 'Near you'}
-                        {'  •  '}
-                        {peer.signalStrength} dBm
+                        {peer.nodeId||peer.id}
                       </Text>
                     </View>
                   </View>

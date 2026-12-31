@@ -110,7 +110,7 @@ export function verifyEcdsaP256(spkiB64: string, message: string, sigB64: string
       format: "der",
       type: "spki",
     });
-    if (keyObj.asymmetricKeyType !== "ec") return false;
+    if (keyObj.asymmetricKeyType !== "ec" || keyObj.asymmetricKeyDetails?.namedCurve !== "prime256v1") return false;
     const verifier = crypto.createVerify("SHA256");
     verifier.update(message, "utf8");
     verifier.end();
@@ -137,7 +137,7 @@ export function checkAndPinDeviceKey(deviceId: string, spkiB64: string): boolean
   return true;
 }
 
-export function verifyDtnSignature(entry: DtnSignedFields): {
+export function verifyDtnSignature(entry: DtnSignedFields, pin = true): {
   status: SigStatus;
   reason?: string;
   fp10?: string;
@@ -151,30 +151,30 @@ export function verifyDtnSignature(entry: DtnSignedFields): {
   if (!pub || !sig) {
     return { status: "INVALID_SIG", reason: "missing_pub_or_sig" };
   }
-  if (entry.pow && !verifySybilPow(pub, entry.pow)) {
+  if (!verifySybilPow(pub, entry.pow)) {
     return { status: "INVALID_SIG", reason: "invalid_pow" };
-  }
-  if (!checkAndPinDeviceKey(entry.id, pub)) {
-    return { status: "INVALID_SIG", reason: "key_mismatch_tofu" };
   }
   const fp10 = pubFingerprint10(pub);
   const msg = canonicalDtnMessage(entry, fp10);
   if (!verifyEcdsaP256(pub, msg, sig)) {
     return { status: "INVALID_SIG", reason: "bad_ecdsa_signature" };
   }
+  if (pin && !checkAndPinDeviceKey(entry.id, pub)) {
+    return { status: "INVALID_SIG", reason: "key_mismatch_tofu" };
+  }
   return { status: "VERIFIED", fp10 };
 }
 
-export function verifyWitnessClaim(claim: WitnessClaimInput): {
+export function verifyWitnessClaim(claim: WitnessClaimInput, pin = true): {
   ok: boolean;
   reason?: string;
   victimSigStatus: SigStatus;
   witnessSigStatus: SigStatus;
 } {
-  if (!claim || !claim.victim_entry || !claim.witness_id) {
+  if (!claim || !claim.victim_entry || typeof claim.victim_entry.id !== "string" || typeof claim.witness_id !== "string" || !claim.witness_id.trim()) {
     return { ok: false, reason: "malformed_claim", victimSigStatus: "INVALID_SIG", witnessSigStatus: "INVALID_SIG" };
   }
-  const victimCheck = verifyDtnSignature(claim.victim_entry);
+  const victimCheck = verifyDtnSignature(claim.victim_entry, pin);
   if (victimCheck.status === "INVALID_SIG") {
     return {
       ok: false,
@@ -191,7 +191,7 @@ export function verifyWitnessClaim(claim: WitnessClaimInput): {
       witnessSigStatus: "INVALID_SIG",
     };
   }
-  if (claim.witness_id.toLowerCase() === claim.victim_entry.id.toLowerCase()) {
+  if (claim.witness_pub === claim.victim_entry.pub || claim.witness_id.trim().toLowerCase() === claim.victim_entry.id.trim().toLowerCase()) {
     return {
       ok: false,
       reason: "self_witness_disallowed",
@@ -199,18 +199,10 @@ export function verifyWitnessClaim(claim: WitnessClaimInput): {
       witnessSigStatus: "INVALID_SIG",
     };
   }
-  if (claim.witness_pow && !verifySybilPow(claim.witness_pub, claim.witness_pow)) {
+  if (!verifySybilPow(claim.witness_pub, claim.witness_pow)) {
     return {
       ok: false,
       reason: "witness_invalid_pow",
-      victimSigStatus: victimCheck.status,
-      witnessSigStatus: "INVALID_SIG",
-    };
-  }
-  if (!checkAndPinDeviceKey(claim.witness_id, claim.witness_pub)) {
-    return {
-      ok: false,
-      reason: "witness_key_mismatch_tofu",
       victimSigStatus: victimCheck.status,
       witnessSigStatus: "INVALID_SIG",
     };
@@ -221,6 +213,14 @@ export function verifyWitnessClaim(claim: WitnessClaimInput): {
     return {
       ok: false,
       reason: "witness_bad_signature",
+      victimSigStatus: victimCheck.status,
+      witnessSigStatus: "INVALID_SIG",
+    };
+  }
+  if (pin && victimCheck.status === "VERIFIED" && !checkAndPinDeviceKey(claim.witness_id, claim.witness_pub)) {
+    return {
+      ok: false,
+      reason: "witness_key_mismatch_tofu",
       victimSigStatus: victimCheck.status,
       witnessSigStatus: "INVALID_SIG",
     };

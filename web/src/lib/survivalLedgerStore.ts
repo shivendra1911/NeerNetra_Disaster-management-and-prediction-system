@@ -54,28 +54,27 @@ function emptySurvivalLedger(): PersistedSurvivalLedgerState {
   };
 }
 
+// Bind each isolated snapshot to the version read by that request.
+const versions = new WeakMap<PersistedSurvivalLedgerState, string | null>();
+const localBases = new WeakMap<PersistedSurvivalLedgerState, PersistedSurvivalLedgerState>();
+
 export async function loadSurvivalLedger(bypassCache = false): Promise<PersistedSurvivalLedgerState> {
-  if (!global.__NEERNETRA_SURVIVAL_LEDGER__) {
-    global.__NEERNETRA_SURVIVAL_LEDGER__ = emptySurvivalLedger();
-  }
   if (!isFirestoreConfigured()) {
-    return global.__NEERNETRA_SURVIVAL_LEDGER__;
+    if (process.env.VERCEL === "1") throw new Error("Firestore not configured");
+    const base = global.__NEERNETRA_SURVIVAL_LEDGER__ ??= emptySurvivalLedger();
+    const state = structuredClone(base);
+    localBases.set(state, base);
+    return state;
   }
-  const { data } = await loadFirestoreStateDoc<PersistedSurvivalLedgerState>(
-    SURVIVAL_LEDGER_DOC_ID,
-    bypassCache
+  const { data, error, version } = await loadFirestoreStateDoc<PersistedSurvivalLedgerState>(
+    SURVIVAL_LEDGER_DOC_ID, bypassCache
   );
-  if (data && data.victims && typeof data.victims === "object") {
-    const merged: PersistedSurvivalLedgerState = {
-      victims: data.victims,
-      dispatches: data.dispatches || {},
-      reset_all_ms: Number(data.reset_all_ms) || 0,
-      updated_at_ms: Number(data.updated_at_ms) || 0,
-    };
-    global.__NEERNETRA_SURVIVAL_LEDGER__ = merged;
-    return merged;
+  if (error || (data && (!data.victims || typeof data.victims !== "object"))) {
+    throw new Error("Survival ledger unavailable");
   }
-  return global.__NEERNETRA_SURVIVAL_LEDGER__;
+  const state = structuredClone({ ...emptySurvivalLedger(), ...data });
+  if (bypassCache && version !== undefined) versions.set(state, version);
+  return state;
 }
 
 export async function saveSurvivalLedger(state: PersistedSurvivalLedgerState): Promise<boolean> {
@@ -83,8 +82,9 @@ export async function saveSurvivalLedger(state: PersistedSurvivalLedgerState): P
   const prunedVictims: Record<string, PersistedSilentVictim> = {};
   const sorted = Object.values(state.victims || {})
     .filter((v) => v && v.detected_ms >= cutoff)
-    .sort((a, b) => b.detected_ms - a.detected_ms)
-    .slice(0, 200);
+    .sort((a, b) => b.detected_ms - a.detected_ms);
+  // Do not silently discard older active victims to make space.
+  if (sorted.length > 1000) return false;
   for (const v of sorted) {
     prunedVictims[v.victim_id] = v;
   }
@@ -94,8 +94,12 @@ export async function saveSurvivalLedger(state: PersistedSurvivalLedgerState): P
     reset_all_ms: Number(state.reset_all_ms) || 0,
     updated_at_ms: Date.now(),
   };
-  global.__NEERNETRA_SURVIVAL_LEDGER__ = pruned;
-  if (!isFirestoreConfigured()) return true;
-  const res = await saveFirestoreStateDoc(SURVIVAL_LEDGER_DOC_ID, pruned);
+  if (!isFirestoreConfigured()) {
+    if (localBases.get(state) !== global.__NEERNETRA_SURVIVAL_LEDGER__) return false;
+    global.__NEERNETRA_SURVIVAL_LEDGER__ = pruned;
+    return true;
+  }
+  if (!versions.has(state) || Buffer.byteLength(JSON.stringify(pruned)) > 950000) return false;
+  const res = await saveFirestoreStateDoc(SURVIVAL_LEDGER_DOC_ID, pruned, versions.get(state));
   return res.ok;
 }

@@ -170,13 +170,13 @@ export default function CitizenTrackingMatrix({
                   <div className="flex items-center gap-1.5 shrink-0">
                     <div
                       className={`flex items-center gap-1 text-[10px] font-mono font-bold px-2 py-0.5 rounded-full border ${
-                        citizen.battery_pct <= 20
+                        citizen.battery_pct != null && citizen.battery_pct <= 20
                           ? "bg-red-500/10 text-red-700 border-red-500/20"
                           : "bg-white text-slate-700 border-slate-200"
                       }`}
                     >
                       <Battery className="w-3 h-3" aria-hidden />
-                      <span>{citizen.battery_pct}%</span>
+                      <span>{citizen.battery_pct == null ? "Unknown" : citizen.battery_pct + "%"}</span>
                     </div>
 
                     <span

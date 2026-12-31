@@ -4,6 +4,7 @@ import os from "os";
 import path from "path";
 import { CitizenLocation } from "@/lib/types";
 import { isGenuineDevice } from "@/lib/deviceFilter";
+import { deviceRegistry } from "@/lib/devicePins";
 import { supabase } from "@/lib/supabase";
 import { isValidGps } from "@/lib/sentinelState";
 import { isFirestoreConfigured, loadFirestoreStateDoc, saveFirestoreStateDoc } from "@/lib/firestoreStore";
@@ -137,6 +138,11 @@ function parseDtnNotes(notes?: string): Record<string, string> {
   return out;
 }
 
+const legacyEnabled = () => !isFirestoreConfigured() && process.env.NEERNETRA_LEGACY_SUPABASE === "true";
+const unavailable = () => NextResponse.json({ success: false, error: "Snapshot unavailable or changed. Retry." },
+  { status: 503, headers: corsHeaders });
+type DtnSnapshot = { entries: DTNCacheRecord[]; uploads: GatewayUploadEvent[]; clear_epoch_ms: number };
+
 async function mergeSupabaseDtnRows(bypassCache = false): Promise<string | null> {
   // Fast 1-read Firestore state doc path (immune to sos_alerts query fan-out / 429 bursts!)
   if (isFirestoreConfigured()) {
@@ -192,6 +198,7 @@ async function mergeSupabaseDtnRows(bypassCache = false): Promise<string | null>
     }
   }
 
+  if (!legacyEnabled()) return null;
   // Fallback: read compact sos_alerts history (single bounded query)
   try {
     const cutoffIso = new Date(Date.now() - MAX_AGE_MS).toISOString();
@@ -405,58 +412,20 @@ export async function GET() {
   );
 }
 
-export async function DELETE() {
-  const clearEpochMs = Date.now();
-  global.__NEERNETRA_DTN_CLEAR_EPOCH_MS__ = clearEpochMs;
-  global.__NEERNETRA_DTN_CACHE__ = new Map<string, any>();
-  global.__NEERNETRA_DTN_UPLOADS__ = [];
-  if (global.__NEERNETRA_CITIZENS__) {
-    global.__NEERNETRA_CITIZENS__ = global.__NEERNETRA_CITIZENS__.filter((c) => !c.is_cached_dtn);
-  }
-  saveDiskCacheSafe();
-
-  let cloudCleared = false;
-  if (isFirestoreConfigured()) {
-    const saved = await saveFirestoreStateDoc("dtn_cache", {
-      entries: [],
-      uploads: [],
-      clear_epoch_ms: clearEpochMs,
-    });
-    cloudCleared = saved.ok;
-  }
-  try {
-    const { error: delErr } = await supabase
-      .from("sos_alerts")
-      .delete()
-      .in("sos_type", ["DTN_CACHED_SOS", "DTN_CACHED_LOCATION"]);
-    if (!delErr) {
-      cloudCleared = true;
-    } else if (!cloudCleared) {
-      const { error: markerErr } = await supabase.from("sos_alerts").insert([
-        {
-          device_id: "ADMIN_DTN_CLEAR",
-          lat: 0,
-          lng: 0,
-          status: "CLEARED",
-          sos_type: "DTN_CACHE_CLEAR",
-          battery_level: 100,
-          notes: `DTN cache cleared at ${new Date(clearEpochMs).toISOString()}`,
-        },
-      ]);
-      cloudCleared = !markerErr;
-    }
-  } catch {}
-
-  return NextResponse.json(
-    { success: true, cleared: true, cloud_cleared: cloudCleared, clear_epoch_ms: clearEpochMs },
-    { headers: corsHeaders }
-  );
+// A phone or unauthenticated browser cannot erase a shared emergency ledger.
+export async function DELETE(){
+  return NextResponse.json({error:'Remote cache deletion is disabled. Reports expire automatically.'},{status:405});
 }
 
 export async function POST(req: NextRequest) {
   try {
     loadDiskCacheOnce();
-    await mergeSupabaseDtnRows(true);
+    const cloud = isFirestoreConfigured();
+    // Ephemeral serverless memory cannot acknowledge durable delivery.
+    if ((process.env.VERCEL === "1" || process.env.NODE_ENV==="production") && !cloud) return unavailable();
+    const read = cloud ? await loadFirestoreStateDoc<DtnSnapshot>("dtn_cache", true) : null;
+    if (read && (read.error || read.version === undefined || (read.data && !Array.isArray(read.data.entries)))) return unavailable();
+    if (legacyEnabled()) await mergeSupabaseDtnRows(true);
     const body = await req.json();
     const gatewayId = String(body.gateway_device_id || "").trim() || "unknown_gateway";
     const gatewayName = String(body.gateway_name || `Gateway [${gatewayId.slice(-4)}]`).trim();
@@ -464,10 +433,20 @@ export async function POST(req: NextRequest) {
     const rawEntries = Array.isArray(body.entries) ? body.entries.slice(0, 1500) : [];
     const nowMs = Date.now();
     const syncedAtIso = new Date(nowMs).toISOString();
-    const clearEpochMs = global.__NEERNETRA_DTN_CLEAR_EPOCH_MS__ || 0;
-
+    const clearEpochMs = (cloud ? read?.data?.clear_epoch_ms : global.__NEERNETRA_DTN_CLEAR_EPOCH_MS__) || 0;
     pruneDtnStore();
-    const store = global.__NEERNETRA_DTN_CACHE__! as Map<string, DTNCacheRecord>;
+    // Stage locally. Publish only after a conditional write succeeds.
+    const base = global.__NEERNETRA_DTN_CACHE__;
+    const store = new Map<string, DTNCacheRecord>();
+    const rows: DTNCacheRecord[] = cloud ? read?.data?.entries || [] : Array.from(base!.values());
+    for (const row of rows) {
+      if (row.captured_at_ms > clearEpochMs && row.captured_at_ms >= nowMs - MAX_AGE_MS)
+        store.set(row.device_uuid, { ...row });
+    }
+    const uploads: GatewayUploadEvent[] = [...(cloud ? read?.data?.uploads || [] : global.__NEERNETRA_DTN_UPLOADS__ || [])];
+    const citizensToPublish: CitizenLocation[] = [];
+    let registry: Awaited<ReturnType<typeof deviceRegistry>> = null;
+    const checkins = new Map<string, number>();
     const acceptedAcks: Array<{ id: string; seq: number }> = [];
     const rejected: Array<{ id: string; reason: string }> = [];
     const updatedRecords: DTNCacheRecord[] = [];
@@ -528,7 +507,7 @@ export async function POST(req: NextRequest) {
       }
 
       const seq = Math.max(1, Math.floor(Number(raw.seq) || 1));
-      const bat = Math.max(1, Math.min(100, Math.round(Number(raw.bat ?? raw.battery_pct ?? 80))));
+      const bat = Math.max(0, Math.min(100, Math.round(Number(raw.bat ?? raw.battery_pct ?? 80))));
       const stRaw = String(raw.st || raw.status || "SAFE").toUpperCase();
       const status: "SOS" | "SAFE" | "HELPING" =
         stRaw === "SOS" ? "SOS" : stRaw === "HELPING" ? "HELPING" : "SAFE";
@@ -552,13 +531,24 @@ export async function POST(req: NextRequest) {
         ln,
         bat,
         is_stale_gps: isStaleGps,
-      });
+      }, false);
       if (sigCheck.status === "INVALID_SIG") {
         rejected.push({ id, reason: `INVALID_SIG:${sigCheck.reason || "bad_sig"}` });
         continue;
       }
 
       const existing = store.get(id);
+      if (sigCheck.status === "VERIFIED") {
+        registry ??= await deviceRegistry();
+        if (!registry) return unavailable();
+        if (!registry.accept(id, raw.pub)) {
+          rejected.push({ id, reason: "device_key_mismatch" });
+          continue;
+        }
+      } else if (existing?.sig_status === "VERIFIED") {
+        rejected.push({ id, reason: "verified_record_required" });
+        continue;
+      }
       const gwList = new Set<string>(existing?.relayed_by_gateways || []);
       gwList.add(gatewayId);
 
@@ -568,7 +558,10 @@ export async function POST(req: NextRequest) {
           (seq === existing.seq && capturedMs < existing.captured_at_ms) ||
           (seq === existing.seq && capturedMs === existing.captured_at_ms && !(status === "SOS" && existing.status !== "SOS")));
 
-      if (isDuplicateOrOlder && existing) {
+      if (isDuplicateOrOlder && existing && !(existing.sig_status!=="VERIFIED"&&sigCheck.status==="VERIFIED")) {
+        if (sigCheck.status === "VERIFIED" && existing.sig_status === "VERIFIED" &&
+            existing.seq === seq && existing.captured_at_ms === capturedMs &&
+            existing.status !== "SOS" && status === existing.status) checkins.set(id, capturedMs);
         existing.relayed_by_gateways = Array.from(gwList);
         store.set(id, existing);
         acceptedAcks.push({ id, seq });
@@ -594,7 +587,7 @@ export async function POST(req: NextRequest) {
 
       // Preserve sticky SOS status if a background non-SOS refresh arrives with a higher seq
       const keepStickySos =
-        Boolean(existing && existing.status === "SOS" && status !== "SOS" && !sosType.toUpperCase().includes("SAFE_CONFIRM"));
+        Boolean(existing && existing.status === "SOS" && status !== "SOS" && (sigCheck.status!=="VERIFIED" || !sosType.toUpperCase().includes("SAFE_CONFIRM")));
       const finalStatus: "SOS" | "SAFE" | "HELPING" = keepStickySos ? "SOS" : status;
       const finalSosType = keepStickySos && existing ? existing.sos_type : sosType;
 
@@ -626,19 +619,8 @@ export async function POST(req: NextRequest) {
           capturedAtMs: capturedMs,
         }),
       };
-      // Auto-recover from Gone-Silent Ledger if this node just checked in alive!
-      if (finalStatus === "SAFE" || finalStatus === "HELPING") {
-        try {
-          const sl = await loadSurvivalLedger(false);
-          const sv = sl.victims[id];
-          if (sv && sv.resolution === "ACTIVE" && capturedMs > sv.detected_ms) {
-            sv.resolution = "RECOVERED";
-            sv.resolved_at_ms = nowMs;
-            sv.resolved_by = "sync_cache_checkin";
-            await saveSurvivalLedger(sl);
-          }
-        } catch {}
-      }
+      if (sigCheck.status === "VERIFIED" && finalStatus !== "SOS") checkins.set(id, capturedMs);
+      else checkins.delete(id);
       store.set(id, rec);
       updatedRecords.push(rec);
       acceptedAcks.push({ id, seq });
@@ -672,19 +654,11 @@ export async function POST(req: NextRequest) {
         is_stale_gps: finalStale,
       };
 
-      const citizens = global.__NEERNETRA_CITIZENS__!;
-      const idx = citizens.findIndex((c) => c.device_uuid.toLowerCase() === id.toLowerCase());
-      if (idx >= 0) {
-        citizens[idx] = {
-          ...citizens[idx],
-          ...citizenObj,
-          status: citizenObj.status === "SOS" || citizens[idx].status === "SOS" ? "SOS" : citizenObj.status,
-        };
-      } else {
-        citizens.unshift(citizenObj);
-      }
+      citizensToPublish.push(citizenObj);
     }
 
+    if (registry && !(await registry.save())) return unavailable();
+    if (!cloud && base !== global.__NEERNETRA_DTN_CACHE__) return unavailable();
     if (acceptedAcks.length > 0) {
       const event: GatewayUploadEvent = {
         batch_id: batchId,
@@ -696,12 +670,10 @@ export async function POST(req: NextRequest) {
         sos_count: batchSosCount,
         sample_ids: acceptedAcks.slice(0, 6).map((a) => a.id),
       };
-      const uploads = global.__NEERNETRA_DTN_UPLOADS__!;
       if (!uploads.some((u) => u.batch_id === batchId)) {
         uploads.unshift(event);
         if (uploads.length > 50) uploads.length = 50;
       }
-      saveDiskCacheSafe();
     }
 
     // Also persist citizenObj with finalStatus/finalSosType (fixes sticky SOS mismatch in global citizens list!)
@@ -711,16 +683,44 @@ export async function POST(req: NextRequest) {
     if (updatedRecords.length > 0 && isFirestoreConfigured()) {
       const snap = await saveFirestoreStateDoc("dtn_cache", {
         entries: Array.from(store.values()),
-        uploads: (global.__NEERNETRA_DTN_UPLOADS__ || []).slice(0, 20),
+        uploads: uploads.slice(0, 20),
         clear_epoch_ms: clearEpochMs,
-      });
+      }, read!.version);
       if (snap.ok) {
         supabasePersisted = updatedRecords.length;
       } else {
-        supabaseError = snap.error;
+        return unavailable();
       }
     }
-    if (updatedRecords.length > 0 && !supabasePersisted) {
+    if (updatedRecords.length) {
+      global.__NEERNETRA_DTN_CACHE__ = store;
+      global.__NEERNETRA_DTN_UPLOADS__ = uploads;
+      global.__NEERNETRA_DTN_CLEAR_EPOCH_MS__ = clearEpochMs;
+      const citizens = global.__NEERNETRA_CITIZENS__!;
+      for (const citizen of citizensToPublish) {
+        const idx = citizens.findIndex(c => c.device_uuid.toLowerCase() === citizen.device_uuid.toLowerCase());
+        if (idx < 0) citizens.unshift(citizen);
+        else citizens[idx] = { ...citizens[idx], ...citizen };
+      }
+      saveDiskCacheSafe();
+    }
+    // A retry after a partial commit also rechecks matching duplicate check-ins.
+    if (checkins.size) {
+      const ledger = await loadSurvivalLedger(true).catch(() => null);
+      if (!ledger) return unavailable();
+      let changed = false;
+      for (const [id, time] of Array.from(checkins)) {
+        const v = ledger.victims[id];
+        if (v?.resolution === "ACTIVE" && time > v.detected_ms && store.get(id)?.status !== "SOS") {
+          v.resolution = "RECOVERED";
+          v.resolved_at_ms = nowMs;
+          v.resolved_by = "sync_cache_checkin";
+          changed = true;
+        }
+      }
+      if (changed && !(await saveSurvivalLedger(ledger))) return unavailable();
+    }
+    if (updatedRecords.length > 0 && legacyEnabled()) {
       try {
         const rows = updatedRecords
           .filter((r) => isValidGps(r.lat, r.lng))

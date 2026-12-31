@@ -149,9 +149,9 @@ export interface CitizenLocation {
   lng: number;
   is_live: boolean;
   last_seen_minutes_ago: number;
-  accuracy_radius_m: number;
+  accuracy_radius_m?: number;
   drift_radius_m: number;
-  battery_pct: number;
+  battery_pct?: number;
   status: "SOS" | "SAFE" | "HELPING";
   sos_type?: string;
   medical_distress?: "NONE" | "CRITICAL_INJURY" | "HYPOTHERMIA" | "ELDERLY_IMMOBILE" | "WATER_RISING";

@@ -9,7 +9,7 @@ import {
 } from 'react-native';
 import { Mic, PhoneOff, Volume2, Radio, Play, CheckCircle2, RotateCcw } from 'lucide-react-native';
 import { meshEngine } from '../services/bluetoothMesh';
-import { startVoiceRecording, stopVoiceRecording, playVoiceAudio, playPttTone } from '../services/gattServerBridge';
+import { subscribeToNativeMessageAck, startVoiceRecording, stopVoiceRecording, playVoiceAudio, playPttTone } from '../services/gattServerBridge';
 
 interface ActiveCallHUDProps {
   peer: {
@@ -24,7 +24,7 @@ interface ActiveCallHUDProps {
 }
 
 export const ActiveCallHUD: React.FC<ActiveCallHUDProps> = ({ peer, onEndCall }) => {
-  const isGroupCall = Boolean(peer.isGroupCall || peer.id === 'GROUP_CALL' || peer.name.includes('GROUP'));
+  const isGroupCall = Boolean(peer.isGroupCall || peer.id === 'GROUP_CALL');
   const [seconds, setSeconds] = useState(0);
   const [isTransmitting, setIsTransmitting] = useState(false);
   const [isPeerSpeaking, setIsPeerSpeaking] = useState(false);
@@ -32,40 +32,27 @@ export const ActiveCallHUD: React.FC<ActiveCallHUDProps> = ({ peer, onEndCall })
   const [lastAudio, setLastAudio] = useState<string | null>(null);
   const [isPlayingAudio, setIsPlayingAudio] = useState(false);
 
+  const recording=React.useRef<Promise<boolean>|null>(null);
+  const limit=React.useRef<ReturnType<typeof setTimeout>|undefined>(undefined);
+  const latest=React.useRef('');
+  const [receipt,setReceipt]=useState('');
   useEffect(() => {
-    const timer = setInterval(() => {
-      setSeconds((prev) => prev + 1);
-    }, 1000);
-
-    const subVoice = DeviceEventEmitter.addListener('NEERNETRA_VOICE_BURST', (event: any) => {
-      setIsPeerSpeaking(true);
-      if (event?.audio) setLastAudio(event.audio);
-      Vibration.vibrate(40);
-      setStatusNotice(`🔊 Audio from ${event?.senderName || 'Peer'}`);
-      setTimeout(() => {
-        setIsPeerSpeaking(false);
-        setStatusNotice(null);
-      }, 3500);
+    const timer=setInterval(()=>setSeconds(s=>s+1),1000);
+    const off=subscribeToNativeMessageAck(ev=>{
+      if(ev.status==='VOICE_RECEIVED' && ev.ackedMsgId===latest.current &&
+          ev.fromId.toLowerCase()===peer.id.toLowerCase())setReceipt('Last clip received by '+ev.fromId.slice(-6));
     });
-
-    const unsubVoice = (meshEngine as any).subscribeVoiceBursts
-      ? (meshEngine as any).subscribeVoiceBursts((_senderId: string, audio: string) => {
-          setIsPeerSpeaking(true);
-          setLastAudio(audio);
-          setStatusNotice('🔊 Live audio received from peer!');
-          setTimeout(() => {
-            setIsPeerSpeaking(false);
-            setStatusNotice(null);
-          }, 3500);
-        })
-      : undefined;
-
-    return () => {
-      clearInterval(timer);
-      subVoice.remove();
-      if (unsubVoice) unsubVoice();
+    const sub=DeviceEventEmitter.addListener('NEERNETRA_VOICE_BURST',(event:any)=>{
+      if(!event?.audio || (!isGroupCall && String(event.senderId).toLowerCase()!==peer.id.toLowerCase()))return;
+      setLastAudio(event.audio);setIsPeerSpeaking(true);
+      setTimeout(()=>setIsPeerSpeaking(false),3000);
+    });
+    return ()=>{
+      off();sub.remove();clearInterval(timer);clearTimeout(limit.current);
+      const pending=recording.current;recording.current=null;
+      if(pending)pending.then(ok=>{if(ok)stopVoiceRecording().catch(()=>{});}).catch(()=>{});
     };
-  }, []);
+  },[peer.id,isGroupCall]);
 
   const formatTime = (totalSec: number) => {
     const mins = Math.floor(totalSec / 60);
@@ -74,39 +61,41 @@ export const ActiveCallHUD: React.FC<ActiveCallHUDProps> = ({ peer, onEndCall })
   };
 
   const handlePushToTalkPressIn = async () => {
-    try {
-      playPttTone('start').catch(() => {});
-      Vibration.vibrate(40);
-      setIsTransmitting(true);
-      setStatusNotice('🎙️ Recording voice from microphone...');
-      await startVoiceRecording();
-    } catch (e) {
-      console.warn('[ActiveCallHUD] Mic start error:', e);
+    if(recording.current)return;
+    playPttTone('start').catch(()=>{});
+    Vibration.vibrate(35);
+    const started=startVoiceRecording();
+    recording.current=started;
+    if(!await started){
+      recording.current=null;
+      setStatusNotice('Microphone unavailable. Check permission.');
+      return;
     }
+    if(recording.current!==started)return;
+    setIsTransmitting(true);
+    setStatusNotice('Recording · release or wait 4 seconds');
+    limit.current=setTimeout(()=>{void handlePushToTalkPressOut();},4000);
   };
 
   const handlePushToTalkPressOut = async () => {
-    try {
-      setIsTransmitting(false);
-      Vibration.vibrate(30);
-      const base64Audio = await stopVoiceRecording();
-      if (base64Audio && base64Audio.length > 0) {
-        console.log(`[ActiveCallHUD] Transmitting ${base64Audio.length} chars of compressed voice to ${isGroupCall ? 'ALL NODES' : peer.name}`);
-        setLastAudio(base64Audio);
-        setStatusNotice(`📡 Dispatched ${(base64Audio.length * 0.75 / 1024).toFixed(1)} KB over BLE Mesh!`);
-        await meshEngine.sendVoiceBurst(peer.id, base64Audio, isGroupCall);
-
-        setTimeout(() => {
-          setStatusNotice(`✅ Voice transmitted to ${isGroupCall ? 'all emergency nodes' : peer.name}`);
-          setTimeout(() => setStatusNotice(null), 2500);
-        }, 1200);
-      } else {
-        setStatusNotice('⚠️ Hold button longer to record voice (min 1 sec)');
-        setTimeout(() => setStatusNotice(null), 3000);
-      }
-    } catch (e) {
-      console.warn('[ActiveCallHUD] Mic stop error:', e);
-    }
+    const pending=recording.current;
+    if(!pending)return;
+    recording.current=null;
+    clearTimeout(limit.current);
+    setIsTransmitting(false);
+    try{
+      if(!await pending)return;
+      const audio=await stopVoiceRecording();
+      if(!audio){setStatusNotice('Hold for at least one second');return;}
+      setLastAudio(audio);setStatusNotice(null);
+      const clip='ptt_'+Date.now()+'_'+Math.random().toString(36).slice(2,10);
+      latest.current=clip;
+      setReceipt(isGroupCall?'Group clip submitted':'Last clip · receipt pending');
+      await meshEngine.sendVoiceBurst(isGroupCall?'GROUP_CALL':peer.id,audio,isGroupCall,clip);
+      if(!isGroupCall)setTimeout(()=>{
+        if(latest.current===clip)setReceipt(old=>old.includes('pending')?'Last clip · delivery unconfirmed':old);
+      },45000);
+    } catch {setStatusNotice('Voice submission failed');setReceipt('');}
   };
 
   const handlePlayLastAudio = async () => {
@@ -157,6 +146,7 @@ export const ActiveCallHUD: React.FC<ActiveCallHUDProps> = ({ peer, onEndCall })
       </View>
 
       {/* Status Banner */}
+      {!!receipt && <Text style={styles.noticeText}>{receipt}</Text>}
       {statusNotice && (
         <View style={styles.noticeBanner}>
           <Text style={styles.noticeText}>{statusNotice}</Text>
@@ -173,7 +163,7 @@ export const ActiveCallHUD: React.FC<ActiveCallHUDProps> = ({ peer, onEndCall })
           <Text style={styles.peerMeta}>
             {isGroupCall
               ? 'Broadcast Mode • Rings & speaks to all nearby nodes simultaneously'
-              : `${peer.distance ? `${peer.distance}m away` : 'Nearby'} • Hop ${peer.hopCount || 1} • Private 1-to-1 Channel`}
+              : 'Push to talk · To ' + peer.id.slice(-8) + ' · Relays can read'}
           </Text>
         </View>
       </View>
@@ -182,6 +172,7 @@ export const ActiveCallHUD: React.FC<ActiveCallHUDProps> = ({ peer, onEndCall })
       <View style={styles.controlsRow}>
         <TouchableOpacity
           style={[styles.pttBtn, isGroupCall && { backgroundColor: '#dc2626' }, isTransmitting && styles.pttBtnActive]}
+          disabled={!isGroupCall && peer.status !== 'CONNECTED'}
           onPressIn={handlePushToTalkPressIn}
           onPressOut={handlePushToTalkPressOut}
           activeOpacity={0.8}
@@ -190,7 +181,7 @@ export const ActiveCallHUD: React.FC<ActiveCallHUDProps> = ({ peer, onEndCall })
           <Text style={styles.pttText} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.78}>
             {isTransmitting
               ? 'SPEAKING... RELEASE'
-              : (isGroupCall ? 'HOLD TO TALK (ALL)' : 'HOLD TO TALK (PTT)')}
+              : (isGroupCall ? 'HOLD TO TALK (ALL)' : peer.status==='CONNECTED' ? 'HOLD TO TALK (PTT)' : 'WAITING FOR ANSWER')}
           </Text>
         </TouchableOpacity>
 

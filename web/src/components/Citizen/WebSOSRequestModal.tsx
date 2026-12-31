@@ -38,52 +38,42 @@ export default function WebSOSRequestModal({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [successTicket, setSuccessTicket] = useState<string | null>(null);
 
+  const [failure,setFailure]=useState("");
   if (!isOpen) return null;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setIsSubmitting(true);
 
-    // Add slight random offset from active zone center
-    const latOffset = (Math.random() - 0.5) * 0.015;
-    const lngOffset = (Math.random() - 0.5) * 0.015;
-
-    const payload = {
-      device_uuid: `web-citizen-${phoneNumber || Date.now().toString(36)}`,
-      lat: activeZone.center[0] + latOffset,
-      lng: activeZone.center[1] + lngOffset,
-      status: "SOS",
-      sos_type: `${needType}: ${fullName || "Citizen"} (${numPeople} people) at ${
-        landmark || activeZone.name
-      }`,
-      is_mesh_relayed: false,
-    };
-
+    setFailure("");
     try {
+      if (!navigator.geolocation) throw Error("GPS unavailable");
+      const { coords }=await new Promise<GeolocationPosition>((resolve,reject)=>
+        navigator.geolocation.getCurrentPosition(resolve,reject,{enableHighAccuracy:true,maximumAge:0,timeout:15000}));
+      let id=localStorage.getItem("neer_web_id");
+      if(!id){id="web-"+crypto.randomUUID();localStorage.setItem("neer_web_id",id);}
+      const payload={
+        device_uuid:id,lat:coords.latitude,lng:coords.longitude,accuracy_radius_m:coords.accuracy,
+        status:"SOS",sos_type:needType+" ("+numPeople+" people) "+landmark,
+        name:fullName,phone:phoneNumber,is_mesh_relayed:false,timestamp:new Date().toISOString()
+      };
       const res = await fetch("/api/sos/trigger", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+        method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload),
+        signal: AbortSignal.timeout(15000)
       });
-      const data = await res.json();
-      if (data.success) {
-        setSuccessTicket(`HELP-${Math.floor(100000 + Math.random() * 900000)}`);
-        onSuccessSOS(data.event);
-      }
-    } catch (err) {
-      // Fallback
-      setSuccessTicket(`HELP-${Math.floor(100000 + Math.random() * 900000)}`);
-      onSuccessSOS({
-        ...payload,
-        id: `web-sos-${Date.now()}`,
-        created_at: new Date().toISOString(),
-      });
+      const data=await res.json();
+      if(!res.ok || data.persisted!==true || !data.message_id)throw Error("Unconfirmed");
+      setSuccessTicket(data.message_id.slice(0,16));
+      onSuccessSOS(data.event);
+    } catch {
+      setFailure(language==="hi"?"पुष्टि नहीं मिली। स्थान और नेटवर्क जाँचें। मदद के लिए दूसरे माध्यम का उपयोग करें।":"No receipt. Check location and connection. Use another way to reach help.");
     } finally {
       setIsSubmitting(false);
     }
   };
 
   const resetAndClose = () => {
+    setFailure("");
     setSuccessTicket(null);
     setFullName("");
     setPhoneNumber("");
@@ -108,8 +98,8 @@ export default function WebSOSRequestModal({
               </h2>
               <p className="text-xs text-white/60">
                 {language === "hi"
-                  ? "कंट्रोल रूम और बचाव दल को अपनी स्थिति भेजें"
-                  : "Send your location directly to NDRF & State Control Room"}
+                  ? "इस पोर्टल पर अपनी वर्तमान लोकेशन भेजें"
+                  : "Share your current GPS location with this portal"}
               </p>
             </div>
           </div>
@@ -128,18 +118,18 @@ export default function WebSOSRequestModal({
             <CheckCircle2 className="w-12 h-12 text-white mx-auto" />
             <h3 className="text-base font-bold text-white">
               {language === "hi"
-                ? "आपकी सूचना कंट्रोल रूम को मिल गई है!"
-                : "Your SOS Has Been Received by Control Room!"}
+                ? "इस पोर्टल पर आपकी सूचना दर्ज हुई।"
+                : "Report saved on this portal"}
             </h3>
             <p className="text-xs text-white/70 leading-relaxed">
               {language === "hi"
-                ? "आपकी लोकेशन कंट्रोल रूम के मैप पर दर्ज कर दी गई है। निकटतम बचाव दल को सूचित किया जा रहा है।"
-                : "Your coordinates have been plotted directly onto the commander's radar map. Nearest response team is being alerted."}
+                ? "बचाव दल की ओर से पुष्टि नहीं मिली है।"
+                : "A responder has yet to acknowledge this report. Seek help through official channels."}
             </p>
 
             <div className="p-3 rounded-lg bg-[#1b2027] border border-white/15 text-xs font-mono">
               <span className="text-white/60 block text-[10px]">
-                {language === "hi" ? "आपातकालीन सहायता टिकट संख्या:" : "Emergency Ticket ID:"}
+                {language === "hi" ? "आपातकालीन सहायता टिकट संख्या:" : "Storage receipt"}
               </span>
               <strong className="text-white text-base font-black">{successTicket}</strong>
             </div>
@@ -258,7 +248,7 @@ export default function WebSOSRequestModal({
               </div>
             </div>
 
-            {/* Submit Button */}
+            {failure && <p role="alert" className="text-sm text-red-300">{failure}</p>}
             <button
               type="submit"
               disabled={isSubmitting}
@@ -271,8 +261,8 @@ export default function WebSOSRequestModal({
                     ? "संदेश भेजा जा रहा है..."
                     : "Transmitting SOS..."
                   : language === "hi"
-                  ? "कंट्रोल रूम को तुरंत मदद भेजें (SEND SOS)"
-                  : "Submit SOS to Control Room Now"}
+                  ? "पोर्टल पर सूचना भेजें"
+                  : "Send SOS to this portal"}
               </span>
             </button>
           </form>
