@@ -1,14 +1,9 @@
 import React, { useState, useEffect } from 'react';
-import {
-  View,
-  Text,
-  TouchableOpacity,
-  StyleSheet,
-  Alert,
-} from 'react-native';
-import { AlertCircle, Phone, MessageSquare, MapPin, Battery, Clock } from 'lucide-react-native';
+import { View, Text, StyleSheet, TouchableOpacity } from 'react-native';
+import { Phone, MessageSquare, Users } from 'lucide-react-native';
 import { MeshPeer, SOSStatus } from '../types';
 import { meshEngine } from '../services/bluetoothMesh';
+import { friendlyName } from '../services/friendlyName';
 
 interface NearbyVictimsHelpCardProps {
   onCallVictim?: (peer: MeshPeer) => void;
@@ -17,56 +12,16 @@ interface NearbyVictimsHelpCardProps {
 }
 
 const statusColor = (status?: SOSStatus) => {
-  if (status === 'SOS') return '#ef4444';
-  if (status === 'HELPING') return '#3b82f6';
-  return '#10b981';
+  if (status === 'SOS') return '#dc2626';
+  if (status === 'HELPING') return '#2563eb';
+  return '#059669';
 };
 
 const statusLabel = (peer: MeshPeer) => {
-  if (!peer.status || peer.status === 'SAFE') return 'SAFE';
-  if (peer.status === 'SOS') return 'SOS';
-  return 'HELPING';
-};
-
-const getHopBadgeInfo = (peer: MeshPeer) => {
-  const hops = peer.hopCount || 1;
-  const dist = peer.distanceMeters ?? (hops === 1 ? 45 : hops * 200);
-  const viaNode = peer.nextHop ? ` via ${peer.nextHop}` : '';
-  const distLabel = dist >= 1000 ? `${(dist / 1000).toFixed(1)}km` : `${dist}m`;
-  const isIdle = peer.status === 'IDLE' || peer.status === 'PREVIOUSLY_SEEN';
-  const statusSuffix = isIdle ? ' • Idle' : '';
-
-  if (isIdle) {
-    return {
-      label: `⚪ ${hops <= 1 ? 'Direct' : `${hops} hops`}${viaNode}${statusSuffix}`,
-      bg: '#f1f5f9',
-      border: '#94a3b8',
-      text: '#475569',
-    };
-  }
-
-  if (hops <= 1) {
-    return {
-      label: `🟢 Direct`,
-      bg: '#ecfdf5',
-      border: '#10b981',
-      text: '#047857',
-    };
-  } else if (hops === 2) {
-    return {
-      label: `🟡 Relayed • 2 hops${viaNode}`,
-      bg: '#fefce8',
-      border: '#eab308',
-      text: '#a16207',
-    };
-  } else {
-    return {
-      label: `🔵 Relayed • ${hops} hops${viaNode}`,
-      bg: '#eff6ff',
-      border: '#3b82f6',
-      text: '#1d4ed8',
-    };
-  }
+  if (!peer.status || peer.status === 'SAFE') return 'Safe';
+  if (peer.status === 'SOS') return 'Needs help';
+  if (peer.status === 'IDLE' || peer.status === 'PREVIOUSLY_SEEN') return 'Offline';
+  return 'Helping';
 };
 
 export const NearbyVictimsHelpCard: React.FC<NearbyVictimsHelpCardProps> = ({
@@ -77,162 +32,104 @@ export const NearbyVictimsHelpCard: React.FC<NearbyVictimsHelpCardProps> = ({
   const [filter, setFilter] = useState<'ALL' | 'SOS'>('ALL');
 
   useEffect(() => {
-    // Initial load from BLE engine
     setPeers(meshEngine.getConnectedPeers());
-
-    // Multi-listener subscription (prevents clobbering HomeScreen / MeshScreen listeners)
     const unsub = (meshEngine as any).subscribePeers
       ? (meshEngine as any).subscribePeers((updatedPeers: MeshPeer[]) => {
           setPeers([...updatedPeers]);
         })
       : undefined;
-
-    // Fallback poll every 5 seconds
     const interval = setInterval(() => {
       setPeers(meshEngine.getConnectedPeers());
     }, 5000);
-
     return () => {
       clearInterval(interval);
       if (unsub) unsub();
     };
   }, []);
 
-  const filtered = peers.filter((p) => {
-    if (filter === 'SOS') return p.status === 'SOS';
-    return true;
-  });
-
-  const sosCriticalCount = peers.filter((p) => p.status === 'SOS').length;
+  const filtered = peers.filter((p) => (filter === 'SOS' ? p.status === 'SOS' : true));
+  const sosCount = peers.filter((p) => p.status === 'SOS').length;
 
   return (
     <View style={styles.card}>
-      {/* Header */}
       <View style={styles.headerRow}>
         <View style={styles.titleGroup}>
-          <AlertCircle size={18} color="#ef4444" />
+          <Users size={20} color="#0F766E" />
           <View>
-            <Text style={styles.title}>Nearby</Text>
+            <Text style={styles.title}>People Nearby</Text>
             <Text style={styles.subtitle}>
-              {peers.length} in range
+              {peers.length === 0 ? 'Looking around…' : `${peers.length} in range`}
             </Text>
           </View>
         </View>
 
-        {/* Filter Pills */}
-        <View style={styles.filterGroup}>
-          <TouchableOpacity
-            style={[styles.filterPill, filter === 'ALL' && styles.filterActive]}
-            onPress={() => setFilter('ALL')}
-          >
-            <Text style={[styles.filterText, filter === 'ALL' && styles.filterTextActive]}>
-              All
-            </Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            style={[styles.filterPill, filter === 'SOS' && styles.filterActiveRed]}
-            onPress={() => setFilter('SOS')}
-          >
-            <Text style={[styles.filterText, filter === 'SOS' && styles.filterTextWhite]}>
-              {sosCriticalCount > 0 ? `SOS (${sosCriticalCount})` : 'SOS'}
-            </Text>
-          </TouchableOpacity>
-        </View>
+        {peers.length > 0 && (
+          <View style={styles.filterGroup}>
+            <TouchableOpacity
+              style={[styles.filterPill, filter === 'ALL' && styles.filterActive]}
+              onPress={() => setFilter('ALL')}
+            >
+              <Text style={[styles.filterText, filter === 'ALL' && styles.filterTextActive]}>All</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[styles.filterPill, filter === 'SOS' && styles.filterActiveRed]}
+              onPress={() => setFilter('SOS')}
+            >
+              <Text style={[styles.filterText, filter === 'SOS' && styles.filterTextWhite]}>
+                {sosCount > 0 ? `Help (${sosCount})` : 'Help'}
+              </Text>
+            </TouchableOpacity>
+          </View>
+        )}
       </View>
 
-      {/* Peer List */}
       <View style={styles.list}>
         {filtered.length === 0 ? (
           <View style={styles.emptyState}>
             <Text style={styles.emptyText}>
-              {filter === 'SOS'
-                ? 'No SOS nearby'
-                : 'Searching nearby…'}
+              {filter === 'SOS' ? 'No help requests nearby' : 'No phones found nearby yet'}
             </Text>
           </View>
         ) : (
           filtered.map((peer) => {
-            const isDanger = peer.status === 'SOS';
             const color = statusColor(peer.status);
+            const name = friendlyName(peer.name, 'Nearby phone');
+            const hops = peer.hopCount || 1;
+            const rangeText = hops <= 1 ? 'Close by' : `${hops} phones away`;
             return (
               <View
                 key={peer.id}
-                style={[styles.itemCard, isDanger ? styles.dangerCard : styles.normalCard]}
+                style={[styles.itemCard, peer.status === 'SOS' && styles.dangerCard]}
               >
-                {/* Top row: name + status badge */}
                 <View style={styles.itemTop}>
-                  <View style={styles.nameCol}>
-                    <Text style={styles.peerName}>{peer.name}</Text>
-                    <View style={styles.metaRow}>
-                      <MapPin size={11} color="#64748b" />
-                      <Text style={styles.metaText}>
-                        {peer.nodeId||peer.id}
-                      </Text>
-                    </View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.peerName} numberOfLines={1}>{name}</Text>
+                    <Text style={styles.metaText}>{rangeText}</Text>
                   </View>
-
-                  <View style={[styles.statusBadge, { backgroundColor: color + '22', borderColor: color }]}>
+                  <View style={[styles.statusBadge, { backgroundColor: color + '18', borderColor: color + '55' }]}>
                     <Text style={[styles.statusText, { color }]}>{statusLabel(peer)}</Text>
                   </View>
                 </View>
 
-                {/* Hop Relay Badge */}
-                {(() => {
-                  const hopInfo = getHopBadgeInfo(peer);
-                  return (
-                    <View style={[styles.hopBadge, { backgroundColor: hopInfo.bg, borderColor: hopInfo.border }]}>
-                      <Text style={[styles.hopBadgeText, { color: hopInfo.text }]}>{hopInfo.label}</Text>
-                    </View>
-                  );
-                })()}
-
-                {/* Role */}
-                {peer.role && (
-                  <Text style={styles.roleText}>{peer.role}</Text>
-                )}
-
-                {/* Action buttons */}
                 <View style={styles.actionRow}>
                   <TouchableOpacity
                     style={styles.callBtn}
-                    onPress={async () => {
-                      if (onCallVictim) {
-                        onCallVictim(peer);
-                      } else {
-                        await meshEngine.initiateCall(peer.id, peer.name);
-                        Alert.alert(
-                          'Calling…',
-                          `Calling ${peer.name} nearby.`,
-                          [
-                            {
-                              text: 'Cancel',
-                              style: 'cancel',
-                              onPress: () => meshEngine.endCall(peer.id),
-                            },
-                          ]
-                        );
-                      }
+                    onPress={() => {
+                      if (onCallVictim) onCallVictim(peer);
+                      else meshEngine.initiateCall(peer.id, name).catch(() => {});
                     }}
-                    activeOpacity={0.8}
+                    activeOpacity={0.82}
                   >
-                    <Phone size={13} color="#ffffff" />
+                    <Phone size={16} color="#FFFFFF" />
                     <Text style={styles.callBtnText}>Call</Text>
                   </TouchableOpacity>
-
                   <TouchableOpacity
                     style={styles.msgBtn}
-                    onPress={() => {
-                      if (onMessageVictim) onMessageVictim(peer);
-                      else
-                        Alert.alert(
-                          'Messages',
-                          `Opening chat with ${peer.name}.`
-                        );
-                    }}
-                    activeOpacity={0.8}
+                    onPress={() => onMessageVictim?.(peer)}
+                    activeOpacity={0.82}
                   >
-                    <MessageSquare size={13} color="#0f172a" />
-                    <Text style={styles.msgBtnText}>Chat</Text>
+                    <MessageSquare size={16} color="#0F172A" />
+                    <Text style={styles.msgBtnText}>Message</Text>
                   </TouchableOpacity>
                 </View>
               </View>
@@ -246,193 +143,106 @@ export const NearbyVictimsHelpCard: React.FC<NearbyVictimsHelpCardProps> = ({
 
 const styles = StyleSheet.create({
   card: {
-    backgroundColor: '#ffffff',
+    backgroundColor: '#FFFFFF',
     borderRadius: 24,
     padding: 18,
     marginHorizontal: 16,
     marginVertical: 8,
     borderWidth: 1,
-    borderColor: 'rgba(0,0,0,0.05)',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 3 },
-    shadowOpacity: 0.05,
-    shadowRadius: 10,
-    elevation: 2,
+    borderColor: '#E5E7EB',
+    gap: 12,
   },
   headerRow: {
     flexDirection: 'row',
-    alignItems: 'flex-start',
+    alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: 6,
+    gap: 8,
   },
   titleGroup: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
-    flex: 1,
+    gap: 10,
   },
   title: {
-    fontSize: 12,
-    fontWeight: '900',
-    color: '#0f172a',
-    letterSpacing: 0.4,
+    fontSize: 17,
+    fontWeight: '800',
+    color: '#0F172A',
   },
   subtitle: {
-    fontSize: 10,
-    color: '#94a3b8',
+    fontSize: 13,
+    color: '#64748B',
     fontWeight: '500',
-    marginTop: 1,
   },
   filterGroup: {
     flexDirection: 'row',
-    backgroundColor: '#F1F3EE',
-    borderRadius: 14,
+    backgroundColor: '#F1F5F9',
+    borderRadius: 12,
     padding: 3,
-    gap: 3,
-    borderWidth: 1,
-    borderColor: '#E0E4D8',
+    gap: 2,
   },
   filterPill: {
     paddingHorizontal: 12,
-    paddingVertical: 4,
-    borderRadius: 10,
+    paddingVertical: 6,
+    borderRadius: 9,
   },
-  filterActive: {
-    backgroundColor: '#1E2124',
-  },
-  filterActiveRed: {
-    backgroundColor: '#dc2626',
-  },
-  filterText: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: '#5A6570',
-  },
-  filterTextActive: {
-    color: '#ffffff',
-  },
-  filterTextWhite: {
-    color: '#ffffff',
-  },
-  desc: {
-    fontSize: 11,
-    color: '#5A6570',
-    marginBottom: 14,
-    lineHeight: 16,
-  },
-  list: {
-    gap: 10,
-  },
-  emptyState: {
-    padding: 16,
-    backgroundColor: '#f8fafc',
-    borderRadius: 12,
-    alignItems: 'center',
-  },
-  emptyText: {
-    color: '#94a3b8',
-    fontSize: 12,
-    textAlign: 'center',
-  },
+  filterActive: { backgroundColor: '#0F172A' },
+  filterActiveRed: { backgroundColor: '#DC2626' },
+  filterText: { fontSize: 13, fontWeight: '700', color: '#475569' },
+  filterTextActive: { color: '#FFFFFF' },
+  filterTextWhite: { color: '#FFFFFF' },
+  list: { gap: 10 },
+  emptyState: { paddingVertical: 14, alignItems: 'center' },
+  emptyText: { fontSize: 14, color: '#64748B', fontWeight: '500' },
   itemCard: {
-    borderRadius: 16,
+    backgroundColor: '#F8FAFC',
+    borderRadius: 18,
     padding: 14,
-    borderWidth: 1.5,
-  },
-  normalCard: {
-    backgroundColor: '#f8fafc',
-    borderColor: '#e2e8f0',
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    gap: 12,
   },
   dangerCard: {
-    backgroundColor: '#fff1f2',
-    borderColor: '#fecdd3',
+    backgroundColor: '#FEF2F2',
+    borderColor: '#FCA5A5',
   },
   itemTop: {
     flexDirection: 'row',
-    alignItems: 'flex-start',
-    justifyContent: 'space-between',
-    marginBottom: 6,
-  },
-  nameCol: {
-    flex: 1,
-  },
-  peerName: {
-    fontSize: 13,
-    fontWeight: '800',
-    color: '#0f172a',
-    marginBottom: 3,
-  },
-  metaRow: {
-    flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
+    justifyContent: 'space-between',
+    gap: 10,
   },
-  metaText: {
-    fontSize: 10,
-    color: '#64748b',
-  },
+  peerName: { fontSize: 16, fontWeight: '800', color: '#0F172A' },
+  metaText: { fontSize: 13, color: '#64748B', fontWeight: '500', marginTop: 2 },
   statusBadge: {
-    paddingHorizontal: 10,
-    paddingVertical: 3,
-    borderRadius: 10,
     borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 999,
   },
-  statusText: {
-    fontSize: 10,
-    fontWeight: '900',
-  },
-  roleText: {
-    fontSize: 10,
-    color: '#94a3b8',
-    marginBottom: 8,
-    fontStyle: 'italic',
-  },
-  actionRow: {
-    flexDirection: 'row',
-    gap: 8,
-    marginTop: 4,
-  },
+  statusText: { fontSize: 12, fontWeight: '800' },
+  actionRow: { flexDirection: 'row', gap: 10 },
   callBtn: {
     flex: 1,
+    minHeight: 44,
+    backgroundColor: '#059669',
+    borderRadius: 13,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 5,
-    backgroundColor: '#059669',
-    borderRadius: 10,
-    paddingVertical: 8,
+    gap: 7,
   },
-  callBtnText: {
-    color: '#ffffff',
-    fontSize: 11,
-    fontWeight: '800',
-  },
+  callBtnText: { color: '#FFFFFF', fontSize: 14, fontWeight: '800' },
   msgBtn: {
     flex: 1,
+    minHeight: 44,
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: '#CBD5E1',
+    borderRadius: 13,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 5,
-    backgroundColor: '#e2e8f0',
-    borderRadius: 10,
-    paddingVertical: 8,
+    gap: 7,
   },
-  msgBtnText: {
-    color: '#0f172a',
-    fontSize: 11,
-    fontWeight: '800',
-  },
-  hopBadge: {
-    alignSelf: 'flex-start',
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 8,
-    borderWidth: 1,
-    marginVertical: 4,
-  },
-  hopBadgeText: {
-    fontSize: 10,
-    fontWeight: '800',
-    letterSpacing: 0.2,
-  },
+  msgBtnText: { color: '#0F172A', fontSize: 14, fontWeight: '800' },
 });

@@ -9,6 +9,8 @@ import { StatusScreen } from './StatusScreen';
 import { MeshScreen } from './MeshScreen';
 import { MapScreen } from './MapScreen';
 import { GuidelinesScreen } from './GuidelinesScreen';
+import { MissingScreen } from './MissingScreen';
+import { friendlyName } from '../services/friendlyName';
 import { MeshStatusBadge } from '../components/MeshStatusBadge';
 import { RedZoneAlertOverlay } from '../components/RedZoneAlertOverlay';
 import { SafeConfirmationCountdown } from '../components/SafeConfirmationCountdown';
@@ -153,7 +155,7 @@ export const HomeScreen: React.FC = () => {
     const timer = setTimeout(() => {
       setActiveCallPeer(null);
       meshEngine.endCall(id).catch(() => {});
-      Alert.alert('No answer', 'Check the BLE path to this node before retrying.');
+      Alert.alert('No answer', 'Could not reach this phone. Try moving closer.');
     }, 45000);
     return () => clearTimeout(timer);
   }, [activeCallPeer]);
@@ -270,12 +272,7 @@ export const HomeScreen: React.FC = () => {
       setQuorumCount(st.clusterCount || st.silentCount || 0);
     });
 
-    // 2. In-Device Barometric Pressure Storm Sentinel
-    barometerStormDetector.startMonitoring({
-      onStormAlert: (alert) => {
-        setStormAlert(alert);
-      },
-    });
+    // 2. Barometer storm alert disabled (most supported phones lack barometer hardware).
 
     // 3. Zero-Minute Battery Auto-Preservation Protocol
     batteryPreservationManager.startMonitoring({
@@ -295,20 +292,8 @@ export const HomeScreen: React.FC = () => {
       console.log(`[HomeScreen] Native background tremor telemetry: ${tremorG}g for ${durationMs}ms`);
     });
 
-    const unsubNativeStorm = subscribeToNativeStorm(({ dropHpa, currentHpa }) => {
-      const isCritical = dropHpa >= 6.0;
-      setStormAlert({
-        severity: isCritical ? 'CLOUDBURST_CRITICAL' : 'SQUALL_WARNING',
-        pressureDeltaHpa: dropHpa,
-        currentPressureHpa: currentHpa,
-        baselinePressureHpa: currentHpa + dropHpa,
-        timeWindowHours: 3,
-        title: 'Rapid pressure change',
-        message: isCritical
-          ? `Atmospheric pressure dropped by ${dropHpa.toFixed(1)} hPa in <=3h! Check official weather alerts.`
-          : `Atmospheric pressure dropped by ${dropHpa.toFixed(1)} hPa in <=3h. Check official weather alerts.`,
-        timestamp: Date.now(),
-      });
+    const unsubNativeStorm = subscribeToNativeStorm(() => {
+      // Barometer storm UI disabled on phones without dedicated hardware.
     });
 
     // 7. Listen for native/mesh area-wide QUORUM_ALERT (respecting user SAFE/dismiss cooldown!)
@@ -337,7 +322,7 @@ export const HomeScreen: React.FC = () => {
         active: true,
         zoneName: ev.sectorId || 'Affected Sector',
         message: ev.message || `${alertType} CONFIRMED BY SECTOR CONSENSUS — EVACUATE NOW!`,
-        authorizedBy: 'NeerNetra 1/3rd Quorum Consensus',
+        authorizedBy: 'Nearby Safety Alert',
         dispatchedAt: `quorum_${qKey}_${Math.floor(now / 60000)}`,
       } as any);
       setShowRedAlertOverlay(true);
@@ -706,20 +691,7 @@ export const HomeScreen: React.FC = () => {
         </View>
       )}
 
-      {/* In-Device Barometric Pressure Storm Sentinel Alert Banner */}
-      {stormAlert && (
-        <View style={styles.stormBanner}>
-          <Text style={styles.stormTitle}>{stormAlert.title}</Text>
-          <Text style={styles.stormSubtitle}>{stormAlert.message}</Text>
-          <TouchableOpacity
-            style={styles.stormDismissBtn}
-            activeOpacity={0.8}
-            onPress={() => setStormAlert(null)}
-          >
-            <Text style={styles.stormDismissText}>ACKNOWLEDGE STORM ALERT</Text>
-          </TouchableOpacity>
-        </View>
-      )}
+      {/* Barometer storm banner removed for devices without dedicated sensor */}
 
       {/* Wayanad Night Landslide Harmonic Tremor Alert Banner */}
       {landslideAlert && (
@@ -798,10 +770,11 @@ export const HomeScreen: React.FC = () => {
         />
       )}
 
-      {/* Screen Container without Bottom Navigation Bar */}
+      {/* Screen Container */}
       <View style={styles.screenBody}>
         {currentTab === 'status' && (
           <StatusScreen
+            key="tab-status"
             prediction={prediction}
             lastLocation={lastLocation}
             isRedZone={isRedZone}
@@ -812,13 +785,32 @@ export const HomeScreen: React.FC = () => {
               setTargetHavenCoords(coords ?? null);
               setCurrentTab(tab);
             }}
+            onCallPeer={(peer: any) => {
+              const id = peer.nodeId || peer.id;
+              if (!id || /^(group_call|broadcast|self|me)$/i.test(id)) return;
+              meshEngine.initiateCall(id, friendlyName(peer.name), false, peer.bleOnly === true).catch(() => Alert.alert('Call failed'));
+            }}
             onConfirmSafe={() => handleConfirmSafe(false)}
             isLowPowerBeaconActive={isLowPowerBeaconActive}
             quorumCount={quorumCount}
-            stormAlertActive={Boolean(stormAlert)}
+            stormAlertActive={false}
             landslideAlertActive={Boolean(landslideAlert)}
             hardwareSensorStatus={hardwareSensorStatus}
             silentLedgerStatus={silentLedgerStatus}
+            peerCount={peerCount}
+          />
+        )}
+
+        {currentTab === 'missing' && (
+          <MissingScreen
+            key="tab-missing"
+            status={silentLedgerStatus}
+            peerCount={peerCount}
+            onShowOnMap={(coords) => {
+              setTargetHavenCoords(coords);
+              setCurrentTab('map');
+            }}
+            onOpenMesh={() => setCurrentTab('mesh')}
           />
         )}
 
@@ -839,13 +831,13 @@ export const HomeScreen: React.FC = () => {
             networkMode={networkMode}
             onInitiateCall={(peer: any) => {
               const id=peer.nodeId||peer.id;
-              if(!id||/^(group_call|broadcast|self|me)$/i.test(id))return Alert.alert('Choose one phone ID');
-              meshEngine.initiateCall(id,peer.name,false,peer.bleOnly===true).catch(()=>Alert.alert('Call failed'));
+              if(!id||/^(group_call|broadcast|self|me)$/i.test(id))return Alert.alert('Choose one phone');
+              meshEngine.initiateCall(id,friendlyName(peer.name),false,peer.bleOnly===true).catch(()=>Alert.alert('Call failed'));
             }}
             onInitiateGroupCall={() => {
               setActiveCallPeer({
                 id: 'GROUP_CALL',
-                name: '🚨 ALL EMERGENCY NODES (GROUP CALL)',
+                name: 'Group Call',
                 hopCount: 1,
                 isGroupCall: true,
                 status: 'CALLING',

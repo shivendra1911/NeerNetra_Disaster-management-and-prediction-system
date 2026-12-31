@@ -28,7 +28,6 @@ import {
   CheckCircle2,
 } from 'lucide-react-native';
 import { NearbyVictimsHelpCard } from '../components/NearbyVictimsHelpCard';
-import { SentinelsDashboardCard } from '../components/SentinelsDashboardCard';
 import { ZonePrediction, SOSType } from '../types';
 import { updateSafetyStatus } from '../services/api';
 import { HardwareSensorStatus, SilentLedgerStatus } from '../services/gattServerBridge';
@@ -42,7 +41,8 @@ interface StatusScreenProps {
   onSOSTrigger?: (type: any) => void;
   networkMode?: string;
   onRefresh?: () => void;
-  onNavigate?: (tab: 'map' | 'mesh' | 'directives', targetCoords?: { lat: number; lng: number }) => void;
+  onNavigate?: (tab: 'map' | 'mesh' | 'directives' | 'missing', targetCoords?: { lat: number; lng: number }) => void;
+  onCallPeer?: (peer: any) => void;
   onConfirmSafe?: () => void;
   isLowPowerBeaconActive?: boolean;
   quorumCount?: number;
@@ -50,6 +50,7 @@ interface StatusScreenProps {
   landslideAlertActive?: boolean;
   hardwareSensorStatus?: HardwareSensorStatus | null;
   silentLedgerStatus?: SilentLedgerStatus | null;
+  peerCount?: number;
 }
 
 export const StatusScreen: React.FC<StatusScreenProps> = ({
@@ -60,6 +61,7 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
   networkMode = 'ONLINE',
   onRefresh,
   onNavigate,
+  onCallPeer,
   onConfirmSafe,
   isLowPowerBeaconActive = false,
   quorumCount = 0,
@@ -67,6 +69,7 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
   landslideAlertActive = false,
   hardwareSensorStatus,
   silentLedgerStatus,
+  peerCount = 0,
 }) => {
   const [safetyStatus, setSafetyStatus] = useState<'UNKNOWN' | 'SAFE' | 'DANGER'>('UNKNOWN');
   const [activeDistress, setActiveDistress] = useState<SOSType | null>(null);
@@ -175,68 +178,91 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
         contentContainerStyle={styles.scrollContainer}
         showsVerticalScrollIndicator={false}
       >
-        {/* 1. Top 2x2 Bento Action Cards Grid (Shifted up, Maps / Mesh / Directives / SOS) */}
+        {/* 1. Top 2x2 Bento Action Cards Grid */}
         <View style={styles.bentoSection}>
           {/* Row 1 */}
           <View style={styles.bentoRow}>
-            {/* Card 1: Maps (Pastel Sky Blue) */}
+            {/* Card 1: Maps */}
             <TouchableOpacity
               style={[styles.bentoCard, styles.bentoBlue]}
               onPress={() => onNavigate?.('map')}
               activeOpacity={0.84}
             >
               <View style={styles.bentoTop}>
-                <Navigation size={24} color="#1E3A5F" strokeWidth={1.8} />
+                <Navigation size={26} color="#1E3A5F" strokeWidth={2} />
                 <View style={styles.bentoArrow}>
-                  <ArrowRight size={15} color="#1E3A5F" strokeWidth={2.2} />
+                  <ArrowRight size={16} color="#1E3A5F" strokeWidth={2.3} />
                 </View>
               </View>
               <View style={styles.bentoBottom}>
-                <Text style={styles.bentoTitle}>Maps</Text>
-                <Text style={styles.bentoSub}>Routes & pins</Text>
+                <Text style={styles.bentoTitle}>Flood Map</Text>
+                <Text style={styles.bentoSub}>Safe routes</Text>
               </View>
             </TouchableOpacity>
 
-            {/* Card 2: Mesh (Pastel Lavender) */}
+            {/* Card 2: Calls & Chat */}
             <TouchableOpacity
               style={[styles.bentoCard, styles.bentoLavender]}
               onPress={() => onNavigate?.('mesh')}
               activeOpacity={0.84}
             >
               <View style={styles.bentoTop}>
-                <Radio size={24} color="#362B5A" strokeWidth={1.8} />
+                <Radio size={26} color="#362B5A" strokeWidth={2} />
                 <View style={styles.bentoArrow}>
-                  <ArrowRight size={15} color="#362B5A" strokeWidth={2.2} />
+                  <ArrowRight size={16} color="#362B5A" strokeWidth={2.3} />
                 </View>
               </View>
               <View style={styles.bentoBottom}>
-                <Text style={styles.bentoTitle}>Mesh</Text>
-                <Text style={styles.bentoSub}>Calls & chat</Text>
+                <Text style={styles.bentoTitle}>Calls & Chat</Text>
+                <Text style={styles.bentoSub}>Talk offline</Text>
               </View>
             </TouchableOpacity>
           </View>
 
           {/* Row 2 */}
           <View style={styles.bentoRow}>
-            {/* Card 3: Alerts (Warm Sand Pastel) */}
+            {/* Card 3: Missing Nearby (Promoted Main Feature!) */}
             <TouchableOpacity
-              style={[styles.bentoCard, styles.bentoSand]}
-              onPress={() => onNavigate?.('directives')}
+              style={[
+                styles.bentoCard,
+                (silentLedgerStatus?.clusterCount ?? 0) > 0
+                  ? styles.bentoRose
+                  : (silentLedgerStatus?.silentCount ?? 0) > 0
+                  ? styles.bentoSand
+                  : { backgroundColor: '#DCFCE7', borderColor: '#BBF7D0' },
+              ]}
+              onPress={() => onNavigate?.('missing')}
               activeOpacity={0.84}
             >
               <View style={styles.bentoTop}>
-                <ShieldAlert size={24} color="#45382A" strokeWidth={1.8} />
+                <ShieldCheck
+                  size={26}
+                  color={
+                    (silentLedgerStatus?.clusterCount ?? 0) > 0
+                      ? '#B91C1C'
+                      : (silentLedgerStatus?.silentCount ?? 0) > 0
+                      ? '#92400E'
+                      : '#065F46'
+                  }
+                  strokeWidth={2}
+                />
                 <View style={styles.bentoArrow}>
-                  <ArrowRight size={15} color="#45382A" strokeWidth={2.2} />
+                  <ArrowRight size={16} color="#065F46" strokeWidth={2.3} />
                 </View>
               </View>
               <View style={styles.bentoBottom}>
-                <Text style={styles.bentoTitle}>Alerts</Text>
-                <Text style={styles.bentoSub}>Safety updates</Text>
+                <Text style={styles.bentoTitle}>Missing</Text>
+                <Text style={styles.bentoSub}>
+                  {(silentLedgerStatus?.clusterCount ?? 0) > 0
+                    ? `${silentLedgerStatus!.clusterCount} missing`
+                    : (silentLedgerStatus?.silentCount ?? 0) > 0
+                    ? `${silentLedgerStatus!.silentCount} went quiet`
+                    : 'Everyone safe'}
+                </Text>
               </View>
             </TouchableOpacity>
 
-            {/* Card 4: SOS (Soft Pastel Coral / Rose) */}
+            {/* Card 4: SOS */}
             <TouchableOpacity
               style={[
                 styles.bentoCard,
@@ -247,9 +273,9 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
               activeOpacity={0.84}
             >
               <View style={styles.bentoTop}>
-                <AlertTriangle size={24} color="#5C2420" strokeWidth={1.8} />
+                <AlertTriangle size={26} color="#5C2420" strokeWidth={2} />
                 <View style={styles.bentoArrow}>
-                  <ArrowRight size={15} color="#5C2420" strokeWidth={2.2} />
+                  <ArrowRight size={16} color="#5C2420" strokeWidth={2.3} />
                 </View>
               </View>
               <View style={styles.bentoBottom}>
@@ -260,14 +286,88 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
           </View>
         </View>
 
-        {/* 2. Local safety check-in Card (Inspiration Design) */}
+        {/* 1.5. Flagship Hero Banner for Missing Nearby */}
+        {(() => {
+          const cluster = silentLedgerStatus?.clusterCount ?? 0;
+          const silent = silentLedgerStatus?.silentCount ?? 0;
+          const tracked = Math.max(silentLedgerStatus?.trackingCount ?? 0, peerCount);
+          const isAlert = cluster > 0;
+          const isQuiet = !isAlert && silent > 0;
+          const bg = isAlert ? '#FEF2F2' : isQuiet ? '#FFFBEB' : '#ECFDF5';
+          const border = isAlert ? '#FCA5A5' : isQuiet ? '#FCD34D' : '#A7F3D0';
+          const accent = isAlert ? '#B91C1C' : isQuiet ? '#92400E' : '#065F46';
+          return (
+            <TouchableOpacity
+              onPress={() => onNavigate?.('missing')}
+              activeOpacity={0.86}
+              style={{
+                backgroundColor: bg,
+                borderColor: border,
+                borderWidth: 1.5,
+                borderRadius: 24,
+                marginHorizontal: 16,
+                marginTop: 14,
+                padding: 20,
+                gap: 10,
+              }}
+            >
+              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+                <View style={{ flex: 1 }}>
+                  <Text style={{ fontSize: 20, fontWeight: '900', color: accent, letterSpacing: -0.3 }}>
+                    {isAlert
+                      ? `${cluster} ${cluster === 1 ? 'Person' : 'People'} Missing`
+                      : isQuiet
+                      ? `${silent} ${silent === 1 ? 'Phone' : 'Phones'} Went Quiet`
+                      : 'Everyone Safe Nearby'}
+                  </Text>
+                  <Text style={{ fontSize: 14, color: '#475569', fontWeight: '500', marginTop: 4 }}>
+                    {isAlert
+                      ? 'Tap to see last known location'
+                      : tracked > 0
+                      ? `Watching ${tracked} nearby ${tracked === 1 ? 'phone' : 'phones'}`
+                      : 'Monitors nearby phones automatically'}
+                  </Text>
+                </View>
+                <View
+                  style={{
+                    width: 44,
+                    height: 44,
+                    borderRadius: 22,
+                    backgroundColor: '#FFFFFF',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                >
+                  {isAlert ? (
+                    <ShieldAlert size={24} color="#DC2626" />
+                  ) : (
+                    <ShieldCheck size={24} color={isQuiet ? '#D97706' : '#059669'} />
+                  )}
+                </View>
+              </View>
+              <View
+                style={{
+                  backgroundColor: isAlert ? '#DC2626' : '#0F172A',
+                  borderRadius: 14,
+                  paddingVertical: 12,
+                  alignItems: 'center',
+                }}
+              >
+                <Text style={{ color: '#FFFFFF', fontSize: 14.5, fontWeight: '800' }}>
+                  {isAlert ? 'Open Missing Locations' : 'Open Missing Tracker'}
+                </Text>
+              </View>
+            </TouchableOpacity>
+          );
+        })()}
+
+        {/* 2. Clean Local safety check-in Card (no barometer, no background readout, no sensor jargon) */}
         <View style={styles.scoreCard}>
           <View style={styles.scoreHeader}>
-            <Text style={styles.scoreTitle}>Local safety check-in</Text>
-            <Text style={styles.scoreSubtitle}>{zoneName}</Text>
+            <Text style={styles.scoreTitle}>Safety Check-In</Text>
+            <Text style={styles.scoreSubtitle}>{prediction ? zoneName : 'Let nearby phones know you are okay'}</Text>
           </View>
 
-          {/* Signature Solid Charcoal Black Pill Button */}
           <TouchableOpacity
             style={[
               styles.charcoalPillBtn,
@@ -281,12 +381,11 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
               {safetyStatus === 'SAFE'
                 ? 'Marked safe'
                 : safetyStatus === 'DANGER'
-                ? '🚨 Distress Active — Tap to Confirm Safe'
+                ? 'Distress active — Tap if safe'
                 : 'Mark myself safe'}
             </Text>
           </TouchableOpacity>
 
-          {/* Verified Safe Feedback Card */}
           {safetyStatus === 'SAFE' && (
             <View style={styles.verifiedOutputCard}>
               <View style={styles.verifiedBadgeRow}>
@@ -299,88 +398,47 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
             </View>
           )}
 
-          {/* Minimalist Gauge Display */}
-          {prediction ? <><View style={styles.gaugeContainer}>
-            <Svg width={190} height={100} viewBox="0 0 190 100">
-              <Path
-                d={bgArc}
-                fill="none"
-                stroke="#E8ECE2"
-                strokeWidth={14}
-                strokeLinecap="round"
-              />
-              <Path
-                d={activeArc}
-                fill="none"
-                stroke={gaugeColor}
-                strokeWidth={14}
-                strokeLinecap="round"
-              />
-            </Svg>
-            <View style={styles.gaugeCenter}>
-              <Text style={styles.gaugePercent}>{prob}%</Text>
-              <Text style={styles.gaugeLabel}>Reported risk</Text>
-            </View>
-          </View>
-
-          {/* Risk Badge */}
-          <View style={[styles.riskPill, { backgroundColor: gaugeColor + '18' }]}>
-            <Droplets size={12} color={gaugeColor} style={{ marginRight: 4 }} />
-            <Text style={[styles.riskPillText, { color: gaugeColor }]}>{riskTitle}</Text>
-          </View>
-
-          </> : <Text style={styles.scoreSubtitle}>Flood risk unavailable</Text>}
-          {/* 4-Quadrant Metric Layout */}
-          <View style={styles.metricsQuadrant}>
-            <View style={styles.quadrantRow}>
-              <View style={styles.quadrantCell}>
-                <Text style={styles.quadrantVal}>
-                  {hardwareSensorStatus?.lastVectorMagnitudeG !== undefined
-                    ? `${hardwareSensorStatus.lastVectorMagnitudeG.toFixed(2)}g`
-                    : '—'}
-                </Text>
-                <Text style={styles.quadrantLabel}>Motion</Text>
+          {prediction && (
+            <>
+              <View style={styles.gaugeContainer}>
+                <Svg width={190} height={100} viewBox="0 0 190 100">
+                  <Path d={bgArc} fill="none" stroke="#E8ECE2" strokeWidth={14} strokeLinecap="round" />
+                  <Path d={activeArc} fill="none" stroke={gaugeColor} strokeWidth={14} strokeLinecap="round" />
+                </Svg>
+                <View style={styles.gaugeCenter}>
+                  <Text style={styles.gaugePercent}>{prob}%</Text>
+                  <Text style={styles.gaugeLabel}>Flood risk</Text>
+                </View>
               </View>
-              <View style={[styles.quadrantCell, styles.quadrantRight]}>
-                <Text style={styles.quadrantVal}>
-                  {hardwareSensorStatus?.lastGyroOmega !== undefined
-                    ? `${hardwareSensorStatus.lastGyroOmega.toFixed(2)} rad/s`
-                    : '—'}
-                </Text>
-                <Text style={styles.quadrantLabel}>Rotation</Text>
+              <View style={[styles.riskPill, { backgroundColor: gaugeColor + '18' }]}>
+                <Droplets size={12} color={gaugeColor} style={{ marginRight: 4 }} />
+                <Text style={[styles.riskPillText, { color: gaugeColor }]}>{riskTitle}</Text>
               </View>
-            </View>
-
-            <View style={[styles.quadrantRow, { marginTop: 14 }]}>
-              <View style={styles.quadrantCell}>
-                <Text style={styles.quadrantVal}>
-                  {hardwareSensorStatus?.lastPressureHpa !== undefined
-                    ? `${hardwareSensorStatus.lastPressureHpa.toFixed(0)} hPa`
-                    : '—'}
-                </Text>
-                <Text style={styles.quadrantLabel}>Pressure</Text>
-              </View>
-              <View style={[styles.quadrantCell, styles.quadrantRight]}>
-                <Text style={styles.quadrantVal}>
-                  {hardwareSensorStatus?.isBackgroundMonitoringActive ? 'On' : 'Off'}
-                </Text>
-                <Text style={styles.quadrantLabel}>Background</Text>
-              </View>
-            </View>
-          </View>
+            </>
+          )}
         </View>
 
-        {/* 2.5. Kinetic & Environmental Sentinels Dashboard Card */}
-        <SentinelsDashboardCard
-          isLowPowerBeaconActive={isLowPowerBeaconActive}
-          quorumCount={quorumCount}
-          stormAlertActive={stormAlertActive}
-          landslideAlertActive={landslideAlertActive}
-          hardwareSensorStatus={hardwareSensorStatus}
-          silentLedgerStatus={silentLedgerStatus}
-        />
+        {/* 3. Alerts Strip */}
+        <TouchableOpacity
+          style={styles.foodWaterCard}
+          onPress={() => onNavigate?.('directives')}
+          activeOpacity={0.85}
+        >
+          <View style={styles.foodWaterLeft}>
+            <View style={[styles.foodWaterIconCircle, { backgroundColor: '#FEF3C7' }]}>
+              <ShieldAlert size={20} color="#B45309" />
+            </View>
+            <View>
+              <Text style={styles.foodWaterTitle}>Safety Updates</Text>
+              <Text style={styles.foodWaterSub}>Local alerts & tips</Text>
+            </View>
+          </View>
+          <View style={styles.bentoArrow}>
+            <ArrowRight size={16} color="#B45309" strokeWidth={2.3} />
+          </View>
+        </TouchableOpacity>
 
-        {/* 3. Food & Water Emergency Relief Strip */}
+        {/* 4. Food & Water Strip */}
         <TouchableOpacity
           style={[
             styles.foodWaterCard,
@@ -391,7 +449,7 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
         >
           <View style={styles.foodWaterLeft}>
             <View style={styles.foodWaterIconCircle}>
-              <Utensils size={18} color="#0891b2" />
+              <Utensils size={20} color="#0891b2" />
             </View>
             <View>
               <Text style={styles.foodWaterTitle}>Food & Water</Text>
@@ -399,20 +457,15 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
             </View>
           </View>
           <View style={styles.bentoArrow}>
-            <ArrowRight size={15} color="#0891b2" strokeWidth={2.2} />
+            <ArrowRight size={16} color="#0891b2" strokeWidth={2.3} />
           </View>
         </TouchableOpacity>
 
-        <View style={styles.havenCard}>
-          <Text style={styles.havenTitle}>Offline Map</Text>
-          <TouchableOpacity style={styles.havenRedirectBtn} onPress={() => onNavigate?.('map')}>
-            <Navigation size={15} color="#fff" />
-            <Text style={styles.havenRedirectText}>Open Map</Text>
-          </TouchableOpacity>
-        </View>
-
-        {/* 5. Nearby Citizens & Mesh Network */}
-        <NearbyVictimsHelpCard />
+        {/* 5. Nearby People */}
+        <NearbyVictimsHelpCard
+          onCallVictim={(peer) => onCallPeer?.(peer)}
+          onMessageVictim={() => onNavigate?.('mesh')}
+        />
 
         <View style={styles.bottomSpacer} />
       </ScrollView>

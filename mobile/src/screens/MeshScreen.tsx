@@ -16,8 +16,7 @@ import {
 } from 'react-native';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import { BluetoothWalkieTalkie } from '../components/BluetoothWalkieTalkie';
-import { NearbyVictimsHelpCard } from '../components/NearbyVictimsHelpCard';
-import { MeshRelayFeed } from '../components/MeshRelayFeed';
+import { friendlyName, formatRelativeTime } from '../services/friendlyName';
 import {
   PhoneCall,
   MessageCircle,
@@ -186,74 +185,9 @@ const BLEMessageModal: React.FC<{
                 </TouchableOpacity>
               </View>
 
-              {/* Radio Mode Selector Toggle */}
-              <View style={modalStyles.modeToggle}>
-                <TouchableOpacity
-                  style={[modalStyles.modeBtn, radioMode === 'wifi' && modalStyles.modeBtnActiveWifi]}
-                  onPress={() => setRadioMode('wifi')}
-                  activeOpacity={0.8}
-                >
-                  <Wifi size={13} color={radioMode === 'wifi' ? '#fff' : '#059669'} />
-                  <Text
-                    style={[modalStyles.modeBtnText, radioMode === 'wifi' && { color: '#fff', fontWeight: '800' }]}
-                  >
-                    Auto mesh
-                  </Text>
-                </TouchableOpacity>
-
-                <TouchableOpacity
-                  style={[modalStyles.modeBtn, radioMode === 'ble' && modalStyles.modeBtnActiveBle]}
-                  onPress={() => setRadioMode('ble')}
-                  activeOpacity={0.8}
-                >
-                  <Bluetooth size={13} color={radioMode === 'ble' ? '#fff' : '#2563eb'} />
-                  <Text
-                    style={[modalStyles.modeBtnText, radioMode === 'ble' && { color: '#fff', fontWeight: '800' }]}
-                  >
-                    Bluetooth BLE
-                  </Text>
-                </TouchableOpacity>
-              </View>
-
-              {/* Informative Radio Banner */}
-              {radioMode === 'wifi' ? (
-                <View style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  backgroundColor: '#ecfdf5',
-                  borderWidth: 1,
-                  borderColor: '#a7f3d0',
-                  borderRadius: 12,
-                  padding: 8,
-                  marginBottom: 10,
-                  gap: 8,
-                }}>
-                  <Wifi size={14} color="#059669" />
-                  <Text style={{ flex: 1, color: '#065f46', fontSize: 11, fontWeight: '600' }}>
-                    <Text style={{ fontWeight: '800' }}>Auto mesh.</Text> Uses available radios. Relays can read message contents.
-                  </Text>
-                </View>
-              ) : (
-                <View style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  backgroundColor: '#eff6ff',
-                  borderWidth: 1,
-                  borderColor: '#bfdbfe',
-                  borderRadius: 12,
-                  padding: 8,
-                  marginBottom: 10,
-                  gap: 8,
-                }}>
-                  <Bluetooth size={14} color="#2563eb" />
-                  <Text style={{ flex: 1, color: '#1e40af', fontSize: 11, fontWeight: '600' }}>
-                    <Text style={{ fontWeight: '800' }}>BLE only.</Text> Relays can read message contents.
-                  </Text>
-                </View>
-              )}
-
+              {/* Clean Recipient Label */}
               <Text style={modalStyles.sectionLabel}>
-                {selectedPeer ? 'To ' + (selectedPeer.nodeId || selectedPeer.id) : 'Broadcast to everyone'}
+                {selectedPeer ? 'To ' + friendlyName(selectedPeer.name, 'Nearby phone') : 'To everyone nearby'}
               </Text>
 
               {/* Peer List */}
@@ -277,7 +211,7 @@ const BLEMessageModal: React.FC<{
                   keyExtractor={(p) => p.id}
                   style={modalStyles.peerList}
                   renderItem={({ item }) => {
-                    const hop = getHopBadge(item);
+                    const hops = item.hopCount || 1;
                     return (
                       <TouchableOpacity
                         style={[
@@ -289,26 +223,17 @@ const BLEMessageModal: React.FC<{
                         }
                         activeOpacity={0.8}
                       >
-                        <View style={[modalStyles.peerAvatar, { backgroundColor: radioMode === 'wifi' ? '#059669' : '#1d4ed8' }]}>
-                          {radioMode === 'wifi' ? (
-                            <Wifi size={14} color="#fff" />
-                          ) : (
-                            <Bluetooth size={14} color="#fff" />
-                          )}
+                        <View style={[modalStyles.peerAvatar, { backgroundColor: '#0f172a' }]}>
+                          <Bluetooth size={15} color="#fff" />
                         </View>
                         <View style={{ flex: 1 }}>
-                          <Text style={modalStyles.peerName}>{item.name}</Text>
-                          <View style={[modalStyles.peerHopBadge, { backgroundColor: hop.bg, borderColor: hop.border }]}>
-                            <Text style={[modalStyles.peerHopBadgeText, { color: hop.text }]}>
-                              {radioMode === 'wifi' ? '📶 Auto mesh' : '🔵 BLE'} • {hop.label}
-                            </Text>
-                          </View>
+                          <Text style={modalStyles.peerName}>{friendlyName(item.name, 'Nearby phone')}</Text>
                           <Text style={modalStyles.peerMeta}>
-                            {item.signalStrength} dBm • {item.status || 'SAFE'}
+                            {hops <= 1 ? 'Close by' : `${hops} phones away`}
                           </Text>
                         </View>
                         {selectedPeer?.id === item.id && (
-                          <View style={[modalStyles.selectedBadge, { backgroundColor: radioMode === 'wifi' ? '#059669' : '#1d4ed8' }]}>
+                          <View style={[modalStyles.selectedBadge, { backgroundColor: '#059669' }]}>
                             <Text style={modalStyles.selectedBadgeText}>Selected</Text>
                           </View>
                         )}
@@ -318,32 +243,25 @@ const BLEMessageModal: React.FC<{
                 />
               )}
 
-              {/* Broadcast hint */}
               <TouchableOpacity
                 style={[modalStyles.peerRow, !selectedPeer && modalStyles.peerRowSelected]}
                 onPress={() => setSelectedPeer(null)}
                 activeOpacity={0.8}
               >
-                <View style={[modalStyles.peerAvatar, { backgroundColor: radioMode === 'wifi' ? '#059669' : '#1d4ed8' }]}>
-                  {radioMode === 'wifi' ? (
-                    <Wifi size={14} color="#fff" />
-                  ) : (
-                    <Radio size={14} color="#fff" />
-                  )}
+                <View style={[modalStyles.peerAvatar, { backgroundColor: '#0284c7' }]}>
+                  <Radio size={15} color="#fff" />
                 </View>
                 <View style={{ flex: 1 }}>
                   <Text style={modalStyles.peerName}>
-                    {radioMode === 'wifi' ? '📶 Auto broadcast to ALL' : '🔵 BLE Broadcast to ALL'} ({displayPeers.length})
+                    Everyone nearby ({displayPeers.length})
                   </Text>
                   <Text style={modalStyles.peerMeta}>
-                    {radioMode === 'wifi'
-                      ? 'Uses available radios'
-                      : 'Sends BLE mesh broadcast packet to everyone nearby'}
+                    Sends to all phones in range
                   </Text>
                 </View>
                 {!selectedPeer && (
-                  <View style={[modalStyles.selectedBadge, { backgroundColor: radioMode === 'wifi' ? '#059669' : '#1d4ed8' }]}>
-                    <Text style={modalStyles.selectedBadgeText}>Default</Text>
+                  <View style={[modalStyles.selectedBadge, { backgroundColor: '#0284c7' }]}>
+                    <Text style={modalStyles.selectedBadgeText}>All</Text>
                   </View>
                 )}
               </TouchableOpacity>
@@ -515,70 +433,50 @@ const BLECallModal: React.FC<{
               {/* MODE 1: Mesh calling (250m+) */}
               {mode === 'wifi' && (
                 <>
-                  <View style={{
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    backgroundColor: '#ecfdf5',
-                    borderWidth: 1,
-                    borderColor: '#a7f3d0',
-                    borderRadius: 12,
-                    padding: 9,
-                    marginBottom: 10,
-                    gap: 8,
-                  }}>
-                    <Wifi size={15} color="#059669" />
-                    <Text style={{ flex: 1, color: '#065f46', fontSize: 11, fontWeight: '600', lineHeight: 15 }}>
-                      <Text style={{ fontWeight: '800' }}>Auto mesh.</Text> Uses available radios for push to talk. Relays can read the audio.
-                    </Text>
-                  </View>
-
                   {/* Group Emergency Call Action */}
                   <TouchableOpacity
                     style={{
                       flexDirection: 'row',
                       alignItems: 'center',
                       backgroundColor: '#064e3b',
-                      borderWidth: 1.5,
-                      borderColor: '#10b981',
-                      borderRadius: 14,
-                      padding: 12,
-                      marginBottom: 12,
+                      borderRadius: 16,
+                      padding: 14,
+                      marginBottom: 14,
                       gap: 12,
                     }}
                     onPress={() => {
                       onClose();
-                      // Single group call dispatch path (prevents duplicate ringing!)
                       if (onInitiateGroupCall) {
                         onInitiateGroupCall();
                       } else {
-                        meshEngine.initiateWifiDirectCall('GROUP_CALL', 'ALL NEARBY CITIZENS').catch(() => {});
+                        meshEngine.initiateWifiDirectCall('GROUP_CALL', 'Group Call').catch(() => {});
                       }
                     }}
                     activeOpacity={0.8}
                   >
-                    <View style={{ width: 32, height: 32, borderRadius: 16, backgroundColor: '#059669', alignItems: 'center', justifyContent: 'center' }}>
-                      <Wifi size={16} color="#ffffff" />
+                    <View style={{ width: 38, height: 38, borderRadius: 19, backgroundColor: '#059669', alignItems: 'center', justifyContent: 'center' }}>
+                      <Wifi size={18} color="#ffffff" />
                     </View>
                     <View style={{ flex: 1 }}>
-                      <Text style={{ color: '#6ee7b7', fontSize: 13, fontWeight: '800' }}>
-                        📶 WI-FI CALL ALL NEARBY CITIZENS
+                      <Text style={{ color: '#ffffff', fontSize: 15, fontWeight: '800' }}>
+                        Call Everyone Nearby
                       </Text>
-                      <Text style={{ color: '#a7f3d0', fontSize: 11 }}>
-                        Emergency broadcast ring to all {displayPeers.length} connected devices
+                      <Text style={{ color: '#a7f3d0', fontSize: 13 }}>
+                        Rings {displayPeers.length} nearby {displayPeers.length === 1 ? 'phone' : 'phones'}
                       </Text>
                     </View>
-                    <PhoneCall size={16} color="#34d399" />
+                    <PhoneCall size={18} color="#34d399" />
                   </TouchableOpacity>
 
                   <Text style={modalStyles.sectionLabel}>
-                    Call a mesh peer
+                    Call one person
                   </Text>
                   {displayPeers.length === 0 ? (
                     <View style={modalStyles.emptyBox}>
                       <Wifi size={24} color="#059669" />
-                      <Text style={modalStyles.emptyText}>No peers discovered.</Text>
+                      <Text style={modalStyles.emptyText}>No phones found yet</Text>
                       <Text style={modalStyles.emptySubText}>
-                        Keep Wi-Fi ON. Nearby nodes will appear automatically.
+                        Nearby phones will appear here automatically.
                       </Text>
                     </View>
                   ) : (
@@ -587,7 +485,7 @@ const BLECallModal: React.FC<{
                       keyExtractor={(p) => p.id}
                       style={modalStyles.peerList}
                       renderItem={({ item }) => {
-                        const hop = getHopBadge(item);
+                        const hops = item.hopCount || 1;
                         return (
                           <TouchableOpacity
                             style={modalStyles.peerRow}
@@ -595,22 +493,17 @@ const BLECallModal: React.FC<{
                             activeOpacity={0.8}
                           >
                             <View style={[modalStyles.peerAvatar, { backgroundColor: '#059669' }]}>
-                              <Wifi size={15} color="#ffffff" />
+                              <Wifi size={16} color="#ffffff" />
                             </View>
                             <View style={{ flex: 1 }}>
-                              <Text style={modalStyles.peerName}>{item.name}</Text>
-                              <View style={[modalStyles.peerHopBadge, { backgroundColor: '#ecfdf5', borderColor: '#10b981' }]}>
-                                <Text style={[modalStyles.peerHopBadgeText, { color: '#047857' }]}>
-                                  📶 Auto mesh • {hop.label}
-                                </Text>
-                              </View>
+                              <Text style={modalStyles.peerName}>{friendlyName(item.name, 'Nearby phone')}</Text>
                               <Text style={modalStyles.peerMeta}>
-                                {item.signalStrength} dBm • {item.status || 'SAFE'}
+                                {hops <= 1 ? 'Close by' : `${hops} phones away`}
                               </Text>
                             </View>
-                            <View style={[modalStyles.callBadge, { backgroundColor: '#059669' }]}>
-                              <PhoneCall size={13} color="#ffffff" />
-                              <Text style={[modalStyles.callBadgeText, { color: '#ffffff' }]}>Mesh call</Text>
+                            <View style={[modalStyles.callBadge, { backgroundColor: '#059669', paddingVertical: 9, paddingHorizontal: 14 }]}>
+                              <PhoneCall size={14} color="#ffffff" />
+                              <Text style={[modalStyles.callBadgeText, { color: '#ffffff', fontSize: 13 }]}>Call</Text>
                             </View>
                           </TouchableOpacity>
                         );
@@ -620,37 +513,16 @@ const BLECallModal: React.FC<{
                 </>
               )}
 
-              {/* MODE 2: BLE Low Energy Call */}
               {mode === 'ble' && (
                 <>
-                  <View style={{
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    backgroundColor: '#eff6ff',
-                    borderWidth: 1,
-                    borderColor: '#bfdbfe',
-                    borderRadius: 12,
-                    padding: 9,
-                    marginBottom: 10,
-                    gap: 8,
-                  }}>
-                    <Bluetooth size={15} color="#2563eb" />
-                    <Text style={{ flex: 1, color: '#1e40af', fontSize: 11, fontWeight: '600', lineHeight: 15 }}>
-                      <Text style={{ fontWeight: '800' }}>BLE only.</Text> Relays can read message contents.
-                    </Text>
-                  </View>
-
-                  {/* Group Emergency Call Action */}
                   <TouchableOpacity
                     style={{
                       flexDirection: 'row',
                       alignItems: 'center',
                       backgroundColor: '#1e3a8a',
-                      borderWidth: 1.5,
-                      borderColor: '#3b82f6',
-                      borderRadius: 14,
-                      padding: 12,
-                      marginBottom: 12,
+                      borderRadius: 16,
+                      padding: 14,
+                      marginBottom: 14,
                       gap: 12,
                     }}
                     onPress={() => {
@@ -660,29 +532,29 @@ const BLECallModal: React.FC<{
                     }}
                     activeOpacity={0.8}
                   >
-                    <View style={{ width: 32, height: 32, borderRadius: 16, backgroundColor: '#2563eb', alignItems: 'center', justifyContent: 'center' }}>
-                      <Radio size={16} color="#ffffff" />
+                    <View style={{ width: 38, height: 38, borderRadius: 19, backgroundColor: '#2563eb', alignItems: 'center', justifyContent: 'center' }}>
+                      <Radio size={18} color="#ffffff" />
                     </View>
                     <View style={{ flex: 1 }}>
-                      <Text style={{ color: '#93c5fd', fontSize: 13, fontWeight: '800' }}>
-                        🔵 GROUP CALL · ALL MESH RADIOS
+                      <Text style={{ color: '#ffffff', fontSize: 15, fontWeight: '800' }}>
+                        Group Call
                       </Text>
-                      <Text style={{ color: '#bfdbfe', fontSize: 11 }}>
-                        Emergency broadcast ring to all {displayPeers.length} connected devices
+                      <Text style={{ color: '#bfdbfe', fontSize: 13 }}>
+                        Rings {displayPeers.length} nearby {displayPeers.length === 1 ? 'phone' : 'phones'}
                       </Text>
                     </View>
-                    <PhoneCall size={16} color="#60a5fa" />
+                    <PhoneCall size={18} color="#93c5fd" />
                   </TouchableOpacity>
 
                   <Text style={modalStyles.sectionLabel}>
-                    Call Single Peer Over BLE:
+                    Call one person
                   </Text>
                   {displayPeers.length === 0 ? (
                     <View style={modalStyles.emptyBox}>
                       <Bluetooth size={24} color="#475569" />
-                      <Text style={modalStyles.emptyText}>No BLE peers in range.</Text>
+                      <Text style={modalStyles.emptyText}>No phones in range</Text>
                       <Text style={modalStyles.emptySubText}>
-                        Keep Bluetooth ON on both devices.
+                        Keep Bluetooth on to find nearby phones.
                       </Text>
                     </View>
                   ) : (
@@ -702,17 +574,14 @@ const BLECallModal: React.FC<{
                               <Bluetooth size={15} color="#ffffff" />
                             </View>
                             <View style={{ flex: 1 }}>
-                              <Text style={modalStyles.peerName}>{item.name}</Text>
-                              <View style={[modalStyles.peerHopBadge, { backgroundColor: hop.bg, borderColor: hop.border }]}>
-                                <Text style={[modalStyles.peerHopBadgeText, { color: hop.text }]}>{hop.label}</Text>
-                              </View>
+                              <Text style={modalStyles.peerName}>{friendlyName(item.name, 'Nearby phone')}</Text>
                               <Text style={modalStyles.peerMeta}>
-                                {item.signalStrength} dBm • {item.status || 'SAFE'}
+                                {(item.hopCount || 1) <= 1 ? 'Close by' : `${item.hopCount} phones away`}
                               </Text>
                             </View>
-                            <View style={[modalStyles.callBadge, { backgroundColor: '#2563eb' }]}>
-                              <PhoneCall size={13} color="#ffffff" />
-                              <Text style={[modalStyles.callBadgeText, { color: '#ffffff' }]}>BLE Call</Text>
+                            <View style={[modalStyles.callBadge, { backgroundColor: '#2563eb', paddingVertical: 9, paddingHorizontal: 14 }]}>
+                              <PhoneCall size={14} color="#ffffff" />
+                              <Text style={[modalStyles.callBadgeText, { color: '#ffffff', fontSize: 13 }]}>Call</Text>
                             </View>
                           </TouchableOpacity>
                         );
@@ -1143,18 +1012,14 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
               {Boolean(dtnStatus?.entries && dtnStatus.entries.length > 0) && (
                 <View style={styles.dtnListBox}>
                   {dtnStatus!.entries.slice(0, 6).map((ent, idx, arr) => {
-                    const coordLabel =
-                      Math.abs(ent.la) > 0.001 || Math.abs(ent.ln) > 0.001
-                        ? `${ent.la.toFixed(4)}, ${ent.ln.toFixed(4)}`
-                        : ent.grid
-                        ? `~${ent.grid}`
-                        : 'Sealed';
-                    const sigLabel =
-                      ent.sigStatus === 'VERIFIED'
-                        ? 'Verified'
-                        : ent.sigStatus === 'SEALED' || ent.sealed
-                        ? 'Sealed'
-                        : 'Legacy';
+                    const cleanName = friendlyName(ent.nm, 'Nearby phone');
+                    const hasGps = Math.abs(ent.la) > 0.001 || Math.abs(ent.ln) > 0.001;
+                    const detailLine = [
+                      hasGps ? 'Location saved' : 'Waiting for GPS',
+                      ent.bat > 0 ? `${ent.bat}% battery` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ');
                     return (
                     <View
                       key={ent.id}
@@ -1166,18 +1031,15 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
                       <View
                         style={[
                           styles.dtnEntryDot,
-                          { backgroundColor: ent.st === 'SOS' ? '#DC2626' : '#0D9488' },
+                          { backgroundColor: ent.st === 'SOS' ? '#DC2626' : '#059669' },
                         ]}
                       />
                       <View style={{ flex: 1 }}>
                         <Text style={styles.dtnListName} numberOfLines={1}>
-                          {ent.nm || `Citizen [${ent.id.slice(-4)}]`}
+                          {cleanName}
                         </Text>
                         <Text style={styles.dtnListSub} numberOfLines={1}>
-                          {coordLabel} · {ent.hop}h · {ent.bat}%
-                        </Text>
-                        <Text style={[styles.dtnListSub, { color: sigLabel === 'Verified' ? '#047857' : '#64748B', fontWeight: '600' }]}>
-                          {sigLabel}
+                          {detailLine}
                         </Text>
                       </View>
                       <View
@@ -1194,7 +1056,7 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
                             { color: ent.ack ? '#047857' : '#92400E' },
                           ]}
                         >
-                          {ent.ack ? 'Synced' : ent.relayReported ? 'Relayed' : 'Pending'}
+                          {ent.ack ? 'Saved' : ent.relayReported ? 'Passed on' : 'Waiting'}
                         </Text>
                       </View>
                     </View>
@@ -1258,45 +1120,45 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
           );
         })()}
 
-        {/* Clean Neutral Action Row with Explicit Group Call */}
+        {/* Clean Action Row */}
         <View style={styles.actionRow}>
           <TouchableOpacity
-            style={[styles.actionBtn, { backgroundColor: '#dc2626' }]}
+            style={[styles.actionBtn, { backgroundColor: '#dc2626', minHeight: 48 }]}
             onPress={() => {
               if (onInitiateGroupCall) onInitiateGroupCall();
               else meshEngine.initiateGroupCall();
             }}
             activeOpacity={0.84}
           >
-            <Radio size={16} color="#ffffff" strokeWidth={2.2} />
-            <Text style={[styles.actionText, { color: '#ffffff', fontWeight: '800' }]}>🚨 Group Call</Text>
+            <Radio size={18} color="#ffffff" strokeWidth={2.2} />
+            <Text style={[styles.actionText, { color: '#ffffff', fontWeight: '800', fontSize: 14 }]}>Group Call</Text>
           </TouchableOpacity>
           <TouchableOpacity
-            style={[styles.actionBtn, styles.actionBtnPrimary]}
+            style={[styles.actionBtn, styles.actionBtnPrimary, { minHeight: 48 }]}
             onPress={() => setShowCallModal(true)}
             activeOpacity={0.84}
           >
-            <PhoneCall size={16} color="#ffffff" strokeWidth={2.2} />
-            <Text style={[styles.actionText, { color: '#ffffff' }]}>1-to-1 Call</Text>
+            <PhoneCall size={18} color="#ffffff" strokeWidth={2.2} />
+            <Text style={[styles.actionText, { color: '#ffffff', fontSize: 14 }]}>Call</Text>
           </TouchableOpacity>
           <TouchableOpacity
-            style={styles.actionBtn}
+            style={[styles.actionBtn, { minHeight: 48 }]}
             onPress={() => {
               setSelectedMessagePeer(null);
               setShowMessageModal(true);
             }}
             activeOpacity={0.84}
           >
-            <MessageCircle size={16} color="#1C1F24" strokeWidth={2} />
-            <Text style={styles.actionText}>Message</Text>
+            <MessageCircle size={18} color="#1C1F24" strokeWidth={2} />
+            <Text style={[styles.actionText, { fontSize: 14 }]}>Message</Text>
           </TouchableOpacity>
           <TouchableOpacity
-            style={styles.actionBtn}
+            style={[styles.actionBtn, { minHeight: 48 }]}
             onPress={handleManualScan}
             activeOpacity={0.84}
           >
-            <Activity size={16} color={isScanning ? "#10b981" : "#1C1F24"} strokeWidth={2} />
-            <Text style={styles.actionText}>{isScanning ? "Scanning..." : "Scan Peers"}</Text>
+            <Activity size={18} color={isScanning ? "#10b981" : "#1C1F24"} strokeWidth={2} />
+            <Text style={[styles.actionText, { fontSize: 14 }]}>{isScanning ? "Scanning…" : "Scan"}</Text>
           </TouchableOpacity>
         </View>
 
@@ -1305,7 +1167,7 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
           onCallPeer={(peer) => {
             if (onInitiateCall) onInitiateCall(peer);
             else {
-              meshEngine.initiateCall(peer.id, peer.name).catch(() => {});
+              meshEngine.initiateCall(peer.id, friendlyName(peer.name)).catch(() => {});
             }
           }}
           onGroupEmergencyCall={() => {
@@ -1319,34 +1181,21 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
             setShowMessageModal(true);
           }}
         />
-        <NearbyVictimsHelpCard
-          isDisasterConfirmed={isDisasterConfirmed}
-          onCallVictim={(peer) => {
-            if (onInitiateCall) onInitiateCall(peer);
-            else {
-              meshEngine.initiateCall(peer.id, peer.name).catch(() => {});
-            }
-          }}
-          onMessageVictim={(peer) => {
-            setSelectedMessagePeer(peer);
-            setShowMessageModal(true);
-          }}
-        />
 
-        {/* Mesh Management / Clear Peer Cache */}
+        {/* Clear saved device list */}
         <View style={styles.meshManageRow}>
           <Text style={styles.meshManageText}>
             {livePeers.length === 0
-              ? 'No peers discovered'
-              : `${livePeers.length} known mesh devices`}
+              ? 'No phones nearby'
+              : `${livePeers.length} ${livePeers.length === 1 ? 'phone' : 'phones'} nearby`}
           </Text>
           <TouchableOpacity
             style={styles.clearPeersBtn}
             onPress={handleClearPeers}
             activeOpacity={0.7}
           >
-            <Trash2 size={12} color="#dc2626" />
-            <Text style={styles.clearPeersBtnText}>Clear Peers</Text>
+            <Trash2 size={14} color="#dc2626" />
+            <Text style={styles.clearPeersBtnText}>Clear List</Text>
           </TouchableOpacity>
         </View>
 

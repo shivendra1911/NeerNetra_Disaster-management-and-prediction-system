@@ -1,8 +1,8 @@
 import React from 'react';
-import { View, Text, StyleSheet, Image, TouchableOpacity } from 'react-native';
-import { ShieldCheck, Wifi, Radio, AlertTriangle, ChevronDown, ChevronLeft, User, Menu } from 'lucide-react-native';
+import { View, Text, StyleSheet, TouchableOpacity } from 'react-native';
+import { ShieldCheck, Wifi, Radio, AlertTriangle, ChevronLeft } from 'lucide-react-native';
 
-export type CitizenTab = 'status' | 'mesh' | 'map' | 'directives';
+export type CitizenTab = 'status' | 'mesh' | 'map' | 'directives' | 'missing';
 
 interface TopPillNavProps {
   activeTab?: CitizenTab;
@@ -20,12 +20,6 @@ const MODE_COLOR: Record<string, string> = {
   OFFLINE_QUEUED: '#f59e0b',
 };
 
-const MODE_LABEL: Record<string, string> = {
-  ONLINE: '4G Live',
-  BLE_MESH: 'BLE Mesh',
-  OFFLINE_QUEUED: 'Offline Queue',
-};
-
 export const TopPillNav: React.FC<TopPillNavProps> = ({
   activeTab = 'status',
   onTabChange,
@@ -36,25 +30,24 @@ export const TopPillNav: React.FC<TopPillNavProps> = ({
   userName,
 }) => {
   const dotColor = MODE_COLOR[networkMode] || '#10b981';
-  const modeLabel = MODE_LABEL[networkMode] || '4G Live';
-
   const ModeIcon =
     networkMode === 'ONLINE' ? Wifi : networkMode === 'BLE_MESH' ? Radio : AlertTriangle;
-
   const isHome = activeTab === 'status';
+  const userInitial = userName && userName.trim().length > 0 ? userName.trim().charAt(0).toUpperCase() : 'N';
 
-  const userInitial = userName && userName.trim().length > 0 ? userName.trim().charAt(0).toUpperCase() : 'C';
-
-  // Clean, human header title & subtitle (no hardcoded regions or jargon)
   let screenTitle = 'NeerNetra';
-  let screenSubtitle = userName && !userName.startsWith('Citizen [') ? userName : (phoneModel || 'Ready');
+  let screenSubtitle =
+    userName && !userName.startsWith('Citizen [') ? userName : phoneModel || 'Safety ready';
 
   if (activeTab === 'map') {
-    screenTitle = 'Map';
-    screenSubtitle = 'Terrain & routes';
+    screenTitle = 'Flood Map';
+    screenSubtitle = 'Safe routes';
   } else if (activeTab === 'mesh') {
-    screenTitle = 'Mesh';
-    screenSubtitle = 'Nearby devices';
+    screenTitle = 'Calls & Chat';
+    screenSubtitle = 'Offline nearby';
+  } else if (activeTab === 'missing') {
+    screenTitle = 'Missing Nearby';
+    screenSubtitle = 'Safety tracker';
   } else if (activeTab === 'directives') {
     screenTitle = 'Alerts';
     screenSubtitle = 'Safety updates';
@@ -62,63 +55,52 @@ export const TopPillNav: React.FC<TopPillNavProps> = ({
 
   return (
     <View style={[styles.container, { paddingTop: Math.max(topInset, 12) + 4 }]}>
-      {/* Left Circle Icon Action Buttons */}
       <View style={styles.leftGroup}>
-        {/* Profile / Menu Drawer Trigger */}
-        <TouchableOpacity
-          style={[styles.circleBtn, styles.profileBtn]}
-          onPress={onOpenSidebar}
-          activeOpacity={0.7}
-        >
-          <View style={styles.avatarMiniBadge}>
-            <Text style={styles.avatarMiniText}>{userInitial}</Text>
-          </View>
-        </TouchableOpacity>
-
-        {!isHome && (
+        {isHome ? (
+          <TouchableOpacity
+            style={[styles.circleBtn, styles.profileBtn]}
+            onPress={onOpenSidebar}
+            activeOpacity={0.75}
+            accessibilityLabel="Open profile"
+          >
+            <View style={styles.avatarMiniBadge}>
+              <Text style={styles.avatarMiniText}>{userInitial}</Text>
+            </View>
+          </TouchableOpacity>
+        ) : (
           <TouchableOpacity
             style={styles.circleBtn}
             onPress={() => onTabChange?.('status')}
-            activeOpacity={0.7}
+            activeOpacity={0.75}
+            accessibilityLabel="Back to home"
           >
-            <ChevronLeft size={22} color="#1C1F24" />
+            <ChevronLeft size={24} color="#1C1F24" />
           </TouchableOpacity>
         )}
+      </View>
 
+      <View style={styles.centerBlock}>
+        <View style={styles.titleRow}>
+          <Text style={styles.brandTitle} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.85}>
+            {screenTitle}
+          </Text>
+          {isHome && <ShieldCheck size={16} color="#059669" />}
+        </View>
+        <Text style={styles.brandSubtitle} numberOfLines={1}>
+          {screenSubtitle}
+        </Text>
+      </View>
+
+      <View style={styles.rightGroup}>
         <TouchableOpacity
           style={styles.circleBtn}
           onPress={() => onTabChange?.(activeTab === 'mesh' ? 'status' : 'mesh')}
-          activeOpacity={0.7}
+          activeOpacity={0.75}
+          accessibilityLabel="Connection status"
         >
-          <Radio size={18} color={activeTab === 'mesh' ? '#059669' : '#475569'} />
-        </TouchableOpacity>
-      </View>
-
-
-      {/* Center Branding & Sector Location */}
-      <View style={styles.centerBlock}>
-        <View style={styles.titleRow}>
-          <Text style={styles.brandTitle} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.8}>{screenTitle}</Text>
-          {isHome && <ShieldCheck size={15} color="#059669" style={styles.shieldIcon} />}
-        </View>
-        <TouchableOpacity
-          style={styles.subtitleRow}
-          onPress={() => !isHome && onTabChange?.('status')}
-          activeOpacity={0.8}
-        >
-          <Text style={styles.brandSubtitle} numberOfLines={1}>
-            {screenSubtitle}
-          </Text>
-          <ChevronDown size={13} color="#5A6570" style={{ marginLeft: 2 }} />
-        </TouchableOpacity>
-      </View>
-
-      {/* Right Circle Status Button */}
-      <View style={styles.rightGroup}>
-        <View style={styles.circleBtn}>
           <View style={[styles.statusDot, { backgroundColor: dotColor }]} />
-          <ModeIcon size={16} color={dotColor} />
-        </View>
+          <ModeIcon size={18} color={dotColor} />
+        </TouchableOpacity>
       </View>
     </View>
   );
@@ -129,23 +111,25 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 12,
+    paddingHorizontal: 14,
     paddingBottom: 12,
-    gap: 6,
+    gap: 8,
     backgroundColor: '#F8F9F5',
     borderBottomWidth: 1,
     borderBottomColor: '#EBEFE6',
   },
   leftGroup: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    flexShrink: 0,
+    width: 44,
+    alignItems: 'flex-start',
+  },
+  rightGroup: {
+    width: 44,
+    alignItems: 'flex-end',
   },
   circleBtn: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
+    width: 42,
+    height: 42,
+    borderRadius: 21,
     backgroundColor: '#FFFFFF',
     borderWidth: 1,
     borderColor: '#E6EAE0',
@@ -153,79 +137,55 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     shadowColor: '#000',
     shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.04,
+    shadowOpacity: 0.05,
     shadowRadius: 3,
     elevation: 1,
   },
-  logoImage: {
-    width: 26,
-    height: 26,
-  },
   centerBlock: {
     flex: 1,
-    minWidth: 0,
-    paddingHorizontal: 4,
     alignItems: 'center',
     justifyContent: 'center',
   },
   titleRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
-    maxWidth: '100%',
+    gap: 5,
   },
   brandTitle: {
-    fontSize: 16,
+    fontSize: 18,
     fontWeight: '800',
     color: '#1C1F24',
     letterSpacing: -0.3,
-    flexShrink: 1,
-  },
-  shieldIcon: {
-    marginLeft: 1,
-  },
-  subtitleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginTop: 2,
-    maxWidth: '100%',
   },
   brandSubtitle: {
-    fontSize: 11,
+    fontSize: 12.5,
     fontWeight: '600',
     color: '#5A6570',
-    flexShrink: 1,
-  },
-  rightGroup: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    flexShrink: 0,
+    marginTop: 1,
   },
   statusDot: {
     position: 'absolute',
     top: 9,
     right: 9,
-    width: 6,
-    height: 6,
-    borderRadius: 3,
+    width: 7,
+    height: 7,
+    borderRadius: 4,
   },
   profileBtn: {
     backgroundColor: '#ecfdf5',
     borderColor: '#a7f3d0',
   },
   avatarMiniBadge: {
-    width: 28,
-    height: 28,
-    borderRadius: 14,
+    width: 30,
+    height: 30,
+    borderRadius: 15,
     backgroundColor: '#059669',
     alignItems: 'center',
     justifyContent: 'center',
   },
   avatarMiniText: {
     color: '#ffffff',
-    fontSize: 13,
+    fontSize: 14,
     fontWeight: '900',
   },
 });
-
-

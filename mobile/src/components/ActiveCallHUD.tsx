@@ -9,6 +9,7 @@ import {
 } from 'react-native';
 import { Mic, PhoneOff, Volume2, Radio, Play, CheckCircle2, RotateCcw } from 'lucide-react-native';
 import { meshEngine } from '../services/bluetoothMesh';
+import { friendlyName } from '../services/friendlyName';
 import { subscribeToNativeMessageAck, startVoiceRecording, stopVoiceRecording, playVoiceAudio, playPttTone } from '../services/gattServerBridge';
 
 interface ActiveCallHUDProps {
@@ -40,7 +41,7 @@ export const ActiveCallHUD: React.FC<ActiveCallHUDProps> = ({ peer, onEndCall })
     const timer=setInterval(()=>setSeconds(s=>s+1),1000);
     const off=subscribeToNativeMessageAck(ev=>{
       if(ev.status==='VOICE_RECEIVED' && ev.ackedMsgId===latest.current &&
-          ev.fromId.toLowerCase()===peer.id.toLowerCase())setReceipt('Last clip received by '+ev.fromId.slice(-6));
+          ev.fromId.toLowerCase()===peer.id.toLowerCase())setReceipt('Received by '+friendlyName(peer.name));
     });
     const sub=DeviceEventEmitter.addListener('NEERNETRA_VOICE_BURST',(event:any)=>{
       if(!event?.audio || (!isGroupCall && String(event.senderId).toLowerCase()!==peer.id.toLowerCase()))return;

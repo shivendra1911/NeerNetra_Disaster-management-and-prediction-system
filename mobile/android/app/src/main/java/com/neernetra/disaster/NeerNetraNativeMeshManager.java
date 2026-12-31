@@ -1640,6 +1640,8 @@ public class NeerNetraNativeMeshManager {
             }
             if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
                 Log.i(TAG, "Native Central connected to peripheral " + addr);
+                // Force immediate signed_hb attachment on next beacon so new peers can verify/witness right away
+                lastSignedHbBeaconMs = 0L;
                 cancelPendingReverseConnect(addr);
                 peripheralMtus.put(addr, 23);
                 peripheralReady.put(addr, false);
@@ -5192,14 +5194,19 @@ public class NeerNetraNativeMeshManager {
         // Prune very stale simulated/resolved entries (> 2h)
         silentLedger.entrySet().removeIf(en -> en.getValue() == null || (nowMs - en.getValue().detectedMs > (en.getValue().uploaded || en.getValue().simulated ? 2 : 24) * 3_600_000L));
 
+        // Prune stale peerHealthMap entries (> 2h) so long-departed passersby never inflate cluster threshold
+        peerHealthMap.entrySet().removeIf(en -> en.getValue() == null || (nowMs - en.getValue().lastSeenMs > 2 * 3_600_000L));
+
         int prevAlive = 0;
         int remainingAlive = 0;
+        int recentActivePeers = 0;
         List<PeerHealth> newlySilent = new ArrayList<>();
         Map<String, Double> phiByPeer = new HashMap<>();
 
         for (PeerHealth ph : peerHealthMap.values()) {
             if (ph == null) continue;
             if (nowMs - ph.lastSeenMs > 30 * 60_000L) continue;
+            recentActivePeers++;
             if (ph.wasAlive) prevAlive++;
             double phi = computePhiAccrual(ph, nowMs);
             phiByPeer.put(ph.peerId, phi);
@@ -5264,7 +5271,7 @@ public class NeerNetraNativeMeshManager {
             if (se == null || se.simulated || "BATTERY_DEAD".equals(se.cause) || "LEFT_RANGE".equals(se.cause)) continue;
             if (se.lastBat > SILENT_HEALTHY_BAT_PCT) healthySilent.add(se);
         }
-        int totalN = Math.max(3, peerHealthMap.size() + 1);
+        int totalN = Math.max(3, recentActivePeers + 1);
         int clusterThr = totalN <= 6 ? 2 : Math.max(3, (int) Math.ceil(totalN / 3.0));
         for (SilentLedgerEntry se : healthySilent) {
             int nearCount = 0;
