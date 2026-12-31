@@ -988,69 +988,64 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
             </View>
             <View style={{ flex: 1, minWidth: 0 }}>
               <Text style={styles.radioBannerTitle} numberOfLines={1}>
-                {bleOnlyEnabled ? 'BLE-Only Multi-Hop' : 'Dual-Radio Mesh'}
+                {bleOnlyEnabled ? 'Bluetooth Mesh' : 'Bluetooth & Wi-Fi'}
               </Text>
-              <Text style={styles.radioBannerSub} numberOfLines={2}>
-                {bleOnlyEnabled
-                  ? `BLE mesh • 32-hop route check${dtnStatus?.leCodedPhySupported ? ' • LE Coded PHY' : ''}`
-                  : 'BLE and available Wi-Fi links'}
+              <Text style={styles.radioBannerSub} numberOfLines={1}>
+                {livePeers.length === 1 ? '1 nearby' : `${livePeers.length} nearby`}
               </Text>
             </View>
           </View>
           <View style={[styles.radioBannerBadge, bleOnlyEnabled && { backgroundColor: '#1d4ed8', borderColor: '#1d4ed8' }]}>
             <Text style={[styles.radioBannerBadgeText, bleOnlyEnabled && { color: '#FFFFFF' }]}>
-              {showCheck ? 'Close' : 'Dial / test'}
+              {showCheck ? 'Close' : 'Test'}
             </Text>
           </View>
         </TouchableOpacity>
 
         {showCheck && (
           <View style={styles.dtnCard}>
-            <Text style={styles.dtnTitle}>BLE route check</Text>
-            <Text selectable style={styles.dtnMetaText}>This phone · {ownId || 'ID unavailable'}</Text>
-            <Text style={styles.dtnSubMetaText}>Use the updated app on every relay. This test sends no alert or location. Paths show node ID endings.</Text>
+            <Text style={styles.dtnTitle}>Connection Test</Text>
+            <Text selectable style={styles.dtnMetaText}>My ID · {ownId || '—'}</Text>
             <ScrollView horizontal showsHorizontalScrollIndicator={false}>
               {livePeers.map(peer => (
                 <TouchableOpacity key={peer.id} disabled={checking}
                   style={[styles.dtnToggleBtn, {marginRight: 6, flex: 0}]}
                   onPress={() => { setDestination(peer.nodeId || peer.id); setReceipt(''); }}>
-                  <Text style={styles.dtnToggleText}>{peer.name} · {peer.id.slice(-6)}</Text>
+                  <Text style={styles.dtnToggleText}>{peer.name}</Text>
                 </TouchableOpacity>
               ))}
             </ScrollView>
-            <TextInput accessibilityLabel="Destination node ID" placeholder="Enter destination node ID"
+            <TextInput accessibilityLabel="Device ID" placeholder="Device ID"
               autoCapitalize="none" autoCorrect={false} editable={!checking} value={destination}
               onChangeText={v => { setDestination(v); setReceipt(''); }}
               style={{ padding: 10, borderRadius: 8, backgroundColor: '#F1F5F9', color: '#0F172A' }} />
             <TouchableOpacity disabled={checking || !destination.trim()} onPress={runCheck}
               style={[styles.dtnToggleBtn, styles.dtnToggleBtnBlue, {flex: 0, opacity: destination.trim() ? 1 : 0.5}]}>
-              <Text style={[styles.dtnToggleText, {color: '#fff'}]}>{checking ? 'Waiting for reply…' : 'Check round trip'}</Text>
+              <Text style={[styles.dtnToggleText, {color: '#fff'}]}>{checking ? 'Testing…' : 'Ping'}</Text>
             </TouchableOpacity>
-            <View style={{flexDirection:'row',gap:20,paddingVertical:10}}>
+            <View style={{flexDirection:'row',gap:20,paddingVertical:6}}>
               {['Call','Message'].map(label=><TouchableOpacity key={label} disabled={checking} onPress={()=>{
                 const id=destination.trim();
-                if (!validNode(id,ownId)) return Alert.alert('Enter another phone’s node ID');
+                if (!validNode(id,ownId)) return Alert.alert('Enter another phone’s ID');
                 const peer={id,name:livePeers.find(p=>(p.nodeId||p.id)===id)?.name||id};
                 if (label==='Call') onInitiateCall?.({...peer,bleOnly:true});
                 else { setSelectedMessagePeer(peer); setShowMessageModal(true); }
-              }}><Text style={styles.dtnToggleText}>{label} this ID</Text></TouchableOpacity>)}
+              }}><Text style={styles.dtnToggleText}>{label}</Text></TouchableOpacity>)}
             </View>
-            <Text style={styles.dtnSubMetaText}>Dial by ID uses BLE and push to talk. Relays can read content.</Text>
             <RelayGuide me={ownId} peers={livePeers}/>
             {!!receipt && <Text selectable style={styles.dtnMetaText}>{receipt}</Text>}
             {attempts.length > 0 && (
-              <View style={{gap: 8}}>
+              <View style={{gap: 6}}>
                 <Text style={styles.dtnMetaText}>
-                  {times.length}/{attempts.length} replies{times.length > 0
-                    ? ' · p95 ' + times[Math.ceil(times.length * 0.95) - 1] + ' ms' : ''}
+                  {times.length}/{attempts.length} ok{times.length > 0
+                    ? ' · ' + times[Math.ceil(times.length * 0.95) - 1] + ' ms' : ''}
                 </Text>
-                <Text style={styles.dtnSubMetaText}>This destination · last 200 checks across all phones in this session. Share before leaving.</Text>
                 <View style={{flexDirection: 'row', gap: 16}}>
-                  <TouchableOpacity onPress={shareChecks}><Text style={styles.dtnToggleText}>Share results</Text></TouchableOpacity>
+                  <TouchableOpacity onPress={shareChecks}><Text style={styles.dtnToggleText}>Share</Text></TouchableOpacity>
                   <TouchableOpacity disabled={checking} onPress={() => {
                     setChecks(old => old.filter(c => c.target !== destination.trim()));
                     setReceipt('');
-                  }}><Text style={styles.dtnToggleText}>New run</Text></TouchableOpacity>
+                  }}><Text style={styles.dtnToggleText}>Reset</Text></TouchableOpacity>
                 </View>
               </View>
             )}
@@ -1074,7 +1069,7 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
               <View style={styles.dtnHeaderRow}>
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7, flex: 1 }}>
                   <Database size={14} color={isActive ? '#DC2626' : '#0F766E'} />
-                  <Text style={styles.dtnTitle}>Offline Mesh Cache</Text>
+                  <Text style={styles.dtnTitle}>Saved Locations</Text>
                 </View>
                 <View style={[styles.dtnStatePill, { backgroundColor: pillBg, borderColor: pillBorder }]}>
                   <Text style={[styles.dtnStateText, { color: pillText }]}>{pillLabel}</Text>
@@ -1083,18 +1078,16 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
 
               {!!dtnStatus?.lastUploadError && (
                 <View style={{ backgroundColor: '#FEF3C7', borderColor: '#FCD34D', borderWidth: 1, borderRadius: 8, paddingHorizontal: 8, paddingVertical: 5 }}>
-                  <Text style={{ color: '#92400E', fontSize: 11, fontWeight: '700' }} numberOfLines={2}>
+                  <Text style={{ color: '#92400E', fontSize: 11, fontWeight: '700' }} numberOfLines={1}>
                     {dtnStatus.lastUploadError.includes('HTTP 503')
-                      ? 'Portal busy (HTTP 503) — saved safely, retrying automatically'
-                      : dtnStatus.lastUploadError}
+                      ? 'Retrying sync…'
+                      : 'Sync waiting'}
                   </Text>
                 </View>
               )}
-              {dtnStatus?.diskSaved&&dtnStatus.pendingCount>0&&<Text style={styles.dtnSubMetaText}>Stored on this phone. A relay report still needs a portal receipt.</Text>}
               <View style={styles.dtnSummaryRow}>
                 <Text style={styles.dtnMetaText}>
-                  {dtnStatus?.cachedCount ?? 0} cached · {dtnStatus?.pendingCount ?? 0} pending
-                  {totalLinks > 0 ? ` · ${totalLinks} ${totalLinks === 1 ? 'link' : 'links'}` : ''}
+                  {dtnStatus?.cachedCount ?? 0} saved · {dtnStatus?.pendingCount ?? 0} pending
                 </Text>
                 {Boolean(dtnStatus?.lastUploadAtMs && dtnStatus.lastUploadAtMs > 0) && (
                   <Text style={styles.dtnSubMetaText}>
@@ -1201,7 +1194,7 @@ export const MeshScreen: React.FC<MeshScreenProps> = ({
                             { color: ent.ack ? '#047857' : '#92400E' },
                           ]}
                         >
-                          {ent.ack ? 'Portal receipt' : ent.relayReported ? 'Relay reports sync' : 'Pending'}
+                          {ent.ack ? 'Synced' : ent.relayReported ? 'Relayed' : 'Pending'}
                         </Text>
                       </View>
                     </View>

@@ -87,30 +87,27 @@ export const SentinelsDashboardCard: React.FC<SentinelsDashboardCardProps> = ({
       {/* Header Row */}
       <View style={styles.headerRow}>
         <View style={styles.headerIcon}>
-          <ShieldCheck size={20} color="#059669" />
+          <ShieldCheck size={18} color="#059669" />
         </View>
         <View style={{ flex: 1 }}>
-          <Text style={styles.cardBadge}>
-            {cryptoReady ? 'ECDSA-P256 SIGNED' : 'HARDWARE SENSOR MESH'}
-          </Text>
-          <Text style={styles.cardTitle}>Autonomous Safety Shield</Text>
+          <Text style={styles.cardTitle}>Safety Monitor</Text>
         </View>
         <View style={styles.activePill}>
           <View style={styles.livePulseDot} />
-          <Text style={styles.activePillText}>ACTIVE</Text>
+          <Text style={styles.activePillText}>Active</Text>
         </View>
       </View>
 
-      {/* 4 Clean Protection Pillars */}
-      <View style={[styles.sentinelGrid, { marginTop: 10 }]}>
-        {/* 1. Gone-Silent Survival Ledger */}
+      {/* Clean, Minimal Protection Rows */}
+      <View style={[styles.sentinelGrid, { marginTop: 8 }]}>
+        {/* 1. Missing Nearby (Hero Feature) */}
         <View style={styles.sentinelItem}>
           <View style={[styles.itemIconWrap, { backgroundColor: clusterCount > 0 ? '#FEE2E2' : silentCount > 0 ? '#FEF3C7' : '#ECFDF5' }]}>
             <ShieldAlert size={16} color={clusterCount > 0 ? '#DC2626' : silentCount > 0 ? '#D97706' : '#059669'} />
           </View>
           <View style={{ flex: 1 }}>
             <View style={styles.itemHeader}>
-              <Text style={styles.itemName}>Gone-Silent Survival Ledger</Text>
+              <Text style={styles.itemName}>Missing Nearby</Text>
               <Text
                 style={[
                   styles.statusTag,
@@ -120,88 +117,69 @@ export const SentinelsDashboardCard: React.FC<SentinelsDashboardCardProps> = ({
                   },
                 ]}
               >
-                {clusterCount > 0 || quorumCount >= 2 ? 'CLUSTER ALERT' : silentCount > 0 ? `${silentCount} SILENT` : 'ARMED'}
+                {clusterCount > 0 || quorumCount >= 2 ? 'Alert' : silentCount > 0 ? `${silentCount} silent` : 'Clear'}
               </Text>
             </View>
             <Text style={styles.itemSub}>
-              Tracking: {trackingCount} · Silent: {silentCount}
-              {silentLedgerStatus?.shockCorroborated ? ' · Shock +1' : ''}
-              {silentLedgerStatus?.selfIsolated ? ' · Self-Isolated' : ''}
+              {trackingCount} tracking · {silentCount} missing
             </Text>
           </View>
         </View>
 
-        {/* 2. Landslide Early Warning */}
+        {/* 2. Ground Motion */}
         <View style={styles.sentinelItem}>
           <View style={[styles.itemIconWrap, { backgroundColor: '#FEF3C7' }]}>
             <Mountain size={16} color="#D97706" />
           </View>
           <View style={{ flex: 1 }}>
             <View style={styles.itemHeader}>
-              <Text style={styles.itemName}>Shared motion reports</Text>
+              <Text style={styles.itemName}>Ground Motion</Text>
               <Text style={[styles.statusTag, { color: landslideAlertActive ? '#DC2626' : '#D97706', borderColor: '#FDE68A' }]}>
-                {landslideAlertActive ? 'REVIEW' : '60 S WINDOW'}
+                {landslideAlertActive ? 'Alert' : 'Ready'}
               </Text>
             </View>
-            <Text style={styles.itemSub}>
-              Review sustained motion from one third of active phones within 60 s. Minimum two phones.
-            </Text>
           </View>
         </View>
 
-        {/* 3. Storm & Squall Guard */}
+        {/* 3. Pressure Drop */}
         <View style={styles.sentinelItem}>
           <View style={[styles.itemIconWrap, { backgroundColor: '#E0F2FE' }]}>
             <CloudLightning size={16} color="#0284C7" />
           </View>
           <View style={{ flex: 1 }}>
             <View style={styles.itemHeader}>
-              <Text style={styles.itemName}>Pressure change</Text>
+              <Text style={styles.itemName}>Storm Pressure</Text>
               <Text style={[styles.statusTag, { color: stormAlertActive ? '#DC2626' : '#0284C7', borderColor: '#BAE6FD' }]}>
-                {stormAlertActive ? 'PRESSURE DROP' : hardwareSensorStatus?.barometer ? 'MONITORING' : 'UNAVAILABLE'}
+                {stormAlertActive ? 'Drop' : hardwareSensorStatus?.barometer ? 'Active' : 'N/A'}
               </Text>
             </View>
-            <Text style={styles.itemSub}>
-              Pressure changes require a local barometer.
-            </Text>
           </View>
         </View>
 
-        {/* 4. Extended Life USAR Beacon */}
+        {/* 4. Low Power Beacon */}
         <View style={[styles.sentinelItem, isLowPowerBeaconActive && styles.sentinelItemActive]}>
           <View style={[styles.itemIconWrap, { backgroundColor: '#F3E8FF' }]}>
             <BatteryLow size={16} color="#7E22CE" />
           </View>
           <View style={{ flex: 1 }}>
             <View style={styles.itemHeader}>
-              <Text style={styles.itemName}>Low power beacon</Text>
+              <Text style={styles.itemName}>Battery Saver</Text>
               <Text style={[styles.statusTag, { color: '#7E22CE', borderColor: '#E9D5FF' }]}>
-                {isLowPowerBeaconActive ? 'BEACON ACTIVE' : 'STANDBY ≤15%'}
+                {isLowPowerBeaconActive ? 'On' : 'Auto'}
               </Text>
             </View>
-            <Text style={styles.itemSub}>
-              Battery life varies by phone, signal and load.
-            </Text>
           </View>
         </View>
       </View>
 
-      {/* Trust & Hardware Assurance Footer */}
-      <View style={styles.shieldAssuranceBar}>
-        <CheckCircle size={14} color="#059669" />
-        <Text style={styles.shieldAssuranceText}>
-          Phone motion may have many causes. Verify reports independently.
-        </Text>
-      </View>
-
-      {/* Discrete Diagnostics & Simulation Toggle */}
+      {/* Compact Settings Toggle */}
       <TouchableOpacity
         style={styles.diagnosticsToggle}
         onPress={() => setShowDiagnostics((prev) => !prev)}
         activeOpacity={0.7}
       >
         <Text style={styles.diagnosticsToggleText}>
-          {showDiagnostics ? 'Hide hardware readings' : 'Hardware readings and settings'}
+          {showDiagnostics ? 'Hide settings' : 'Settings'}
         </Text>
         {showDiagnostics ? (
           <ChevronUp size={14} color="#6B7280" />
@@ -210,47 +188,44 @@ export const SentinelsDashboardCard: React.FC<SentinelsDashboardCardProps> = ({
         )}
       </TouchableOpacity>
 
-      {/* Diagnostics Drawer (Hidden by default, clean when opened) */}
       {showDiagnostics && (
         <View style={styles.diagnosticsDrawer}>
-          <Text style={styles.diagnosticsTitle}>LIVE HARDWARE SENSOR STREAM</Text>
           <View style={styles.hwTelemetryRow}>
             <View style={styles.hwChip}>
-              <Text style={styles.hwChipLabel}>IMU VECTOR</Text>
+              <Text style={styles.hwChipLabel}>Motion</Text>
               <Text style={styles.hwChipValue}>
                 {localImu !== undefined
                   ? `${localImu.toFixed(2)}g`
                   : hardwareSensorStatus?.lastVectorMagnitudeG !== undefined
                   ? `${hardwareSensorStatus.lastVectorMagnitudeG.toFixed(2)}g`
-                  : 'Unavailable'}
+                  : '—'}
               </Text>
             </View>
             <View style={styles.hwChip}>
-              <Text style={styles.hwChipLabel}>GYROSCOPE</Text>
+              <Text style={styles.hwChipLabel}>Rotation</Text>
               <Text style={styles.hwChipValue}>
                 {localGyro !== undefined
-                  ? `${localGyro.toFixed(2)} rad/s`
+                  ? `${localGyro.toFixed(2)}`
                   : hardwareSensorStatus?.lastGyroOmega !== undefined
-                  ? `${hardwareSensorStatus.lastGyroOmega.toFixed(2)} rad/s`
-                  : 'Unavailable'}
+                  ? `${hardwareSensorStatus.lastGyroOmega.toFixed(2)}`
+                  : '—'}
               </Text>
             </View>
             <View style={styles.hwChip}>
-              <Text style={styles.hwChipLabel}>PRESSURE</Text>
+              <Text style={styles.hwChipLabel}>Pressure</Text>
               <Text style={styles.hwChipValue}>
                 {hardwareSensorStatus?.lastPressureHpa !== undefined
-                  ? `${hardwareSensorStatus.lastPressureHpa.toFixed(1)} hPa`
-                  : 'Unavailable'}
+                  ? `${hardwareSensorStatus.lastPressureHpa.toFixed(0)} hPa`
+                  : '—'}
               </Text>
             </View>
           </View>
 
-          <Text style={[styles.diagnosticsTitle, { marginTop: 12 }]}>DISASTER SCENARIO SIMULATION</Text>
-          <View style={styles.simulationGrid}>
+          <View style={[styles.simulationGrid, { marginTop: 10 }]}>
             <TouchableOpacity
               style={[
                 styles.simBtn,
-                { borderColor: '#10B981', width: '100%', marginTop: 2, backgroundColor: 'rgba(16, 185, 129, 0.04)' },
+                { borderColor: '#10B981', width: '100%', backgroundColor: 'rgba(16, 185, 129, 0.05)' },
               ]}
               onPress={async () => {
                 await requestIgnoreBatteryOptimizations();
@@ -258,9 +233,9 @@ export const SentinelsDashboardCard: React.FC<SentinelsDashboardCardProps> = ({
               }}
               activeOpacity={0.8}
             >
-              <ShieldCheck size={11} color="#059669" />
+              <ShieldCheck size={12} color="#059669" />
               <Text style={[styles.simBtnText, { color: '#059669' }]}>
-                WhatsApp-Grade 24/7 Shield (Disable Battery & Unused App Pause)
+                Allow Background Activity
               </Text>
             </TouchableOpacity>
           </View>

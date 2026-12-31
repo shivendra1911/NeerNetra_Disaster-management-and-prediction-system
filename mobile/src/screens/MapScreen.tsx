@@ -1,5 +1,5 @@
 import React, {useState, useEffect, useMemo, useRef} from 'react';
-import {View, Text, Pressable, ScrollView, Alert, StyleSheet} from 'react-native';
+import {View, Text, Pressable, Alert, StyleSheet} from 'react-native';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {WebView} from 'react-native-webview';
 import * as Location from 'expo-location';
@@ -26,8 +26,6 @@ interface MapScreenProps {
 }
 
 type MapLayerMode = 'topo' | 'street' | 'sat' | 'offline';
-
-// react-native-webview's platform prop intersection resolves to never in this Expo version.
 const MapView = WebView as React.ComponentType<any>;
 
 function buildMapHtml(tileRootUri: string, initialOffline: boolean) {
@@ -36,10 +34,17 @@ function buildMapHtml(tileRootUri: string, initialOffline: boolean) {
   return `<!DOCTYPE html><html><head>
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <style>${LEAFLET_CSS}
-html,body{height:100%;width:100%;margin:0;padding:0;overflow:hidden;background:#dce6ea;}
-#map{position:absolute;top:0;left:0;right:0;bottom:0;background:#dce6ea;}
-.leaflet-tooltip{font:600 11px sans-serif}
-.nn-grid-tile{box-sizing:border-box;border-right:1px solid rgba(15,23,42,0.08);border-bottom:1px solid rgba(15,23,42,0.08);background:#e6eef2;display:flex;align-items:center;justify-content:center;font:600 9px monospace;color:rgba(15,23,42,0.28);}
+html,body{height:100%;width:100%;margin:0;padding:0;overflow:hidden;background:#e2e8f0;}
+#map{position:absolute;top:0;left:0;right:0;bottom:0;background:#e2e8f0;}
+.leaflet-tooltip{font:700 11px -apple-system,sans-serif;border:none;border-radius:8px;box-shadow:0 2px 8px rgba(15,23,42,.18);padding:3px 7px;color:#0f172a;}
+.leaflet-control-zoom{border:none!important;box-shadow:0 4px 14px rgba(15,23,42,.18)!important;border-radius:12px!important;overflow:hidden;margin:0 12px 142px 0!important;}
+.leaflet-control-zoom a{width:34px!important;height:34px!important;line-height:34px!important;color:#0f172a!important;font-weight:700!important;}
+.leaflet-control-attribution{font-size:9px!important;background:rgba(255,255,255,.72)!important;border-radius:6px 0 0 0;padding:1px 5px!important;}
+.nn-grid-tile{box-sizing:border-box;border-right:1px solid rgba(15,23,42,0.06);border-bottom:1px solid rgba(15,23,42,0.06);background:#edf2f7;}
+@keyframes nnPulse{0%{transform:scale(0.8);opacity:.65}70%{transform:scale(2.1);opacity:0}100%{opacity:0}}
+.nn-me-wrap{position:relative;width:18px;height:18px;}
+.nn-me-pulse{position:absolute;inset:0;border-radius:999px;background:#2563eb;animation:nnPulse 2.2s infinite ease-out;}
+.nn-me-dot{position:absolute;inset:2px;border-radius:999px;background:#2563eb;border:2.5px solid #fff;box-shadow:0 2px 6px rgba(37,99,235,.45);}
 </style></head><body><div id="map"></div>
 <script>${LEAFLET_JS}</script>
 <script>
@@ -48,12 +53,13 @@ const TILE_ROOT = ${safeRoot};
 let mode = ${startMode};
 let centered = false;
 let missingLocalWarned = false;
+window.onerror = msg => send({err: String(msg)});
 
-window.onerror = function(msg) { send({err: String(msg)}); };
-
-const map = L.map('map', {preferCanvas: true, zoomControl: true, maxZoom: 18, minZoom: 3}).setView([22.5, 78.9], 5);
+const map = L.map('map', {preferCanvas: true, zoomControl: false, maxZoom: 18, minZoom: 3}).setView([22.5, 78.9], 5);
+L.control.zoom({position: 'bottomright'}).addTo(map);
 map.attributionControl.setPrefix(false);
-map.attributionControl.addAttribution('© Esri / © OpenStreetMap');
+map.attributionControl.setPosition('topright');
+map.attributionControl.addAttribution('© Esri · OSM');
 
 const ONLINE_URLS = {
   topo: (z,x,y) => 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/' + z + '/' + y + '/' + x,
@@ -96,13 +102,11 @@ function makeSmartLayer() {
           }
           tile.style.display = 'none';
           wrap.className = 'nn-grid-tile';
-          wrap.textContent = mode === 'offline' ? 'No cached tile' : '';
           done(null, wrap);
           return;
         }
         tile.src = chain[idx++];
       };
-
       tile.onload = () => done(null, wrap);
       tile.onerror = tryNext;
       tryNext();
@@ -128,34 +132,38 @@ const xy = p => [p.lat, p.lng];
 function dot(p, color, label, click, permanent=false) {
   const el = document.createElement('span');
   el.textContent = label;
-  const q = L.circleMarker(xy(p), {radius: 7, color: '#fff', weight: 2, fillColor: color, fillOpacity: 1, bubblingMouseEvents: false})
-    .bindTooltip(el, {permanent, direction: 'top'}).addTo(markers);
+  const q = L.circleMarker(xy(p), {radius: 7, color: '#fff', weight: 2.5, fillColor: color, fillOpacity: 1, bubblingMouseEvents: false})
+    .bindTooltip(el, {permanent, direction: 'top', offset: [0, -6]}).addTo(markers);
   if (click) q.on('click', () => send({tap: {lat: p.lat, lng: p.lng}}));
 }
 
 function receive(event) {
   let d;
   try { d = JSON.parse(event.data); } catch(e) { return; }
-  if (d.layer && d.layer !== mode) { setLayer(d.layer); }
-  if (d.reloadTiles) { setLayer(mode); }
+  if (d.layer && d.layer !== mode) setLayer(d.layer);
+  if (d.reloadTiles) setLayer(mode);
   if (d.focus) { map.setView(xy(d.focus), 15); centered = true; return; }
   if (d.roads) {
     roads.clearLayers();
-    L.polyline(d.roads, {weight: 3.5, color: '#0f766e', opacity: 0.85, interactive: false}).addTo(roads);
+    L.polyline(d.roads, {weight: 2.5, color: '#0f766e', opacity: 0.5, interactive: false}).addTo(roads);
     return;
   }
   if ('pins' in d || 'me' in d || 'line' in d) {
     markers.clearLayers();
     if (d.me && !centered) { map.setView(xy(d.me), 15); centered = true; }
-    (d.blocks || []).forEach(p => L.circle(xy(p), {color: '#c53041', weight: 2, radius: 50, interactive: false}).addTo(markers));
-    if ((d.line || []).length) L.polyline(d.line.map(xy), {color: '#0068cc', weight: 6, interactive: false}).addTo(markers);
-    if (d.me) {
-      if (d.me.acc) L.circle(xy(d.me), {radius: d.me.acc, color: '#246cb5', weight: 1, fillOpacity: 0.08, interactive: false}).addTo(markers);
-      dot(d.me, '#1256b5', 'You', false, true);
+    (d.blocks || []).forEach(p => L.circle(xy(p), {color: '#e11d48', fillColor: '#e11d48', fillOpacity: 0.16, weight: 2, dashArray: '5,5', radius: 50, interactive: false}).addTo(markers));
+    if ((d.line || []).length) {
+      L.polyline(d.line.map(xy), {color: '#fff', weight: 8, opacity: 0.9, interactive: false}).addTo(markers);
+      L.polyline(d.line.map(xy), {color: '#0284c7', weight: 5, interactive: false}).addTo(markers);
     }
-    (d.assembly || []).forEach(p => dot(p, '#976719', 'Assembly (OSM)', true, false));
-    (d.pins || []).forEach(p => dot(p, p.sos ? '#ba1438' : '#008275', (p.sos ? 'SOS · ' : '') + (p.name || p.id).slice(0, 24), true, true));
-    if (d.dest) dot(d.dest, '#5c28ac', 'Goal', false, true);
+    if (d.me) {
+      if (d.me.acc) L.circle(xy(d.me), {radius: d.me.acc, color: '#2563eb', weight: 1, fillOpacity: 0.08, interactive: false}).addTo(markers);
+      const icon = L.divIcon({className: '', html: '<div class="nn-me-wrap"><div class="nn-me-pulse"></div><div class="nn-me-dot"></div></div>', iconSize: [18, 18], iconAnchor: [9, 9]});
+      L.marker(xy(d.me), {icon, interactive: false}).addTo(markers);
+    }
+    (d.assembly || []).forEach(p => dot(p, '#d97706', 'Assembly', true, false));
+    (d.pins || []).forEach(p => dot(p, p.sos ? '#dc2626' : '#0f766e', (p.sos ? 'SOS · ' : '') + (p.name || p.id).slice(0, 18), true, true));
+    if (d.dest) dot(d.dest, '#7c3aed', 'Goal', false, true);
   }
 }
 
@@ -168,14 +176,6 @@ setTimeout(() => { map.invalidateSize(); send({ready: true}); }, 80);
 
 type Fix = Point & {at: number; acc?: number | null};
 
-function Button({title, press, active = false}: {title: string; press: () => void; active?: boolean}) {
-  return (
-    <Pressable onPress={press} style={[s.btn, active && {backgroundColor: '#0f4c5c'}]}>
-      <Text style={{color: active ? '#fff' : '#0f4c5c', fontWeight: '700', fontSize: 12}}>{title}</Text>
-    </Pressable>
-  );
-}
-
 export const MapScreen: React.FC<MapScreenProps> = ({
   lastLocation,
   peers,
@@ -186,7 +186,6 @@ export const MapScreen: React.FC<MapScreenProps> = ({
 }) => {
   const insets = useSafeAreaInsets();
   const web = useRef<WebView>(null);
-  // Only start in Offline mode when truly without internet (BLE_MESH can run alongside Wi-Fi/4G!)
   const initialOfflineRef = useRef(networkMode === 'OFFLINE_QUEUED');
   const [layer, setLayer] = useState<MapLayerMode>(initialOfflineRef.current ? 'offline' : 'topo');
   const [ready, setReady] = useState(false);
@@ -195,7 +194,6 @@ export const MapScreen: React.FC<MapScreenProps> = ({
   const [net, setNet] = useState<Network | null>(null);
   const [tileMeta, setTileMeta] = useState<OfflineTileMeta | null>(null);
   const [missingOfflineTiles, setMissingOfflineTiles] = useState(false);
-  const [webError, setWebError] = useState('');
   const [dest, setDest] = useState<Point | null>(targetHavenCoords || null);
   const [blocks, setBlocks] = useState<Point[]>([]);
   const [block, setBlock] = useState(false);
@@ -288,188 +286,143 @@ export const MapScreen: React.FC<MapScreenProps> = ({
 
   const downloadPack = () => {
     if (!me || busyLabel) {
-      if (!me) Alert.alert('GPS Needed', 'Wait for a live GPS fix before saving your offline map.');
+      if (!me) Alert.alert('Waiting for GPS', 'Try again once your location loads.');
       return;
     }
-    Alert.alert(
-      'Save offline map here?',
-      'Downloads real terrain tiles (~1–1.5 MB, z12–z15) plus walking streets (~1.4 km) around your current GPS for offline use.',
-      [
-        {text: 'Cancel'},
-        {
-          text: 'Save Map',
-          onPress: async () => {
-            setBusyLabel('Saving tiles...');
-            try {
-              const tileRes = await saveOfflineTiles(me, (d, t) => setBusyLabel(`Tiles ${d}/${t}`));
-              if (tileRes.meta) setTileMeta(tileRes.meta);
-              setBusyLabel('Saving streets...');
-              let streetMsg = '';
-              try {
-                const n = await saveNetwork(me);
-                setNet(n);
-                streetMsg = ` + ${n.edges.length} walking links`;
-              } catch {
-                streetMsg = ' (streets unavailable — Overpass busy)';
-              }
-              setMissingOfflineTiles(false);
-              if (ready) post({reloadTiles: true});
-              Alert.alert(
-                'Offline Map Saved',
-                `Saved ${tileRes.saved} terrain tiles${streetMsg}. Ready for Airplane Mode.`
-              );
-            } catch (e) {
-              Alert.alert('Download Failed', String(e) + '. Check internet and retry.');
-            } finally {
-              setBusyLabel('');
-            }
-          },
-        },
-      ]
-    );
+    setBusyLabel('Saving…');
+    (async () => {
+      try {
+        const tileRes = await saveOfflineTiles(me, (d, t) => setBusyLabel(`${d}/${t}`));
+        if (tileRes.meta) setTileMeta(tileRes.meta);
+        try {
+          const n = await saveNetwork(me);
+          setNet(n);
+        } catch {}
+        setMissingOfflineTiles(false);
+        if (ready) post({reloadTiles: true});
+        Alert.alert('Saved', `${tileRes.saved} map tiles ready offline.`);
+      } catch {
+        Alert.alert('Download failed', 'Check internet and try again.');
+      } finally {
+        setBusyLabel('');
+      }
+    })();
   };
 
-  const share = () => {
-    if (!me || !precise) return Alert.alert('Wait for GPS accuracy of 50 m or better');
-    Alert.alert(
-      'Share this position once?',
-      'Nearby phones and relays can read your coordinates and ID. Pins expire on this map after five minutes.',
-      [
-        {text: 'Cancel'},
-        {
-          text: 'Share',
-          onPress: async () => {
-            if (Date.now() - me.at > 90000) return Alert.alert('Fix expired');
-            try {
-              const n = await shareMapPin(me.lat, me.lng);
-              Alert.alert(n ? 'Pin submitted · delivery unconfirmed' : 'No BLE links available');
-            } catch {
-              Alert.alert('Mesh unavailable');
-            }
-          },
-        },
-      ]
-    );
+  const share = async () => {
+    if (!me || !precise) return Alert.alert('GPS improving', 'Wait a moment for better accuracy.');
+    try {
+      const n = await shareMapPin(me.lat, me.lng);
+      Alert.alert(n ? 'Shared' : 'No nearby phones');
+    } catch {
+      Alert.alert('Unavailable');
+    }
   };
 
-  const others = peers.filter((p) => !pins.some((q) => q.id === (p.nodeId || p.id)));
+  const summary = route?.line?.length
+    ? route.message.split('.')[0]
+    : block
+    ? 'Tap map to block'
+    : `${tileMeta ? `${tileMeta.count} tiles` : 'Online'} · ${pins.length} pins · ${peers.length} nearby`;
 
   return (
     <View style={s.root}>
-      <View style={s.row}>
-        {onBack && <Button title="Back" press={onBack} />}
-        <View style={{flex: 1}}>
-          <Text style={s.title}>Terrain & Offline Map</Text>
-          <Text style={s.note}>
-            {me
-              ? `GPS ±${me.acc ? Math.round(me.acc) : '?'} m · ${Math.max(0, Math.round((now - me.at) / 1000))}s ago`
-              : 'Waiting for GPS fix'}
-          </Text>
-        </View>
-        <Button title="Share pin" press={share} />
-      </View>
-
-      {/* Layer Switcher Bar */}
-      <View style={s.layerBar}>
-        {(['topo', 'street', 'sat', 'offline'] as MapLayerMode[]).map((m) => (
-          <Pressable
-            key={m}
-            onPress={() => setLayer(m)}
-            style={[s.layerPill, layer === m && s.layerPillActive]}
-          >
-            <Text style={[s.layerText, layer === m && s.layerTextActive]}>
-              {m === 'topo' ? 'Terrain' : m === 'street' ? 'Street' : m === 'sat' ? 'Satellite' : 'Offline'}
-            </Text>
-          </Pressable>
-        ))}
-      </View>
-
-      {layer === 'offline' && missingOfflineTiles && (
-        <View style={s.warnBar}>
-          <Text style={s.warnText}>
-            No offline tiles cached for this spot yet. Go online briefly and tap "Save Map".
-          </Text>
-        </View>
-      )}
-      {Boolean(webError) && (
-        <View style={s.warnBar}>
-          <Text style={s.warnText}>Map error: {webError}</Text>
-        </View>
-      )}
-
-      <View style={{flex: 1, minHeight: 280}}>
-        <MapView
-          ref={web}
-          style={{flex: 1}}
-          source={source}
-          originWhitelist={['*']}
-          javaScriptEnabled
-          domStorageEnabled
-          mixedContentMode="compatibility"
-          allowFileAccess
-          allowFileAccessFromFileURLs
-          allowUniversalAccessFromFileURLs={false}
-          onShouldStartLoadWithRequest={(r: {url: string}) =>
-            r.url.startsWith('file:///android_asset/') || r.url === 'about:blank'
-          }
-          onError={(e: any) => setWebError(String(e?.nativeEvent?.description || 'WebView load failed'))}
-          onLoadStart={() => setReady(false)}
-          onMessage={(ev: {nativeEvent: {data: string}}) => {
-            try {
-              const p = JSON.parse(ev.nativeEvent.data);
-              if (p.ready) setReady(true);
-              if (p.missingOffline) setMissingOfflineTiles(true);
-              if (p.err) setWebError(String(p.err));
-              if (valid(p.tap)) {
-                if (block) {
-                  setBlocks((old) => [...old, p.tap]);
-                  setBlock(false);
-                } else {
-                  setDest(p.tap);
-                }
+      {/* Full-bleed Map */}
+      <MapView
+        ref={web}
+        style={StyleSheet.absoluteFill}
+        source={source}
+        originWhitelist={['*']}
+        javaScriptEnabled
+        domStorageEnabled
+        mixedContentMode="compatibility"
+        allowFileAccess
+        allowFileAccessFromFileURLs
+        allowUniversalAccessFromFileURLs={false}
+        onShouldStartLoadWithRequest={(r: {url: string}) =>
+          r.url.startsWith('file:///android_asset/') || r.url === 'about:blank'
+        }
+        onLoadStart={() => setReady(false)}
+        onMessage={(ev: {nativeEvent: {data: string}}) => {
+          try {
+            const p = JSON.parse(ev.nativeEvent.data);
+            if (p.ready) setReady(true);
+            if (p.missingOffline) setMissingOfflineTiles(true);
+            if (valid(p.tap)) {
+              if (block) {
+                setBlocks((old) => [...old, p.tap]);
+                setBlock(false);
+              } else {
+                setDest(p.tap);
               }
-            } catch {}
-          }}
-        />
+            }
+          } catch {}
+        }}
+      />
+
+      {/* Floating Top Layer Switcher + Status */}
+      <View style={s.topFloat}>
+        <View style={s.layerPillRow}>
+          {(['topo', 'street', 'sat', 'offline'] as MapLayerMode[]).map((m) => (
+            <Pressable
+              key={m}
+              onPress={() => setLayer(m)}
+              style={[s.layerPill, layer === m && s.layerPillActive]}
+            >
+              <Text style={[s.layerText, layer === m && s.layerTextActive]}>
+                {m === 'topo' ? 'Terrain' : m === 'street' ? 'Street' : m === 'sat' ? 'Satellite' : 'Offline'}
+              </Text>
+            </Pressable>
+          ))}
+        </View>
+        {layer === 'offline' && missingOfflineTiles && (
+          <View style={s.warnChip}>
+            <Text style={s.warnText}>Not saved here yet</Text>
+          </View>
+        )}
+        {isRedZone && (
+          <View style={[s.warnChip, {backgroundColor: '#fef2f2', borderColor: '#fca5a5'}]}>
+            <Text style={[s.warnText, {color: '#b91c1c'}]}>Risk zone</Text>
+          </View>
+        )}
       </View>
 
-      <View
-        style={{
-          padding: 12,
-          paddingBottom: Math.max(insets.bottom, 16) + 8,
-          gap: 6,
-          backgroundColor: '#fff',
-          borderTopWidth: 1,
-          borderColor: '#e2e8f0',
-        }}
-      >
-        <Text style={s.title}>
-          {block
-            ? 'Tap centre of blocked area'
-            : route?.message ||
-              (net
-                ? 'Tap a street or pin for a walking route'
-                : tileMeta
-                ? 'Terrain cached offline — tap Update Map for streets'
-                : 'Tap "Save Map" online once to cache terrain + streets')}
-        </Text>
-        {isRedZone && (
-          <Text style={[s.note, {color: '#b91c1c', fontWeight: '700'}]}>
-            Hazard zone active — verify official instructions.
-          </Text>
+      {/* Clean Floating Bottom Action Card */}
+      <View style={[s.bottomCard, {marginBottom: Math.max(insets.bottom, 12)}]}>
+        <View style={s.statusRow}>
+          <Text style={s.statusTitle} numberOfLines={1}>{summary}</Text>
+          <Text style={s.gpsBadge}>{me?.acc ? `±${Math.round(me.acc)}m` : 'GPS…'}</Text>
+        </View>
+
+        <View style={s.btnRow}>
+          <Pressable onPress={downloadPack} style={[s.actionBtn, s.primaryBtn]}>
+            <Text style={s.primaryText}>{busyLabel || (tileMeta ? 'Update Map' : 'Save Map')}</Text>
+          </Pressable>
+          <Pressable onPress={() => me && post({focus: me})} style={s.actionBtn}>
+            <Text style={s.actionText}>Locate</Text>
+          </Pressable>
+          <Pressable onPress={share} style={s.actionBtn}>
+            <Text style={s.actionText}>Share</Text>
+          </Pressable>
+          <Pressable onPress={() => setBlock(!block)} style={[s.actionBtn, block && s.dangerBtn]}>
+            <Text style={[s.actionText, block && {color: '#fff'}]}>{block ? 'Cancel' : 'Block'}</Text>
+          </Pressable>
+        </View>
+
+        {(blocks.length > 0 || dest) && (
+          <View style={s.subRow}>
+            {blocks.length > 0 && (
+              <Pressable onPress={() => setBlocks((old) => old.slice(0, -1))}>
+                <Text style={s.subLink}>Undo block</Text>
+              </Pressable>
+            )}
+            {dest && (
+              <Pressable onPress={() => setDest(null)}>
+                <Text style={s.subLink}>Clear route</Text>
+              </Pressable>
+            )}
+          </View>
         )}
-        <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-          {me && <Button title="Locate" press={() => post({focus: me})} />}
-          <Button active title={busyLabel || (tileMeta ? 'Update Map' : 'Save Map')} press={downloadPack} />
-          <Button active={block} title={block ? 'Cancel block' : 'Block 50 m'} press={() => setBlock(!block)} />
-          {blocks.length > 0 && <Button title="Undo block" press={() => setBlocks((old) => old.slice(0, -1))} />}
-          {dest && <Button title="Clear goal" press={() => setDest(null)} />}
-        </ScrollView>
-        <Text style={s.note}>
-          {tileMeta ? `${tileMeta.count} offline tiles cached` : 'No downloaded tiles yet'} ·{' '}
-          {net ? `${net.edges.length} walking links` : 'No streets cached'} · {pins.length} pins ·{' '}
-          {others.length} peers
-        </Text>
       </View>
     </View>
   );
@@ -478,40 +431,64 @@ export const MapScreen: React.FC<MapScreenProps> = ({
 export default MapScreen;
 
 const s = StyleSheet.create({
-  root: {flex: 1, backgroundColor: '#fff'},
-  row: {flexDirection: 'row', alignItems: 'center', padding: 10, gap: 8},
-  title: {color: '#0d3148', fontWeight: '800', fontSize: 14},
-  note: {color: '#41576b', lineHeight: 16, fontSize: 11.5},
-  btn: {
-    paddingVertical: 8,
-    paddingHorizontal: 11,
-    borderRadius: 9,
-    marginRight: 6,
-    backgroundColor: '#e7f2f5',
-  },
-  layerBar: {
+  root: {flex: 1, backgroundColor: '#e2e8f0'},
+  topFloat: {position: 'absolute', top: 10, left: 10, right: 10, alignItems: 'center', gap: 6},
+  layerPillRow: {
     flexDirection: 'row',
-    gap: 6,
-    paddingHorizontal: 10,
-    paddingBottom: 8,
-    backgroundColor: '#fff',
-  },
-  layerPill: {
-    paddingVertical: 5,
-    paddingHorizontal: 11,
+    backgroundColor: 'rgba(255,255,255,0.94)',
+    padding: 4,
     borderRadius: 999,
-    backgroundColor: '#f1f5f9',
+    gap: 2,
+    shadowColor: '#0f172a',
+    shadowOpacity: 0.14,
+    shadowRadius: 10,
+    shadowOffset: {width: 0, height: 3},
+    elevation: 4,
   },
-  layerPillActive: {backgroundColor: '#0f4c5c'},
-  layerText: {fontSize: 11.5, fontWeight: '700', color: '#475569'},
+  layerPill: {paddingVertical: 6, paddingHorizontal: 13, borderRadius: 999},
+  layerPillActive: {backgroundColor: '#0f172a'},
+  layerText: {fontSize: 12, fontWeight: '700', color: '#475569'},
   layerTextActive: {color: '#fff'},
-  warnBar: {
-    paddingHorizontal: 10,
-    paddingVertical: 6,
+  warnChip: {
     backgroundColor: '#fef3c7',
-    borderTopWidth: 1,
-    borderBottomWidth: 1,
+    borderWidth: 1,
     borderColor: '#fcd34d',
+    paddingHorizontal: 12,
+    paddingVertical: 4,
+    borderRadius: 999,
   },
-  warnText: {fontSize: 11.5, fontWeight: '600', color: '#92400e'},
+  warnText: {fontSize: 11, fontWeight: '700', color: '#92400e'},
+  bottomCard: {
+    position: 'absolute',
+    left: 10,
+    right: 10,
+    bottom: 0,
+    backgroundColor: 'rgba(255,255,255,0.96)',
+    borderRadius: 18,
+    padding: 12,
+    gap: 9,
+    shadowColor: '#0f172a',
+    shadowOpacity: 0.16,
+    shadowRadius: 14,
+    shadowOffset: {width: 0, height: 4},
+    elevation: 6,
+  },
+  statusRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8},
+  statusTitle: {fontSize: 13.5, fontWeight: '800', color: '#0f172a', flex: 1},
+  gpsBadge: {fontSize: 11, fontWeight: '700', color: '#0f766e', backgroundColor: '#ccfbf1', paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999},
+  btnRow: {flexDirection: 'row', gap: 6},
+  actionBtn: {
+    flex: 1,
+    paddingVertical: 10,
+    borderRadius: 11,
+    backgroundColor: '#f1f5f9',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  primaryBtn: {flex: 1.35, backgroundColor: '#0f172a'},
+  dangerBtn: {backgroundColor: '#dc2626'},
+  actionText: {fontSize: 12, fontWeight: '700', color: '#0f172a'},
+  primaryText: {fontSize: 12, fontWeight: '700', color: '#fff'},
+  subRow: {flexDirection: 'row', gap: 16, paddingHorizontal: 2},
+  subLink: {fontSize: 12, fontWeight: '700', color: '#0f766e'},
 });

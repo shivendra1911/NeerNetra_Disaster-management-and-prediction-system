@@ -45,19 +45,19 @@ export const TopPillNav: React.FC<TopPillNavProps> = ({
 
   const userInitial = userName && userName.trim().length > 0 ? userName.trim().charAt(0).toUpperCase() : 'C';
 
-  // Dynamic header title & subtitle depending on active tab
+  // Clean, human header title & subtitle (no hardcoded regions or jargon)
   let screenTitle = 'NeerNetra';
-  let screenSubtitle = userName && !userName.startsWith('Citizen [') ? `Profile: ${userName}` : (phoneModel ? `${phoneModel}: Bharthia, UP` : 'Sector: Bharthia, UP');
+  let screenSubtitle = userName && !userName.startsWith('Citizen [') ? userName : (phoneModel || 'Ready');
 
   if (activeTab === 'map') {
-    screenTitle = 'Offline GIS Map';
-    screenSubtitle = 'Yamuna Basin • Mathura Sector';
+    screenTitle = 'Map';
+    screenSubtitle = 'Terrain & routes';
   } else if (activeTab === 'mesh') {
-    screenTitle = 'Decentralized Mesh';
-    screenSubtitle = 'Off-Grid Walkie & Peer Relay';
+    screenTitle = 'Mesh';
+    screenSubtitle = 'Nearby devices';
   } else if (activeTab === 'directives') {
-    screenTitle = 'Directives & Alerts';
-    screenSubtitle = 'NDRF & Civil Defense Orders';
+    screenTitle = 'Alerts';
+    screenSubtitle = 'Safety updates';
   }
 
   return (

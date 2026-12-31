@@ -193,7 +193,7 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
               </View>
               <View style={styles.bentoBottom}>
                 <Text style={styles.bentoTitle}>Maps</Text>
-                <Text style={styles.bentoSub}>Walking routes & shared pins</Text>
+                <Text style={styles.bentoSub}>Routes & pins</Text>
               </View>
             </TouchableOpacity>
 
@@ -211,14 +211,14 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
               </View>
               <View style={styles.bentoBottom}>
                 <Text style={styles.bentoTitle}>Mesh</Text>
-                <Text style={styles.bentoSub}>Off-Grid Walkie & Relay</Text>
+                <Text style={styles.bentoSub}>Calls & chat</Text>
               </View>
             </TouchableOpacity>
           </View>
 
           {/* Row 2 */}
           <View style={styles.bentoRow}>
-            {/* Card 3: Directives (Warm Sand Pastel) */}
+            {/* Card 3: Alerts (Warm Sand Pastel) */}
             <TouchableOpacity
               style={[styles.bentoCard, styles.bentoSand]}
               onPress={() => onNavigate?.('directives')}
@@ -231,8 +231,8 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
                 </View>
               </View>
               <View style={styles.bentoBottom}>
-                <Text style={styles.bentoTitle}>Directives</Text>
-                <Text style={styles.bentoSub}>NDRF & Civil Alerts</Text>
+                <Text style={styles.bentoTitle}>Alerts</Text>
+                <Text style={styles.bentoSub}>Safety updates</Text>
               </View>
             </TouchableOpacity>
 
@@ -254,7 +254,7 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
               </View>
               <View style={styles.bentoBottom}>
                 <Text style={styles.bentoTitle}>SOS</Text>
-                <Text style={styles.bentoSub}>Disaster Rescue & Triage</Text>
+                <Text style={styles.bentoSub}>Get help now</Text>
               </View>
             </TouchableOpacity>
           </View>
@@ -291,13 +291,10 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
             <View style={styles.verifiedOutputCard}>
               <View style={styles.verifiedBadgeRow}>
                 <CheckCircle2 size={18} color="#059669" strokeWidth={2.5} />
-                <Text style={styles.verifiedOutputTitle}>SELF-REPORTED SAFE</Text>
+                <Text style={styles.verifiedOutputTitle}>Safe</Text>
               </View>
-              <Text style={styles.verifiedOutputSubtitle}>
-                This describes your last check-in. Area conditions may change.
-              </Text>
               <Text style={styles.verifiedOutputMeta}>
-                ✔ Confirmed at {verifiedTimestamp || 'Just now'}
+                {verifiedTimestamp || 'Just now'}
               </Text>
             </View>
           )}
@@ -333,32 +330,24 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
           </View>
 
           </> : <Text style={styles.scoreSubtitle}>Flood risk unavailable</Text>}
-          {/* 4-Quadrant Metric Layout (Live Physical Hardware Stream) */}
+          {/* 4-Quadrant Metric Layout */}
           <View style={styles.metricsQuadrant}>
             <View style={styles.quadrantRow}>
               <View style={styles.quadrantCell}>
                 <Text style={styles.quadrantVal}>
                   {hardwareSensorStatus?.lastVectorMagnitudeG !== undefined
                     ? `${hardwareSensorStatus.lastVectorMagnitudeG.toFixed(2)}g`
-                    : 'Unavailable'}
+                    : '—'}
                 </Text>
-                <Text style={styles.quadrantLabel}>
-                  {hardwareSensorStatus?.accelerometerName
-                    ? hardwareSensorStatus.accelerometerName.split(' ')[0]
-                    : 'Unavailable'}
-                </Text>
+                <Text style={styles.quadrantLabel}>Motion</Text>
               </View>
               <View style={[styles.quadrantCell, styles.quadrantRight]}>
                 <Text style={styles.quadrantVal}>
                   {hardwareSensorStatus?.lastGyroOmega !== undefined
                     ? `${hardwareSensorStatus.lastGyroOmega.toFixed(2)} rad/s`
-                    : 'Unavailable'}
+                    : '—'}
                 </Text>
-                <Text style={styles.quadrantLabel}>
-                  {hardwareSensorStatus?.gyroscopeName
-                    ? hardwareSensorStatus.gyroscopeName.split(' ')[0]
-                    : 'Unavailable'}
-                </Text>
+                <Text style={styles.quadrantLabel}>Rotation</Text>
               </View>
             </View>
 
@@ -366,16 +355,16 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
               <View style={styles.quadrantCell}>
                 <Text style={styles.quadrantVal}>
                   {hardwareSensorStatus?.lastPressureHpa !== undefined
-                    ? `${hardwareSensorStatus.lastPressureHpa.toFixed(1)} hPa`
-                    : 'Unavailable'}
+                    ? `${hardwareSensorStatus.lastPressureHpa.toFixed(0)} hPa`
+                    : '—'}
                 </Text>
-                <Text style={styles.quadrantLabel}>
-                  {hardwareSensorStatus?.barometer ? 'SoC Barometer' : 'Unavailable'}
-                </Text>
+                <Text style={styles.quadrantLabel}>Pressure</Text>
               </View>
               <View style={[styles.quadrantCell, styles.quadrantRight]}>
-                <Text style={styles.quadrantVal}>{hardwareSensorStatus?.isBackgroundMonitoringActive ? "Active" : "Unknown"}</Text>
-                <Text style={styles.quadrantLabel}>Native Mesh Daemon</Text>
+                <Text style={styles.quadrantVal}>
+                  {hardwareSensorStatus?.isBackgroundMonitoringActive ? 'On' : 'Off'}
+                </Text>
+                <Text style={styles.quadrantLabel}>Background</Text>
               </View>
             </View>
           </View>
@@ -405,8 +394,8 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
               <Utensils size={18} color="#0891b2" />
             </View>
             <View>
-              <Text style={styles.foodWaterTitle}>Request Food & Water Relief</Text>
-              <Text style={styles.foodWaterSub}>Supply drop & ration support beacon</Text>
+              <Text style={styles.foodWaterTitle}>Food & Water</Text>
+              <Text style={styles.foodWaterSub}>Request supplies</Text>
             </View>
           </View>
           <View style={styles.bentoArrow}>
@@ -415,11 +404,10 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
         </TouchableOpacity>
 
         <View style={styles.havenCard}>
-          <Text style={styles.havenTitle}>Walking map and shared positions</Text>
-          <Text style={styles.havenSub}>Save streets while online. Check current closures and shelter instructions with local authorities.</Text>
+          <Text style={styles.havenTitle}>Offline Map</Text>
           <TouchableOpacity style={styles.havenRedirectBtn} onPress={() => onNavigate?.('map')}>
             <Navigation size={15} color="#fff" />
-            <Text style={styles.havenRedirectText}>Open walking map</Text>
+            <Text style={styles.havenRedirectText}>Open Map</Text>
           </TouchableOpacity>
         </View>
 
@@ -445,9 +433,9 @@ export const StatusScreen: React.FC<StatusScreenProps> = ({
                 {/* Header */}
                 <View style={styles.sosModalHeader}>
                   <View style={{ flex: 1 }}>
-                    <Text style={styles.sosModalTitle}>🚨 Emergency SOS Triage</Text>
+                    <Text style={styles.sosModalTitle}>Emergency SOS</Text>
                     <Text style={styles.sosModalSubtitle}>
-                      Select distress category for immediate live satellite & BLE mesh beacon
+                      Choose what you need
                     </Text>
                   </View>
                   <TouchableOpacity

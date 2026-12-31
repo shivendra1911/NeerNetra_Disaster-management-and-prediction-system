@@ -22,14 +22,14 @@ export const MeshStatusBadge: React.FC<MeshStatusBadgeProps> = ({
     switch (mode) {
       case 'ONLINE':
         return {
-          label: 'Cellular / Wi-Fi Online',
+          label: 'Online',
           badgeBg: '#064e3b',
           textColor: '#34d399',
           Icon: Wifi,
         };
       case 'BLE_MESH':
         return {
-          label: `BLE Mesh Active (${peerCount} Peer Nodes)`,
+          label: peerCount > 0 ? `${peerCount} nearby` : 'Mesh ready',
           badgeBg: '#1e3a8a',
           textColor: '#60a5fa',
           Icon: Radio,
@@ -37,7 +37,7 @@ export const MeshStatusBadge: React.FC<MeshStatusBadgeProps> = ({
       case 'OFFLINE_QUEUED':
       default:
         return {
-          label: `Offline (${queuedCount} Queued)`,
+          label: queuedCount > 0 ? `Offline · ${queuedCount} queued` : 'Offline',
           badgeBg: '#78350f',
           textColor: '#fbbf24',
           Icon: Cpu,
