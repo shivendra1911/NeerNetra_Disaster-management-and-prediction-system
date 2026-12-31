@@ -5,6 +5,7 @@ import dynamic from "next/dynamic";
 import Link from "next/link";
 import Header from "@/components/Dashboard/Header";
 import HydrographPanel from "@/components/Dashboard/HydrographPanel";
+import PriorityIncidentQueue from "@/components/Dashboard/PriorityIncidentQueue";
 import MobilePairingModal from "@/components/Dashboard/MobilePairingModal";
 import RegionalAlertBroadcastModal from "@/components/Dashboard/RegionalAlertBroadcastModal";
 import SafeRouteGuidelineModal from "@/components/Dashboard/SafeRouteGuidelineModal";
@@ -228,7 +229,7 @@ export default function TacticalRadarPage() {
           last_seen_minutes_ago: 0,
           accuracy_radius_m: 10,
           drift_radius_m: 0,
-          battery_pct: 85,
+          battery_pct: undefined,
           status: newEvent.status,
           sos_type: newEvent.sos_type,
           mesh_hops: newEvent.is_mesh_relayed ? 2 : 0,
@@ -591,91 +592,17 @@ export default function TacticalRadarPage() {
               </div>
             </div>
 
-            {/* Right 4 Cols: Verified Safe Evacuation Routes & High Ground Shelters */}
+            {/* Right 4 Cols: Government Command Priority Incident Queue */}
             <div className="lg:col-span-4 flex flex-col space-y-4">
-              
-              {/* Safe Evacuation Corridors Drawer in White Theme */}
-              <div className="rounded-2xl bg-white border border-slate-200 p-5 shadow-sm space-y-4 flex-1 text-slate-900">
-                <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-                  <div className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-slate-900">
-                    <Compass className="w-4 h-4 text-slate-700" />
-                    <span>SAFE ROUTES ({activeSafeRoutes.length})</span>
-                  </div>
-                  <span className="text-[9px] font-black px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-300 uppercase tracking-wider">
-                    +20M CLEARANCE
-                  </span>
-                </div>
-
-                <div className="space-y-3 max-h-[560px] overflow-y-auto pr-1">
-                  {activeSafeRoutes.length === 0 && (
-                    <div className="p-4 rounded-2xl bg-sky-50 border border-sky-200 text-xs text-slate-700 leading-relaxed space-y-1.5">
-                      <div className="font-bold text-slate-900">Live Flood-Safe Routing Ready</div>
-                      <p>
-                        No static corridor is stored for this location. Use <strong>Safe Building</strong>,{" "}
-                        <strong>Highest Ground</strong>, or <strong>Pick Start</strong> on the map to compute a live
-                        evacuation path over real OpenStreetMap roads, Copernicus elevation, and citizen-marked flooded zones.
-                      </p>
-                    </div>
-                  )}
-                  {activeSafeRoutes.map((route, idx) => (
-                    <div
-                      key={route.id}
-                      className="p-4 rounded-2xl bg-[#f1f5f9] border border-slate-200/80 shadow-2xs hover:border-slate-300 transition space-y-3 text-slate-800"
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div>
-                          <div className="text-xs font-bold text-slate-800 flex items-center gap-2 font-display">
-                            <span className="w-5 h-5 rounded-full bg-slate-800 text-[#f8fafc] text-[10px] flex items-center justify-center font-bold">
-                              {idx + 1}
-                            </span>
-                            <span>{route.route_name}</span>
-                          </div>
-                          <div className="text-[11px] text-slate-500 flex items-center gap-1.5 mt-1">
-                            <MapPin className="w-3 h-3 text-slate-400" />
-                            <span>Destination: {route.assembly_point_name}</span>
-                          </div>
-                        </div>
-                        <span className="text-[9px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-700 border border-emerald-500/20 shrink-0 uppercase tracking-wider">
-                          +{route.elevation_gain_m}m Gain
-                        </span>
-                      </div>
-
-                      <div className="grid grid-cols-3 gap-2 p-2.5 rounded-xl bg-white border border-slate-200 text-[10px] text-slate-700">
-                        <div>
-                          <span className="text-slate-500 block uppercase text-[9px] font-semibold">Distance</span>
-                          <span className="font-bold text-slate-800">{route.distance_km} km</span>
-                        </div>
-                        <div>
-                          <span className="text-slate-500 block uppercase text-[9px] font-semibold">Walking ETA</span>
-                          <span className="font-bold text-slate-800">{route.walk_time_minutes} mins</span>
-                        </div>
-                        <div>
-                          <span className="text-slate-500 block uppercase text-[9px] font-semibold">Capacity</span>
-                          <span className="font-bold text-slate-800">{route.shelter_capacity} Pax</span>
-                        </div>
-                      </div>
-
-                      <div className="pt-1">
-                        <button
-                          onClick={() => handleFocusRoute(route)}
-                          className="w-full h-[36px] rounded-xl bg-slate-800 hover:bg-slate-900 text-[#f8fafc] text-xs font-bold flex items-center justify-center gap-1.5 transition shadow-2xs border border-slate-700"
-                        >
-                          <Compass className="w-3.5 h-3.5 text-[#f8fafc]" />
-                          <span>Track Path on Map</span>
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-
-                <button
-                  onClick={() => setIsGuidelineModalOpen(true)}
-                  className="w-full h-[40px] rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 text-xs font-bold flex items-center justify-center gap-2 transition shadow-2xs"
-                >
-                  <Send className="w-3.5 h-3.5 text-slate-700" />
-                  <span>Broadcast Routes &amp; Guidelines</span>
-                </button>
-              </div>
+              <PriorityIncidentQueue
+                citizens={citizens}
+                collapseClusters={collapseClusters}
+                onFocus={(lat, lng, z = 16) => {
+                  setMapCenter([lat, lng]);
+                  setMapZoom(z);
+                }}
+                onBroadcastAlert={() => setIsRegionalModalOpen(true)}
+              />
 
               {/* Civil Defense Hotlines Card */}
               <div className="rounded-2xl bg-white border border-slate-200 p-5 shadow-sm space-y-3 text-xs text-slate-800">

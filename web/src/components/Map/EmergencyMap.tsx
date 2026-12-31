@@ -10,7 +10,6 @@ import {
   Polyline,
   Tooltip,
   useMap,
-  useMapEvents,
 } from "react-leaflet";
 import L from "leaflet";
 import {
@@ -75,18 +74,25 @@ interface EmergencyMapProps {
 }
 
 // Controller component to smoothly fly camera to center coordinates or focus target
-function MapClickHandler({
-  enabled,
-  onPick,
+function FitBoundsController({
+  points,
+  onDone,
 }: {
-  enabled: boolean;
-  onPick: (lat: number, lng: number) => void;
+  points: Array<[number, number]> | null;
+  onDone: () => void;
 }) {
-  useMapEvents({
-    click(e) {
-      if (enabled) onPick(e.latlng.lat, e.latlng.lng);
-    },
-  });
+  const map = useMap();
+  useEffect(() => {
+    if (!points || points.length === 0) return;
+    if (points.length === 1) {
+      map.flyTo(points[0], 15, { duration: 0.6 });
+    } else {
+      try {
+        map.fitBounds(points, { padding: [56, 56], maxZoom: 15 });
+      } catch {}
+    }
+    onDone();
+  }, [points, map, onDone]);
   return null;
 }
 
@@ -652,7 +658,7 @@ export default function EmergencyMap({
   const [showEpicenter, setShowEpicenter] = useState<boolean>(true);
   const [showLiveCitizens, setShowLiveCitizens] = useState<boolean>(true);
   const [showLastKnownCitizens, setShowLastKnownCitizens] = useState<boolean>(true);
-  const [showSafeRoutes, setShowSafeRoutes] = useState<boolean>(true);
+  const [showSafeRoutes, setShowSafeRoutes] = useState<boolean>(false);
   const [showCollapseClusters, setShowCollapseClusters] = useState<boolean>(true);
   const [liveCollapseClusters, setLiveCollapseClusters] = useState<CollapseCluster[]>(propCollapseClusters || []);
   const [liveSilentClusters, setLiveSilentClusters] = useState<any[]>([]);
@@ -667,97 +673,16 @@ export default function EmergencyMap({
   const [showResponders, setShowResponders] = useState<boolean>(true);
   const [basemap, setBasemap] = useState<"terrain" | "street" | "satellite">("terrain");
   const [isSidebarOpen, setIsSidebarOpen] = useState<boolean>(true);
+  const [showFloodedRoads, setShowFloodedRoads] = useState<boolean>(true);
+  const [fitAllBounds, setFitAllBounds] = useState<Array<[number, number]> | null>(null);
   useEffect(() => {
     if (typeof window !== "undefined" && window.innerWidth < 1024) {
       setIsSidebarOpen(false);
     }
   }, []);
-  const [avoidFlood, setAvoidFlood] = useState<boolean>(true);
-  const [floodScenario, setFloodScenario] = useState<"dry" | "rain" | "flood">("rain");
-  const [pickRouteOrigin, setPickRouteOrigin] = useState<boolean>(false);
-  const [routeOrigin, setRouteOrigin] = useState<{ lat: number; lng: number; label: string } | null>(null);
-  const [routeLoading, setRouteLoading] = useState<boolean>(false);
-  const [routeError, setRouteError] = useState<string | null>(null);
-  const [physicsRoute, setPhysicsRoute] = useState<{
-    mode: "shelter" | "peak";
-    line: Array<{ lat: number; lng: number }>;
-    fastestLine?: Array<{ lat: number; lng: number }>;
-    dest?: { lat: number; lng: number } | null;
-    destLabel?: string | null;
-    gainM?: number | null;
-    elevationM?: number | null;
-    rainMmHr?: number | null;
-    message?: string;
-    distanceM?: number;
-    etaMin?: number;
-    maxWaterDepthM?: number;
-    avoidedCount?: number;
-    waterways?: Array<[{ lat: number; lng: number }, { lat: number; lng: number }]>;
-    underpasses?: Array<{ lat: number; lng: number }>;
-  } | null>(null);
   const [liveTrackTrails, setLiveTrackTrails] = useState<
     Array<{ device_uuid: string; phone_model?: string; points: Array<[number, number]> }>
   >([]);
-
-  const computePhysicsRoute = async (
-    mode: "shelter" | "peak",
-    overrideOrigin?: { lat: number; lng: number; label: string },
-    overrideAvoid?: boolean,
-    overrideScenario?: "dry" | "rain" | "flood"
-  ) => {
-    const origin =
-      overrideOrigin ||
-      routeOrigin || {
-        lat: activeZone.center[0],
-        lng: activeZone.center[1],
-        label: activeZone.name.split("(")[0].trim(),
-      };
-    const useAvoid = overrideAvoid ?? avoidFlood;
-    const useScen = overrideScenario ?? floodScenario;
-    setRouteOrigin(origin);
-    setRouteLoading(true);
-    setRouteError(null);
-    try {
-      const qs = new URLSearchParams({
-        lat: String(origin.lat),
-        lng: String(origin.lng),
-        mode,
-        scenario: useScen,
-        avoidFlood: useAvoid ? "1" : "0",
-      });
-      const res = await fetch(`/api/routes/safe?${qs.toString()}`, { cache: "no-store" });
-      const data = await res.json();
-      if (!res.ok || !data?.ok) {
-        setRouteError(data?.error || "Route unavailable for this area.");
-        return;
-      }
-      const r = data.route || {};
-      setPhysicsRoute({
-        mode,
-        line: Array.isArray(r.line) ? r.line : [],
-        fastestLine: Array.isArray(r.fastestLine) ? r.fastestLine : undefined,
-        dest: data.dest || null,
-        destLabel: data.destLabel || (mode === "peak" ? "Highest Ground" : "Safe Building"),
-        gainM: data.gainM ?? r.elevationGainM ?? null,
-        elevationM: data.elevationM ?? null,
-        rainMmHr: data.rainMmHr ?? null,
-        message: r.message || "",
-        distanceM: r.distanceM,
-        etaMin: r.etaMin,
-        maxWaterDepthM: r.maxWaterDepthM,
-        avoidedCount: r.avoidedCount,
-        waterways: Array.isArray(data.waterways) ? data.waterways : [],
-        underpasses: Array.isArray(data.underpasses) ? data.underpasses : [],
-      });
-      if (data.dest && Number.isFinite(data.dest.lat) && Number.isFinite(data.dest.lng)) {
-        setFocusTarget([(origin.lat + data.dest.lat) / 2, (origin.lng + data.dest.lng) / 2]);
-      }
-    } catch {
-      setRouteError("Could not reach routing server.");
-    } finally {
-      setRouteLoading(false);
-    }
-  };
 
   useEffect(() => {
     let alive = true;
@@ -997,9 +922,9 @@ export default function EmergencyMap({
     <div className="relative w-full h-full min-h-[480px] rounded-2xl overflow-hidden border border-white/10 bg-[#161a20] shadow-sm">
       {/* Live Map Telemetry Indicator & Active Collapse Focus */}
       <div className="absolute top-3 left-14 z-[1000] flex flex-wrap items-center gap-2">
-        <div className="bg-[#161a20]/90 backdrop-blur-md border border-white/15 px-3 py-1.5 rounded-xl text-[11px] font-bold text-white shadow-xl flex items-center gap-2">
+        <div className="hidden sm:flex bg-[#161a20]/90 backdrop-blur-md border border-white/15 px-3 py-1.5 rounded-xl text-[11px] font-bold text-white shadow-xl items-center gap-2">
           <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
-          <span>Live Cloud Telemetry</span>
+          <span>Live Command Telemetry</span>
         </div>
 
         {liveCollapseClusters.length > 0 && (() => {
@@ -1069,16 +994,9 @@ export default function EmergencyMap({
         className="w-full h-full"
       >
         <MapViewController center={center} zoom={zoom} focusTarget={focusTarget} />
-        <MapClickHandler
-          enabled={pickRouteOrigin}
-          onPick={(lat, lng) => {
-            setPickRouteOrigin(false);
-            const origin = { lat, lng, label: `${lat.toFixed(4)}, ${lng.toFixed(4)}` };
-            computePhysicsRoute(physicsRoute?.mode || "shelter", origin);
-          }}
-        />
+        <FitBoundsController points={fitAllBounds} onDone={() => setFitAllBounds(null)} />
 
-        {/* Key-free Esri World Topo / OSM Street / Esri Imagery matching mobile map */}
+        {/* Key-free Esri World Topo / OSM Street / Esri Imagery basemaps */}
         <TileLayer
           key={basemap}
           attribution={basemapConfigs[basemap].attribution}
@@ -1086,69 +1004,6 @@ export default function EmergencyMap({
           maxZoom={basemapConfigs[basemap].maxZoom}
           maxNativeZoom={basemapConfigs[basemap].maxNativeZoom}
         />
-
-        {/* Real OSM Waterways + Mapped Underpasses + Physics Flood-Safe Route */}
-        {physicsRoute?.waterways && physicsRoute.waterways.length > 0 && (
-          <Polyline
-            positions={physicsRoute.waterways.map(([a, b]): [[number, number], [number, number]] => [
-              [a.lat, a.lng],
-              [b.lat, b.lng],
-            ])}
-            pathOptions={{ color: "#0ea5e9", weight: 3, opacity: 0.58 }}
-          />
-        )}
-        {avoidFlood &&
-          (physicsRoute?.underpasses || []).map((u, idx) => (
-            <Circle
-              key={`up_${idx}`}
-              center={[u.lat, u.lng]}
-              radius={26}
-              pathOptions={{ color: "#d97706", fillColor: "#f59e0b", fillOpacity: 0.35, weight: 2 }}
-            >
-              <Tooltip direction="top">Mapped underpass (avoided in Flood ON)</Tooltip>
-            </Circle>
-          ))}
-        {physicsRoute?.fastestLine && physicsRoute.fastestLine.length > 1 && (
-          <Polyline
-            positions={physicsRoute.fastestLine.map((p) => [p.lat, p.lng])}
-            pathOptions={{ color: "#64748b", weight: 3.5, opacity: 0.7, dashArray: "7,7" }}
-          />
-        )}
-        {physicsRoute?.line && physicsRoute.line.length > 1 && (
-          <>
-            <Polyline
-              positions={physicsRoute.line.map((p) => [p.lat, p.lng])}
-              pathOptions={{ color: "#ffffff", weight: 9, opacity: 0.92 }}
-            />
-            <Polyline
-              positions={physicsRoute.line.map((p) => [p.lat, p.lng])}
-              pathOptions={{ color: "#0284c7", weight: 5, opacity: 0.98 }}
-            />
-          </>
-        )}
-        {routeOrigin && physicsRoute && (
-          <Circle
-            center={[routeOrigin.lat, routeOrigin.lng]}
-            radius={14}
-            pathOptions={{ color: "#ffffff", weight: 2.5, fillColor: "#2563eb", fillOpacity: 1 }}
-          >
-            <Tooltip permanent direction="bottom">
-              Start: {routeOrigin.label}
-            </Tooltip>
-          </Circle>
-        )}
-        {physicsRoute?.dest && (
-          <Circle
-            center={[physicsRoute.dest.lat, physicsRoute.dest.lng]}
-            radius={16}
-            pathOptions={{ color: "#ffffff", weight: 2.5, fillColor: "#7c3aed", fillOpacity: 1 }}
-          >
-            <Tooltip permanent direction="top">
-              {physicsRoute.destLabel || "Safe Spot"}
-              {physicsRoute.gainM != null ? ` (${physicsRoute.gainM >= 0 ? "+" : ""}${physicsRoute.gainM.toFixed(1)}m)` : ""}
-            </Tooltip>
-          </Circle>
-        )}
 
         {/* Live 500ms Emergency Breadcrumb Trails */}
         {liveTrackTrails.map((tr) => (
@@ -1605,7 +1460,7 @@ export default function EmergencyMap({
           ))}
 
         {/* Mesh-Synced Flooded Roads (amber dashed = 1 report, red solid = confirmed) */}
-        {liveHazards.map((hz) => (
+        {showFloodedRoads && liveHazards.map((hz) => (
           <Circle
             key={`hz-${hz.id}`}
             center={[hz.lat, hz.lng]}
@@ -2011,16 +1866,16 @@ export default function EmergencyMap({
                 <span>💥 GLOF Epicenter &amp; Wave</span>
               </button>
 
-              {/* Safe Evacuation Routes */}
+              {/* Citizen-Reported Flooded Roads */}
               <button
-                onClick={() => setShowSafeRoutes((prev) => !prev)}
+                onClick={() => setShowFloodedRoads((prev) => !prev)}
                 className={`px-2.5 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition text-left min-h-[36px] cursor-pointer ${
-                  showSafeRoutes
-                    ? "bg-white text-[#161a20] font-bold shadow-sm"
+                  showFloodedRoads
+                    ? "bg-amber-500 text-white font-bold shadow-sm"
                     : "bg-[#161a20] text-white/70 border border-white/10 hover:bg-white/10 hover:text-white"
                 }`}
               >
-                <span>🏃‍♂️ Safe Routes ({activeSafeRoutes.length})</span>
+                <span>Flooded Roads ({liveHazards.length})</span>
               </button>
 
               {/* Emergency Responders */}
@@ -2135,219 +1990,120 @@ export default function EmergencyMap({
         </button>
       )}
 
-      {/* Google Maps Route Navigation Control Card */}
-      {showSafeRoutes && currentActiveRoute && (
-        <div className="absolute top-14 left-3 z-[1000] max-w-sm sm:max-w-md w-[calc(100%-24px)] sm:w-auto bg-[#1b2027]/95 backdrop-blur-md border border-white/15 rounded-2xl p-3 shadow-2xl text-white space-y-2 pointer-events-auto">
-          {/* Top Google Maps Route Chips */}
-          <div className="flex items-center gap-2">
-            {safeRoute && (
-              <button
-                onClick={() => setSelectedRouteId(safeRoute.id)}
-                className={`flex-1 py-1.5 px-2.5 rounded-xl text-xs font-bold transition flex items-center justify-between gap-2 cursor-pointer ${
-                  currentActiveRoute.id === safeRoute.id
-                    ? "bg-emerald-600 text-white shadow-sm ring-1 ring-white/30"
-                    : "bg-white/10 hover:bg-white/20 text-white/80"
-                }`}
-              >
-                <div className="flex items-center gap-1.5">
-                  <ShieldCheck className="w-3.5 h-3.5 text-white" />
-                  <span>Safe Path</span>
-                </div>
-                <span className="font-mono text-[11px] font-extrabold">{safeRoute.walk_time_minutes}m</span>
-              </button>
-            )}
+      {/* Government Command Situation Triage Bar (bottom-left, clears right-hand Map Layers sidebar) */}
+      {(() => {
+        const sosPeople = realCitizens.filter((c) => c.status === "SOS");
+        const livePeople = realCitizens.filter((c) => c.is_live);
+        const offlineMeshPeople = realCitizens.filter((c) => c.status !== "SOS" && (!c.is_live || c.is_cached_dtn));
+        const missingCount = liveCollapseClusters.length + liveSilentClusters.length;
+        const confirmedFloods = liveHazards.filter((h) => h.confirmed).length;
 
-            {fastRoute && (
-              <button
-                onClick={() => setSelectedRouteId(fastRoute.id)}
-                className={`flex-1 py-1.5 px-2.5 rounded-xl text-xs font-bold transition flex items-center justify-between gap-2 cursor-pointer ${
-                  currentActiveRoute.id === fastRoute.id
-                    ? "bg-blue-600 text-white shadow-sm ring-1 ring-white/30"
-                    : "bg-white/10 hover:bg-white/20 text-white/80"
-                }`}
-              >
-                <div className="flex items-center gap-1.5">
-                  <Zap className="w-3.5 h-3.5 text-white" />
-                  <span>Fast Path</span>
-                </div>
-                <span className="font-mono text-[11px] font-extrabold">{fastRoute.walk_time_minutes}m</span>
-              </button>
-            )}
-          </div>
+        const focusFirst = (pts: Array<[number, number]>) => {
+          if (pts.length > 0) setFocusTarget(pts[0]);
+        };
+        const allPts: Array<[number, number]> = [
+          ...realCitizens.filter((c) => Number.isFinite(c.lat) && Number.isFinite(c.lng)).map((c): [number, number] => [c.lat, c.lng]),
+          ...liveHazards.filter((h) => Number.isFinite(h.lat) && Number.isFinite(h.lng)).map((h): [number, number] => [h.lat, h.lng]),
+          ...liveCollapseClusters.map((c): [number, number] => [c.centroid_lat, c.centroid_lng]),
+          ...liveSilentClusters.map((c): [number, number] => [c.lat, c.lng]),
+        ];
 
-          {/* Route Metric Summary */}
-          <div className="flex items-center justify-between text-xs pt-1 border-t border-white/10">
-            <div>
-              <div className="font-bold text-white flex items-center gap-1.5">
-                <span>{currentActiveRoute.route_type === "FAST" ? "⚡ Fast Arterial" : "🛡️ High-Ridge Safe Path"}</span>
-                <span className="text-[10px] text-emerald-400 font-mono font-bold">
-                  +{currentActiveRoute.elevation_gain_m}m AMSL
-                </span>
-              </div>
-              <div className="text-[11px] text-white/70 line-clamp-1">
-                {currentActiveRoute.via_road || currentActiveRoute.route_name}
-              </div>
-            </div>
-
-            <div className="text-right shrink-0">
-              <div className="font-mono font-black text-sm text-white">
-                ~{currentActiveRoute.walk_time_minutes} min
-              </div>
-              <div className="text-[10px] font-mono text-white/60">
-                {currentActiveRoute.distance_km} km
-              </div>
-            </div>
-          </div>
-
-          {/* Toggle Turn-by-Turn Guidance */}
-          {currentActiveRoute.turn_instructions && currentActiveRoute.turn_instructions.length > 0 && (
-            <div>
-              <button
-                onClick={() => setShowTurnGuidance((prev) => !prev)}
-                className="w-full py-1 px-2 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] font-bold text-white/90 flex items-center justify-between transition cursor-pointer"
-              >
-                <span className="flex items-center gap-1.5">
-                  <Navigation className="w-3 h-3 text-emerald-400" />
-                  <span>Turn-by-turn directions ({currentActiveRoute.turn_instructions.length} steps)</span>
-                </span>
-                {showTurnGuidance ? (
-                  <ChevronUp className="w-3.5 h-3.5 text-white/70" />
-                ) : (
-                  <ChevronDown className="w-3.5 h-3.5 text-white/70" />
-                )}
-              </button>
-
-              {showTurnGuidance && (
-                <div className="mt-2 space-y-1.5 max-h-36 overflow-y-auto pr-1 text-[11px] text-white/80 font-mono">
-                  {currentActiveRoute.turn_instructions.map((step, idx) => (
-                    <div key={idx} className="flex items-start gap-1.5 bg-black/30 p-1.5 rounded-lg border border-white/5">
-                      <span className="text-white/50 shrink-0 font-bold">{idx + 1}.</span>
-                      <span className="leading-tight text-white/90">{step}</span>
-                    </div>
-                  ))}
-                  <div className="p-1 text-[10px] text-emerald-400 font-bold flex items-center gap-1">
-                    <span>🏁 Destination:</span>
-                    <span className="text-white font-semibold truncate">{currentActiveRoute.assembly_point_name}</span>
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Mobile-Parity Flood-Safe Evacuation Control Bar (bottom-left, clears right-hand Map Layers sidebar) */}
-      <div
-        className={`absolute bottom-3 left-3 z-[1000] bg-white/95 backdrop-blur-md border border-slate-200 rounded-2xl p-2.5 shadow-xl text-slate-900 space-y-1.5 pointer-events-auto transition-all ${
-          isSidebarOpen ? "right-3 sm:right-[268px] max-w-[600px]" : "right-3 sm:right-auto max-w-[600px]"
-        }`}
-      >
-        <div className="flex flex-wrap items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => {
-              const next = !avoidFlood;
-              setAvoidFlood(next);
-              if (physicsRoute) computePhysicsRoute(physicsRoute.mode, undefined, next, floodScenario);
-            }}
-            className={`px-2.5 py-1.5 rounded-xl text-[11px] font-extrabold transition cursor-pointer ${
-              avoidFlood ? "bg-sky-600 text-white" : "bg-slate-200 text-slate-700"
+        return (
+          <div
+            className={`absolute bottom-3 left-3 z-[1000] bg-[#0f172a]/95 backdrop-blur-md border border-slate-700/80 rounded-2xl p-2 shadow-2xl text-white pointer-events-auto transition-all ${
+              isSidebarOpen ? "right-3 sm:right-[268px] max-w-[680px]" : "right-3 sm:right-auto max-w-[680px]"
             }`}
           >
-            {avoidFlood ? "Flood ON" : "Shortest"}
-          </button>
-          {avoidFlood && (
-            <div className="flex items-center bg-slate-100 rounded-xl p-0.5 gap-0.5">
-              {(["dry", "rain", "flood"] as const).map((sc) => (
-                <button
-                  key={sc}
-                  type="button"
-                  onClick={() => {
-                    setFloodScenario(sc);
-                    if (physicsRoute) computePhysicsRoute(physicsRoute.mode, undefined, avoidFlood, sc);
-                  }}
-                  className={`px-2 py-1 rounded-lg text-[10px] font-bold uppercase cursor-pointer ${
-                    floodScenario === sc ? "bg-white text-slate-900 shadow-sm" : "text-slate-500 hover:text-slate-800"
-                  }`}
-                >
-                  {sc === "rain" ? "Rain" : sc === "flood" ? "Flood" : "Dry"}
-                </button>
-              ))}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => focusFirst(sosPeople.map((c) => [c.lat, c.lng]))}
+                className={`px-2.5 py-1.5 rounded-xl text-[11px] font-extrabold transition cursor-pointer flex items-center gap-1.5 ${
+                  sosPeople.length > 0
+                    ? "bg-red-600 hover:bg-red-500 text-white"
+                    : "bg-slate-800 text-slate-300 hover:bg-slate-700"
+                }`}
+                title="Zoom to active SOS distress pin"
+              >
+                <span className={`w-1.5 h-1.5 rounded-full ${sosPeople.length > 0 ? "bg-white animate-ping" : "bg-white/40"}`} />
+                <span>SOS ({sosPeople.length})</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  focusFirst([
+                    ...liveCollapseClusters.map((c): [number, number] => [c.centroid_lat, c.centroid_lng]),
+                    ...liveSilentClusters.map((c): [number, number] => [c.lat, c.lng]),
+                  ])
+                }
+                className={`px-2.5 py-1.5 rounded-xl text-[11px] font-extrabold transition cursor-pointer ${
+                  missingCount > 0
+                    ? "bg-rose-700 hover:bg-rose-600 text-white"
+                    : "bg-slate-800 text-slate-300 hover:bg-slate-700"
+                }`}
+                title="Zoom to collapse or gone-silent missing cluster"
+              >
+                Missing ({missingCount})
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setShowFloodedRoads(true);
+                  focusFirst(liveHazards.map((h) => [h.lat, h.lng]));
+                }}
+                className={`px-2.5 py-1.5 rounded-xl text-[11px] font-extrabold transition cursor-pointer ${
+                  confirmedFloods > 0
+                    ? "bg-red-500/90 hover:bg-red-500 text-white"
+                    : liveHazards.length > 0
+                    ? "bg-amber-500 hover:bg-amber-400 text-slate-950"
+                    : "bg-slate-800 text-slate-300 hover:bg-slate-700"
+                }`}
+                title="Zoom to citizen-reported flooded road"
+              >
+                Flooded ({liveHazards.length})
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setShowLastKnownCitizens(true);
+                  focusFirst(offlineMeshPeople.map((c) => [c.lat, c.lng]));
+                }}
+                className="px-2.5 py-1.5 rounded-xl bg-violet-600/85 hover:bg-violet-500 text-white text-[11px] font-bold transition cursor-pointer"
+                title="Zoom to offline DTN-cached citizen location"
+              >
+                Offline ({offlineMeshPeople.length})
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setShowLiveCitizens(true);
+                  focusFirst(livePeople.map((c) => [c.lat, c.lng]));
+                }}
+                className="px-2.5 py-1.5 rounded-xl bg-emerald-600/85 hover:bg-emerald-500 text-white text-[11px] font-bold transition cursor-pointer"
+                title="Zoom to live online phone"
+              >
+                Live ({livePeople.length})
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  if (allPts.length > 0) setFitAllBounds(allPts);
+                  else setFocusTarget(activeZone.center);
+                }}
+                className="ml-auto px-2.5 py-1.5 rounded-xl bg-slate-700 hover:bg-slate-600 text-white text-[11px] font-bold transition cursor-pointer"
+                title="Fit all active people and incidents in view"
+              >
+                Fit All
+              </button>
             </div>
-          )}
-          <button
-            type="button"
-            disabled={routeLoading}
-            onClick={() => computePhysicsRoute("shelter")}
-            className="px-2.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-[11px] font-extrabold cursor-pointer"
-          >
-            {routeLoading ? "Routing…" : "Safe Building"}
-          </button>
-          <button
-            type="button"
-            disabled={routeLoading}
-            onClick={() => computePhysicsRoute("peak")}
-            className="px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-[11px] font-extrabold cursor-pointer"
-          >
-            Highest Ground
-          </button>
-          <button
-            type="button"
-            onClick={() => setPickRouteOrigin((v) => !v)}
-            className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold border cursor-pointer ${
-              pickRouteOrigin
-                ? "bg-amber-100 border-amber-400 text-amber-900"
-                : "bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100"
-            }`}
-          >
-            {pickRouteOrigin ? "Tap map…" : "Pick Start"}
-          </button>
-          {physicsRoute && (
-            <button
-              type="button"
-              onClick={() => {
-                setPhysicsRoute(null);
-                setRouteError(null);
-              }}
-              className="px-2 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold cursor-pointer"
-            >
-              Clear
-            </button>
-          )}
-        </div>
-        {(routeError || physicsRoute) && (
-          <div className="text-[11px] leading-snug text-slate-700 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 px-0.5">
-            {routeError ? (
-              <span className="text-red-600 font-semibold">{routeError}</span>
-            ) : physicsRoute ? (
-              <>
-                <span className="font-bold text-slate-900">{physicsRoute.destLabel}</span>
-                {physicsRoute.distanceM != null && (
-                  <span>{Math.round(physicsRoute.distanceM)} m</span>
-                )}
-                {physicsRoute.etaMin != null && <span>~{Math.max(1, Math.round(physicsRoute.etaMin))} min</span>}
-                {physicsRoute.gainM != null && (
-                  <span className="text-emerald-700 font-semibold">
-                    {physicsRoute.gainM >= 0 ? "+" : ""}
-                    {physicsRoute.gainM.toFixed(1)} m elev
-                  </span>
-                )}
-                {physicsRoute.elevationM != null && (
-                  <span className="text-slate-500">start {Math.round(physicsRoute.elevationM)} m</span>
-                )}
-                {(physicsRoute.avoidedCount || 0) > 0 && (
-                  <span className="text-amber-700 font-semibold">
-                    avoided {physicsRoute.avoidedCount} hazard{physicsRoute.avoidedCount === 1 ? "" : "s"}
-                  </span>
-                )}
-                {physicsRoute.line.length < 2 && physicsRoute.message && (
-                  <span className="text-amber-700">{physicsRoute.message}</span>
-                )}
-              </>
-            ) : null}
           </div>
-        )}
-      </div>
+        );
+      })()}
 
     </div>
   );

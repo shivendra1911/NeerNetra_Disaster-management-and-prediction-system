@@ -103,9 +103,9 @@ export default function HydrographPanel({ activeZone }: HydrographPanelProps) {
             <Waves className="w-5 h-5 text-slate-900" aria-hidden />
           </div>
           <div>
-            <h2 className="text-xs font-black text-slate-950 uppercase tracking-wider flex items-center gap-2">
+            <h2 className="text-xs font-black text-slate-950 uppercase tracking-wider flex flex-wrap items-center gap-2 pr-10 sm:pr-0">
               <span>Inundation Hydrograph & Flood Wave Arrival</span>
-              <span className="text-[9px] px-2 py-0.5 rounded-full bg-slate-200 text-slate-800 font-bold">
+              <span className="text-[9px] px-2 py-0.5 rounded-full bg-slate-200 text-slate-800 font-bold shrink-0">
                 KINEMATIC WAVE ML
               </span>
             </h2>
